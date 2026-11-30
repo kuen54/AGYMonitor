@@ -1521,7 +1521,7 @@ struct TokenDensityMatrix: View {
         )
 
         var labels: Set<Int> = [1, totalDays]
-        for d in stride(from: 5, through: max(5, totalDays - 3), by: 5) { labels.insert(d) }
+        for d in stride(from: 5, through: totalDays - 3, by: 5) { labels.insert(d) }
         self.labelDays = labels.sorted()
 
         let nowComps = AppDate.gregorian.dateComponents([.year, .month, .day], from: Date())
@@ -1574,6 +1574,7 @@ struct TokenDensityMatrix: View {
                         hoveredDay: hoveredDay,
                         theme: theme
                     )
+                    .padding(.horizontal, -9)
                     .allowsHitTesting(false)
 
                     hoverTargetOverlay
@@ -1657,8 +1658,7 @@ struct TokenDensityMatrix: View {
                     switch phase {
                     case .active(let pt):
                         let w = max(1.0, Double(geo.size.width))
-                        let nx = min(0.999999, max(0.0, Double(pt.x) / w))
-                        let day = min(totalDays, max(1, Int(floor(nx * Double(totalDays))) + 1))
+                        let day = InstrumentMath.nearestDay(normalizedX: Double(pt.x) / w, daysInMonth: totalDays)
                         inspection.syncScope(inspectionScope)
                         if inspection.target != day {
                             inspection.setTarget(day)
@@ -1684,23 +1684,23 @@ struct TokenDensityMatrix: View {
 
     private var calibratedDayAxis: some View {
         let labelSet = Set(labelDays)
-        let daysCount = snapshot.daysInMonth
+        let daysCount = max(1, snapshot.daysInMonth)
         let todayDay = todayNumberIfViewingCurrentMonth
 
         return VStack(spacing: 3) {
             Canvas { context, size in
-                let count = max(1, daysCount)
-                let slotW = size.width / CGFloat(count)
                 var minorTicks = Path()
                 var majorTicks = Path()
                 var todayTick = Path()
 
                 for day in 1...daysCount {
-                    let cx = (CGFloat(day) - 0.5) * slotW
+                    let nx = InstrumentMath.normalizedDayX(day: day, daysInMonth: daysCount)
+                    let cx = CGFloat(nx) * size.width
                     let isMajor = labelSet.contains(day)
                     let isToday = (day == todayDay)
                     let tickH: CGFloat = isMajor ? 4.0 : 2.0
-                    let rect = CGRect(x: cx - 0.4, y: 0, width: 0.8, height: tickH)
+                    let tx = min(max(0, cx - 0.4), max(0, size.width - 0.8))
+                    let rect = CGRect(x: tx, y: 0, width: 0.8, height: tickH)
                     if isToday {
                         todayTick.addRect(rect)
                     } else if isMajor {
@@ -1718,21 +1718,50 @@ struct TokenDensityMatrix: View {
             }
             .frame(height: 4)
 
-            GeometryReader { geo in
-                let slotW = geo.size.width / CGFloat(max(1, daysCount))
-                ZStack(alignment: .leading) {
-                    ForEach(labelDays, id: \.self) { day in
-                        Text(String(format: "%02d", day))
-                            .font(.system(size: 7.5, weight: .regular, design: .monospaced))
-                            .foregroundColor(day == todayDay ? theme.accent : theme.inkMuted)
-                            .position(x: (CGFloat(day) - 0.5) * slotW, y: 4.5)
+            Canvas { context, size in
+                for day in labelDays {
+                    let label = Text(String(format: "%02d", day))
+                        .font(.system(size: 7.5, weight: .regular, design: .monospaced))
+                        .foregroundColor(day == todayDay ? theme.accent : theme.inkMuted)
+                    let resolved = context.resolve(label)
+
+                    let drawX: CGFloat
+                    let anchor: UnitPoint
+                    if daysCount <= 1 {
+                        drawX = size.width * 0.5
+                        anchor = .center
+                    } else if day == 1 {
+                        drawX = 0
+                        anchor = .leading
+                    } else if day == daysCount {
+                        drawX = size.width
+                        anchor = .trailing
+                    } else {
+                        drawX = CGFloat(InstrumentMath.normalizedDayX(day: day, daysInMonth: daysCount)) * size.width
+                        anchor = .center
                     }
-                    if let today = todayDay {
-                        Rectangle()
-                            .fill(theme.accent)
-                            .frame(width: 3, height: 3)
-                            .position(x: (CGFloat(today) - 0.5) * slotW, y: 10.5)
+                    context.draw(resolved, at: CGPoint(x: drawX, y: 4.5), anchor: anchor)
+                }
+
+                if let today = todayDay, today >= 1, today <= daysCount {
+                    let todayLabel = Text(String(format: "%02d", today))
+                        .font(.system(size: 7.5, weight: .regular, design: .monospaced))
+                    let labelWidth = context.resolve(todayLabel).measure(in: size).width
+                    let rawCenterX: CGFloat
+                    if daysCount <= 1 {
+                        rawCenterX = size.width * 0.5
+                    } else if today == 1 {
+                        rawCenterX = labelWidth * 0.5
+                    } else if today == daysCount {
+                        rawCenterX = size.width - labelWidth * 0.5
+                    } else {
+                        rawCenterX = CGFloat(InstrumentMath.normalizedDayX(day: today, daysInMonth: daysCount)) * size.width
                     }
+                    let clampedX = min(max(1.5, rawCenterX), max(1.5, size.width - 1.5))
+                    context.fill(
+                        Path(CGRect(x: clampedX - 1.5, y: 9.0, width: 3, height: 3)),
+                        with: .color(theme.accent)
+                    )
                 }
             }
             .frame(height: 12)
@@ -1796,8 +1825,13 @@ private struct TokenSpectrogramStaticCanvas: View, Equatable {
                     style: StrokeStyle(lineWidth: 0.75, dash: [2.5, 3.5])
                 )
 
-                let leftClear = sampleTokenRidgeCrestNormY(outerPoints: outerPoints, at: 0.04)
-                    <= sampleTokenRidgeCrestNormY(outerPoints: outerPoints, at: 0.96)
+                let leftClear = max(
+                    sampleTokenRidgeCrestNormY(outerPoints: outerPoints, at: 0.0),
+                    sampleTokenRidgeCrestNormY(outerPoints: outerPoints, at: 0.04)
+                ) <= max(
+                    sampleTokenRidgeCrestNormY(outerPoints: outerPoints, at: 1.0),
+                    sampleTokenRidgeCrestNormY(outerPoints: outerPoints, at: 0.96)
+                )
                 let avgTag = Text("AVG")
                     .font(.system(size: 6.5, weight: .medium, design: .monospaced))
                     .foregroundColor(avgRuleColor.opacity(theme.isDark ? 0.88 : 0.82))
@@ -1842,7 +1876,8 @@ private struct TokenSpectrogramStaticCanvas: View, Equatable {
                 // 3b. Batched stipple paths
                 let cellX: CGFloat = 2.5
                 let cellY: CGFloat = 2.5
-                let cols = Int(size.width / cellX)
+                let cols = max(1, Int((size.width / cellX).rounded()))
+                let stepX = size.width / CGFloat(cols)
                 let rows = Int((baseY - topPad + 2) / cellY)
 
                 var lowerSecondaryStipple = Path()
@@ -1850,8 +1885,8 @@ private struct TokenSpectrogramStaticCanvas: View, Equatable {
                 var midSignalStipple = Path()
                 var densePeakCrest = Path()
 
-                for ix in 0...cols {
-                    let px = CGFloat(ix) * cellX
+                for ix in 0..<cols {
+                    let px = (CGFloat(ix) + 0.5) * stepX
                     let nx = Double(px / max(1, size.width))
                     let crestNorm = sampleTokenRidgeCrestNormY(outerPoints: outerPoints, at: nx)
                     guard crestNorm > 0.02 else { continue }
@@ -1885,12 +1920,13 @@ private struct TokenSpectrogramStaticCanvas: View, Equatable {
                         let jy = (CGFloat((h >> 16) & 0x3F) / 63.0 - 0.5) * 0.52
                         let dx = px + jx
                         let dy = py + jy
-                        guard dx >= 0, dx <= size.width - 1.0, dy <= baseY - 1.0 else { continue }
+                        guard dx >= 0.6, dx <= size.width - 0.6, dy <= baseY - 1.0 else { continue }
 
                         if elevNorm >= 0.78 {
                             // Top peak crest in vivid Color 1 (accent) + delicate horizontal dither ticks
                             if (iy & 1) == 0 && ((h >> 22) & 3) == 0 {
-                                densePeakCrest.addRect(CGRect(x: dx - 1.2, y: dy - 0.42, width: 2.5, height: 0.85))
+                                let tickX = max(0, min(size.width - 2.5, dx - 1.2))
+                                densePeakCrest.addRect(CGRect(x: tickX, y: dy - 0.42, width: 2.5, height: 0.85))
                             } else {
                                 let sz: CGFloat = ((h >> 24) & 1 == 0) ? 1.15 : 1.35
                                 densePeakCrest.addRect(CGRect(x: dx - sz * 0.5, y: dy - sz * 0.5, width: sz, height: sz))
@@ -1912,7 +1948,8 @@ private struct TokenSpectrogramStaticCanvas: View, Equatable {
                         } else {
                             // Mid-upper core: archival dot-matrix halftone + delicate upper dither ticks
                             if relH > 0.72 && (iy & 1) == 0 && ((h >> 22) & 3) == 0 {
-                                midSignalStipple.addRect(CGRect(x: dx - 1.1, y: dy - 0.38, width: 2.2, height: 0.75))
+                                let tickX = max(0, min(size.width - 2.2, dx - 1.1))
+                                midSignalStipple.addRect(CGRect(x: tickX, y: dy - 0.38, width: 2.2, height: 0.75))
                             } else {
                                 let sz: CGFloat = relH > 0.58 ? 1.18 : 1.02
                                 midSignalStipple.addRect(CGRect(x: dx - sz * 0.5, y: dy - sz * 0.5, width: sz, height: sz))
@@ -2066,10 +2103,11 @@ private struct FocusedTokenSubSpectrogramCanvas: View {
             // Batched halftone stipple inside focused model envelope
             var fStipple = Path()
             let fStep: CGFloat = 3.2
-            let fCols = Int(size.width / fStep)
+            let fCols = max(1, Int((size.width / fStep).rounded()))
+            let fStepX = size.width / CGFloat(fCols)
             let fRows = Int((baseY - topPad) / fStep)
-            for ix in 0...fCols {
-                let px = CGFloat(ix) * fStep
+            for ix in 0..<fCols {
+                let px = (CGFloat(ix) + 0.5) * fStepX
                 let nx = Double(px / max(1, size.width))
                 let cNorm = sampleTokenRidgeCrestNormY(outerPoints: fOuter.points, at: nx) * scale
                 guard cNorm > 0.015 else { continue }
@@ -2120,15 +2158,20 @@ private struct TokenSpectrogramOverlayCanvas: View {
     let hoveredDay: Int?
     let theme: AGYTheme
 
+    private let bleedX: CGFloat = 9
+
     var body: some View {
         Canvas { context, size in
             let count = max(1, snapshot.daysInMonth)
             let baseY = size.height - 1
             let usableH = max(20, baseY - topPad)
             let outerPoints = ridge.layers.first?.points ?? []
+            let plotMinX = bleedX
+            let plotW = max(1, size.width - 2 * bleedX)
+            let plotMaxX = plotMinX + plotW
 
             func toPt(_ p: Point2D) -> CGPoint {
-                CGPoint(x: CGFloat(p.x) * size.width, y: baseY - CGFloat(p.y) * usableH)
+                CGPoint(x: plotMinX + CGFloat(p.x) * plotW, y: baseY - CGFloat(p.y) * usableH)
             }
 
             // Pre-compute peak HUD exclusion rect so sky survey `+` crosses never collide with callout text
@@ -2140,20 +2183,22 @@ private struct TokenSpectrogramOverlayCanvas: View {
                 let labelRight = anchor.x < 0.62
                 let elbowX = peakPt.x + (labelRight ? 16 : -16)
                 let elbowY = max(10, peakPt.y - 5)
-                let textX = labelRight ? min(size.width - 2, elbowX + 9) : max(2, elbowX - 9)
+                let textX = labelRight ? min(plotMaxX - 2, elbowX + 9) : max(plotMinX + 2, elbowX - 9)
                 let boxW: CGFloat = 92
-                let minX = labelRight ? (textX - 6) : (textX - boxW)
-                return CGRect(x: minX, y: elbowY - 12, width: boxW + 8, height: 30)
+                let rectW = min(boxW + 8, max(0, plotW - 4))
+                let rawMinX = labelRight ? (textX - 6) : (textX - boxW)
+                let clampedMinX = min(max(plotMinX + 2, rawMinX), max(plotMinX + 2, plotMaxX - 2 - rectW))
+                return CGRect(x: clampedMinX, y: elbowY - 12, width: rectW, height: 30)
             }()
 
             // 1. Batched coordinate-anchored survey `+` calibration crosses in clear sky above signal crest
             var skyCrosses = Path()
-            let gridDays = stride(from: 5, through: max(5, count - 2), by: 5)
+            let gridDays = stride(from: 5, through: count - 2, by: 5)
             let gridElevs: [Double] = [0.42, 0.78]
             for d in gridDays {
-                let nx = (Double(d) - 0.5) / Double(count)
+                let nx = InstrumentMath.normalizedDayX(day: d, daysInMonth: count)
                 let crestY = baseY - CGFloat(sampleTokenRidgeCrestNormY(outerPoints: outerPoints, at: nx)) * usableH
-                let mx = CGFloat(nx) * size.width
+                let mx = plotMinX + CGFloat(nx) * plotW
                 for elev in gridElevs {
                     let my = baseY - CGFloat(elev) * usableH
                     guard my < crestY - 12 else { continue }
@@ -2182,7 +2227,7 @@ private struct TokenSpectrogramOverlayCanvas: View {
                     if idx < ridge.dayAnchors.count {
                         return ridge.dayAnchors[idx]
                     }
-                    let nx = (Double(day) - 0.5) / Double(count)
+                    let nx = InstrumentMath.normalizedDayX(day: day, daysInMonth: count)
                     let ny = snapshot.maxValue > 0 ? min(1.0, val / snapshot.maxValue) : 0
                     return Point2D(x: nx, y: ny)
                 }()
@@ -2196,8 +2241,8 @@ private struct TokenSpectrogramOverlayCanvas: View {
 
                 if val > 0 {
                     var hline = Path()
-                    hline.move(to: CGPoint(x: 0, y: pt.y))
-                    hline.addLine(to: CGPoint(x: size.width, y: pt.y))
+                    hline.move(to: CGPoint(x: plotMinX, y: pt.y))
+                    hline.addLine(to: CGPoint(x: plotMaxX, y: pt.y))
                     context.stroke(
                         hline,
                         with: .color(theme.accent.opacity(0.36)),
@@ -2218,7 +2263,6 @@ private struct TokenSpectrogramOverlayCanvas: View {
 
                 // Non-occluding Fred micro-HUD tag anchored beside crosshair
                 let labelRight = anchor.x < 0.62
-                let tagX = labelRight ? min(size.width - 2, pt.x + 10.5) : max(2, pt.x - 10.5)
                 let tagY = max(10, min(baseY - 17, pt.y - 6))
                 let align: UnitPoint = labelRight ? .leading : .trailing
 
@@ -2241,9 +2285,16 @@ private struct TokenSpectrogramOverlayCanvas: View {
                 let resolved2 = context.resolve(hudLine2)
                 let sz1 = resolved1.measure(in: size)
                 let sz2 = resolved2.measure(in: size)
-                let maskW = max(sz1.width, sz2.width) + 6
+                let contentW = max(sz1.width, sz2.width)
+                let maskW = contentW + 6
                 let maskH = sz1.height + sz2.height + 3
-                let maskX = labelRight ? (tagX - 3) : (tagX - maskW + 3)
+                let minTextX = plotMinX + 5
+                let maxTextX = plotMaxX - 5
+                let tagX: CGFloat = labelRight
+                    ? min(max(minTextX, maxTextX - contentW), max(minTextX, pt.x + 10.5))
+                    : max(min(maxTextX, minTextX + contentW), min(maxTextX, pt.x - 10.5))
+                let rawMaskX = labelRight ? (tagX - 3) : (tagX - maskW + 3)
+                let maskX = min(max(plotMinX + 2, rawMaskX), max(plotMinX + 2, plotMaxX - 2 - maskW))
                 context.fill(
                     Path(CGRect(x: maskX, y: tagY - sz1.height * 0.5 - 1, width: maskW, height: maskH)),
                     with: .color(theme.canvas.opacity(0.86))
@@ -2292,7 +2343,6 @@ private struct TokenSpectrogramOverlayCanvas: View {
                 leader.addLine(to: CGPoint(x: elbowX + (labelRight ? 6.5 : -6.5), y: elbowY))
                 context.stroke(leader, with: .color(theme.accent.opacity(0.75)), lineWidth: 0.75)
 
-                let textX = labelRight ? min(size.width - 2, elbowX + 9) : max(2, elbowX - 9)
                 let align: UnitPoint = labelRight ? .leading : .trailing
 
                 let line1 = Text(String(format: "PK.%02d  %@", pIdx + 1, formatTokensShort(safeRoundedInt(ridge.peakValue, min: 0)).uppercased()))
@@ -2306,9 +2356,16 @@ private struct TokenSpectrogramOverlayCanvas: View {
                 let r2 = context.resolve(line2)
                 let sz1 = r1.measure(in: size)
                 let sz2 = r2.measure(in: size)
-                let maskW = max(sz1.width, sz2.width) + 5
+                let contentW = max(sz1.width, sz2.width)
+                let maskW = contentW + 5
                 let maskH = sz1.height + sz2.height + 2.5
-                let maskX = labelRight ? (textX - 2.5) : (textX - maskW + 2.5)
+                let minTextX = plotMinX + 4.5
+                let maxTextX = plotMaxX - 4.5
+                let textX: CGFloat = labelRight
+                    ? min(max(minTextX, maxTextX - contentW), max(minTextX, elbowX + 9))
+                    : max(min(maxTextX, minTextX + contentW), min(maxTextX, elbowX - 9))
+                let rawMaskX = labelRight ? (textX - 2.5) : (textX - maskW + 2.5)
+                let maskX = min(max(plotMinX + 2, rawMaskX), max(plotMinX + 2, plotMaxX - 2 - maskW))
                 context.fill(
                     Path(CGRect(x: maskX, y: elbowY - sz1.height * 0.5 - 1.5, width: maskW, height: maskH)),
                     with: .color(theme.canvas.opacity(0.84))

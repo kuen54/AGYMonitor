@@ -328,6 +328,23 @@ public enum InstrumentMath {
 
     // MARK: 1a. Topographic Ridgeline (Monotone Cubic Hermite Spline)
 
+    /// Edge-to-edge normalized X position (`0.0...1.0`) for a 1-based calendar day within a month.
+    /// Day 1 maps flush to `0.0`, the last day maps flush to `1.0`, and a single-day month centers at `0.5`.
+    public static func normalizedDayX(day: Int, daysInMonth: Int) -> Double {
+        guard daysInMonth > 1 else { return 0.5 }
+        let clampedDay = min(max(1, day), daysInMonth)
+        return Double(clampedDay - 1) / Double(daysInMonth - 1)
+    }
+
+    /// Nearest 1-based calendar day for a normalized X position (`0.0...1.0`) on the edge-to-edge scale.
+    /// Non-finite inputs clamp safely to `0.0` (Day 1).
+    public static func nearestDay(normalizedX: Double, daysInMonth: Int) -> Int {
+        guard daysInMonth > 1 else { return 1 }
+        let clampedX = normalizedX.isFinite ? min(1.0, max(0.0, normalizedX)) : 0.0
+        let rawDay = Int((clampedX * Double(daysInMonth - 1)).rounded()) + 1
+        return min(max(1, rawDay), daysInMonth)
+    }
+
     public static func buildTopographicRidges(
         dailyValues: [Double],
         layerCount: Int = 6,
@@ -351,7 +368,7 @@ public enum InstrumentMath {
         let n = sanitized.count
         let normalizedY = sanitized.map { min(1.0, max(0.0, $0 / maxVal)) }
         let anchors: [Point2D] = (0..<n).map { i in
-            let nx = n == 1 ? 0.5 : (Double(i) + 0.5) / Double(n)
+            let nx = normalizedDayX(day: i + 1, daysInMonth: n)
             return Point2D(x: nx, y: normalizedY[i])
         }
 
@@ -420,8 +437,7 @@ public enum InstrumentMath {
         }
 
         var out: [Point2D] = []
-        // Gentle ramp in from x=0 edge
-        out.append(Point2D(x: 0.0, y: anchors[0].y * 0.65))
+        out.reserveCapacity((n - 1) * samplesPerSegment + 1)
         for i in 0..<(n - 1) {
             let p0 = anchors[i]
             let p1 = anchors[i + 1]
@@ -439,7 +455,6 @@ public enum InstrumentMath {
             }
         }
         out.append(anchors[n - 1])
-        out.append(Point2D(x: 1.0, y: anchors[n - 1].y * 0.65))
         return out
     }
 
