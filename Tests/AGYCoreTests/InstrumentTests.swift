@@ -12,8 +12,8 @@ struct InstrumentTests {
         #expect(TelemetryVisualMode.classic.toggled == .instrument)
     }
 
-    @Test("Topographic ridges stay bounded in [0, 1], preserve exact peak day, and stack layers monotonically")
-    func topographicRidges() {
+    @Test("Topographic ridges stay bounded in [0, 1], align flush edge-to-edge, preserve exact peak day, and stack layers monotonically")
+    func topographicRidges() throws {
         let empty = InstrumentMath.buildTopographicRidges(dailyValues: [])
         #expect(empty.layers.isEmpty)
         #expect(empty.peakIndex == nil)
@@ -29,13 +29,43 @@ struct InstrumentTests {
         #expect(ridge.dayAnchors.count == daily.count)
         #expect(abs(ridge.dayAnchors[2].y - 1.0) < 0.0001)
 
-        // All sampled points stay strictly within normalized [0, 1] with zero spline overshoot
+        // Edge anchors sit strictly flush at x = 0.0 and x = 1.0
+        let firstAnchor = try #require(ridge.dayAnchors.first)
+        let lastAnchor = try #require(ridge.dayAnchors.last)
+        #expect(firstAnchor.x == 0.0)
+        #expect(lastAnchor.x == 1.0)
+        #expect(abs(firstAnchor.y - (10.0 / 250.0)) < 1e-12)
+        #expect(abs(lastAnchor.y - (120.0 / 250.0)) < 1e-12)
+
+        // Crest (layer 0) endpoints match anchors exactly — zero * 0.65 fake edge drop-off
+        let crest = try #require(ridge.layers.first?.points)
+        let crestFirst = try #require(crest.first)
+        let crestLast = try #require(crest.last)
+        #expect(crestFirst == firstAnchor)
+        #expect(crestLast == lastAnchor)
+        #expect(crest.count == (daily.count - 1) * 4 + 1)
+
+        // Strictly increasing X and bounded Y across every layer, with monotone zero-overshoot segments
         for layer in ridge.layers {
             for pt in layer.points {
                 #expect(pt.x >= 0.0 && pt.x <= 1.0)
                 #expect(pt.y >= 0.0 && pt.y <= 1.0)
             }
+            for i in 1..<layer.points.count {
+                #expect(layer.points[i].x > layer.points[i - 1].x)
+            }
         }
+        for segIdx in 0..<(daily.count - 1) {
+            let y0 = ridge.dayAnchors[segIdx].y
+            let y1 = ridge.dayAnchors[segIdx + 1].y
+            let lo = min(y0, y1) - 1e-9
+            let hi = max(y0, y1) + 1e-9
+            for s in 0...4 {
+                let pt = crest[segIdx * 4 + s]
+                #expect(pt.y >= lo && pt.y <= hi)
+            }
+        }
+
         // Lower contour factors sit underneath or equal to upper contour layers
         let topPts = ridge.layers[0].points
         let bottomPts = ridge.layers[5].points
@@ -43,6 +73,106 @@ struct InstrumentTests {
         for idx in topPts.indices {
             #expect(bottomPts[idx].y <= topPts[idx].y + 1e-9)
         }
+    }
+
+    @Test("Topographic ridges preserve full edge height when Day 1 and/or Last Day are peaks and center single-day months")
+    func topographicRidgeEdgeCases() throws {
+        // Both Day 1 and Last Day are peaks (1.0) — must stay at y == 1.0 on both edges (no * 0.65 drop-off)
+        let bothEdgePeaks = InstrumentMath.buildTopographicRidges(
+            dailyValues: [200, 50, 20, 80, 200],
+            layerCount: 3,
+            samplesPerDay: 4
+        )
+        #expect(bothEdgePeaks.dayAnchors.first == Point2D(x: 0.0, y: 1.0))
+        #expect(bothEdgePeaks.dayAnchors.last == Point2D(x: 1.0, y: 1.0))
+        let bothCrest = try #require(bothEdgePeaks.layers.first?.points)
+        #expect(bothCrest.first == Point2D(x: 0.0, y: 1.0))
+        #expect(bothCrest.last == Point2D(x: 1.0, y: 1.0))
+
+        // Day 1 peak only
+        let day1Peak = InstrumentMath.buildTopographicRidges(dailyValues: [100, 40, 10])
+        #expect(day1Peak.peakIndex == 0)
+        #expect(day1Peak.dayAnchors.first == Point2D(x: 0.0, y: 1.0))
+        #expect(day1Peak.layers.first?.points.first == Point2D(x: 0.0, y: 1.0))
+        #expect(day1Peak.layers.first?.points.last == Point2D(x: 1.0, y: 0.1))
+
+        // Last Day peak only (repro shape: quiet start, high ending day)
+        var lastDayHigh = [Double](repeating: 0, count: 30)
+        lastDayHigh[18] = 80
+        lastDayHigh[29] = 100
+        let lastPeak = InstrumentMath.buildTopographicRidges(dailyValues: lastDayHigh)
+        #expect(lastPeak.peakIndex == 29)
+        #expect(lastPeak.dayAnchors.first == Point2D(x: 0.0, y: 0.0))
+        #expect(lastPeak.dayAnchors.last == Point2D(x: 1.0, y: 1.0))
+        #expect(lastPeak.layers.first?.points.first == Point2D(x: 0.0, y: 0.0))
+        #expect(lastPeak.layers.first?.points.last == Point2D(x: 1.0, y: 1.0))
+
+        // Two-day month: anchors at 0.0 and 1.0, crest starts/ends strictly at anchors
+        let twoDay = InstrumentMath.buildTopographicRidges(dailyValues: [30, 60], samplesPerDay: 4)
+        #expect(twoDay.dayAnchors == [Point2D(x: 0.0, y: 0.5), Point2D(x: 1.0, y: 1.0)])
+        #expect(twoDay.layers.first?.points.first == Point2D(x: 0.0, y: 0.5))
+        #expect(twoDay.layers.first?.points.last == Point2D(x: 1.0, y: 1.0))
+
+        // Single-day month (n == 1): anchor at x == 0.5, flat crest spanning [0.0, 0.5, 1.0]
+        let singleDay = InstrumentMath.buildTopographicRidges(dailyValues: [42.0])
+        #expect(singleDay.peakIndex == 0)
+        #expect(singleDay.dayAnchors == [Point2D(x: 0.5, y: 1.0)])
+        #expect(singleDay.layers.first?.points == [
+            Point2D(x: 0.0, y: 1.0),
+            Point2D(x: 0.5, y: 1.0),
+            Point2D(x: 1.0, y: 1.0),
+        ])
+    }
+
+    @Test("normalizedDayX and nearestDay map edge-to-edge boundaries, midpoints, single-day, clamping, and non-finite inputs")
+    func edgeToEdgeDayCoordinateHelpers() {
+        // daysInMonth <= 1
+        for invalidCount in [-5, 0, 1] {
+            #expect(InstrumentMath.normalizedDayX(day: 1, daysInMonth: invalidCount) == 0.5)
+            #expect(InstrumentMath.normalizedDayX(day: 15, daysInMonth: invalidCount) == 0.5)
+            #expect(InstrumentMath.nearestDay(normalizedX: 0.0, daysInMonth: invalidCount) == 1)
+            #expect(InstrumentMath.nearestDay(normalizedX: 0.5, daysInMonth: invalidCount) == 1)
+            #expect(InstrumentMath.nearestDay(normalizedX: 1.0, daysInMonth: invalidCount) == 1)
+            #expect(InstrumentMath.nearestDay(normalizedX: .nan, daysInMonth: invalidCount) == 1)
+        }
+
+        // Standard 30-day & 31-day boundaries and midpoints
+        #expect(InstrumentMath.normalizedDayX(day: 1, daysInMonth: 30) == 0.0)
+        #expect(InstrumentMath.normalizedDayX(day: 30, daysInMonth: 30) == 1.0)
+        #expect(abs(InstrumentMath.normalizedDayX(day: 15, daysInMonth: 30) - (14.0 / 29.0)) < 1e-12)
+        #expect(InstrumentMath.normalizedDayX(day: 1, daysInMonth: 31) == 0.0)
+        #expect(InstrumentMath.normalizedDayX(day: 16, daysInMonth: 31) == 0.5)
+        #expect(InstrumentMath.normalizedDayX(day: 31, daysInMonth: 31) == 1.0)
+
+        // Day clamping in normalizedDayX
+        #expect(InstrumentMath.normalizedDayX(day: -10, daysInMonth: 30) == 0.0)
+        #expect(InstrumentMath.normalizedDayX(day: 0, daysInMonth: 30) == 0.0)
+        #expect(InstrumentMath.normalizedDayX(day: 31, daysInMonth: 30) == 1.0)
+        #expect(InstrumentMath.normalizedDayX(day: 999, daysInMonth: 30) == 1.0)
+
+        // Exact round-trip for every day across 2, 28, 29, 30, 31-day months
+        for daysInMonth in [2, 28, 29, 30, 31] {
+            for day in 1...daysInMonth {
+                let nx = InstrumentMath.normalizedDayX(day: day, daysInMonth: daysInMonth)
+                #expect(nx >= 0.0 && nx <= 1.0)
+                #expect(InstrumentMath.nearestDay(normalizedX: nx, daysInMonth: daysInMonth) == day)
+            }
+        }
+
+        // Midpoint and boundary rounding in nearestDay
+        #expect(InstrumentMath.nearestDay(normalizedX: 0.0, daysInMonth: 31) == 1)
+        #expect(InstrumentMath.nearestDay(normalizedX: 0.5, daysInMonth: 31) == 16)
+        #expect(InstrumentMath.nearestDay(normalizedX: 1.0, daysInMonth: 31) == 31)
+        #expect(InstrumentMath.nearestDay(normalizedX: 0.5, daysInMonth: 30) == 16) // 14.5 rounds to 15 -> day 16
+        #expect(InstrumentMath.nearestDay(normalizedX: 0.49, daysInMonth: 2) == 1)
+        #expect(InstrumentMath.nearestDay(normalizedX: 0.5, daysInMonth: 2) == 2)
+
+        // Out-of-bounds clamping and non-finite inputs in nearestDay
+        #expect(InstrumentMath.nearestDay(normalizedX: -0.25, daysInMonth: 30) == 1)
+        #expect(InstrumentMath.nearestDay(normalizedX: 1.25, daysInMonth: 30) == 30)
+        #expect(InstrumentMath.nearestDay(normalizedX: .nan, daysInMonth: 30) == 1)
+        #expect(InstrumentMath.nearestDay(normalizedX: .infinity, daysInMonth: 30) == 1)
+        #expect(InstrumentMath.nearestDay(normalizedX: -.infinity, daysInMonth: 30) == 1)
     }
 
     @Test("Borehole slices normalize contiguous [0, 1] vertical bounds and enforce minimum slice height")

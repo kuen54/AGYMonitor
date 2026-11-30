@@ -377,7 +377,9 @@ struct TopographicRidgeChart: View {
         }
 
         var labels: Set<Int> = [1, totalDays]
-        for d in stride(from: 5, through: max(5, totalDays - 3), by: 5) { labels.insert(d) }
+        if totalDays >= 8 {
+            for d in stride(from: 5, through: totalDays - 3, by: 5) { labels.insert(d) }
+        }
         self.labelDays = labels.sorted()
 
         let nowComps = AppDate.gregorian.dateComponents([.year, .month, .day], from: Date())
@@ -429,6 +431,7 @@ struct TopographicRidgeChart: View {
                         isRecessed: focusedModelId != nil,
                         theme: theme
                     )
+                    .padding(.horizontal, -9)
                     .allowsHitTesting(false)
 
                     // Single continuous O(1) hover tracking rect (replaces 31 per-day tracking views)
@@ -438,8 +441,10 @@ struct TopographicRidgeChart: View {
                             switch phase {
                             case .active(let pt):
                                 let w = max(1.0, Double(geo.size.width))
-                                let nx = min(0.999999, max(0.0, Double(pt.x) / w))
-                                let nextDay = min(daysInMonth, max(1, Int(floor(nx * Double(daysInMonth))) + 1))
+                                let nextDay = InstrumentMath.nearestDay(
+                                    normalizedX: Double(pt.x) / w,
+                                    daysInMonth: daysInMonth
+                                )
                                 inspection.syncScope(inspectionScope)
                                 if inspection.target != nextDay {
                                     inspection.setTarget(nextDay)
@@ -518,18 +523,19 @@ struct TopographicRidgeChart: View {
         let todayDay = todayNumberIfViewingCurrentMonth
         return VStack(spacing: 3) {
             Canvas { context, size in
-                let count = max(1, daysInMonth)
-                let slotW = size.width / CGFloat(count)
+                guard daysInMonth >= 1 else { return }
                 var minorTicks = Path()
                 var majorTicks = Path()
                 var todayTick = Path()
 
                 for day in 1...daysInMonth {
-                    let cx = (CGFloat(day) - 0.5) * slotW
+                    let nx = InstrumentMath.normalizedDayX(day: day, daysInMonth: daysInMonth)
+                    let cx = CGFloat(nx) * size.width
                     let isMajor = labelSet.contains(day)
                     let isToday = (day == todayDay)
                     let tickH: CGFloat = isMajor ? 4.0 : 2.0
-                    let rect = CGRect(x: cx - 0.4, y: 0, width: 0.8, height: tickH)
+                    let tickX = min(max(0, cx - 0.4), max(0, size.width - 0.8))
+                    let rect = CGRect(x: tickX, y: 0, width: 0.8, height: tickH)
                     if isToday {
                         todayTick.addRect(rect)
                     } else if isMajor {
@@ -547,21 +553,51 @@ struct TopographicRidgeChart: View {
             }
             .frame(height: 4)
 
-            GeometryReader { geo in
-                let slotW = geo.size.width / CGFloat(max(1, daysInMonth))
-                ZStack(alignment: .leading) {
-                    ForEach(labelDays, id: \.self) { day in
-                        Text(String(format: "%02d", day))
-                            .font(.system(size: 7.5, weight: .regular, design: .monospaced))
-                            .foregroundColor(day == todayDay ? theme.accent : theme.inkMuted)
-                            .position(x: (CGFloat(day) - 0.5) * slotW, y: 4.5)
+            Canvas { context, size in
+                for day in labelDays {
+                    let label = Text(String(format: "%02d", day))
+                        .font(.system(size: 7.5, weight: .regular, design: .monospaced))
+                        .foregroundColor(day == todayDay ? theme.accent : theme.inkMuted)
+                    let x: CGFloat
+                    let anchor: UnitPoint
+                    if daysInMonth <= 1 {
+                        x = CGFloat(InstrumentMath.normalizedDayX(day: day, daysInMonth: daysInMonth)) * size.width
+                        anchor = .center
+                    } else if day == 1 {
+                        x = 0
+                        anchor = .leading
+                    } else if day == daysInMonth {
+                        x = size.width
+                        anchor = .trailing
+                    } else {
+                        x = CGFloat(InstrumentMath.normalizedDayX(day: day, daysInMonth: daysInMonth)) * size.width
+                        anchor = .center
                     }
-                    if let today = todayDay {
-                        Rectangle()
-                            .fill(theme.accent)
-                            .frame(width: 3, height: 3)
-                            .position(x: (CGFloat(today) - 0.5) * slotW, y: 10.5)
+                    context.draw(label, at: CGPoint(x: x, y: 4.5), anchor: anchor)
+                }
+
+                if let today = todayDay, today >= 1, today <= daysInMonth {
+                    let todayLabel = Text(String(format: "%02d", today))
+                        .font(.system(size: 7.5, weight: .regular, design: .monospaced))
+                        .foregroundColor(theme.accent)
+                    let labelW = context.resolve(todayLabel).measure(in: size).width
+                    let cx = CGFloat(InstrumentMath.normalizedDayX(day: today, daysInMonth: daysInMonth)) * size.width
+                    let rawCenterX: CGFloat
+                    if daysInMonth <= 1 {
+                        rawCenterX = cx
+                    } else if today == 1 {
+                        rawCenterX = labelW * 0.5
+                    } else if today == daysInMonth {
+                        rawCenterX = size.width - labelW * 0.5
+                    } else {
+                        rawCenterX = cx
                     }
+                    let maxCenter = max(1.5, size.width - 1.5)
+                    let dotCenterX = min(max(1.5, rawCenterX), maxCenter)
+                    context.fill(
+                        Path(CGRect(x: dotCenterX - 1.5, y: 10.5 - 1.5, width: 3, height: 3)),
+                        with: .color(theme.accent)
+                    )
                 }
             }
             .frame(height: 12)
@@ -619,8 +655,15 @@ private struct StaticTopographicTerrainCanvas: View, Equatable {
                     with: .color(avgRuleColor.opacity(theme.isDark ? 0.56 : 0.50)),
                     style: StrokeStyle(lineWidth: 0.75, dash: [2.5, 3.5])
                 )
-                let leftClear = sampleRidgeCrestNormY(outerPoints: outerPoints, at: 0.04)
-                    <= sampleRidgeCrestNormY(outerPoints: outerPoints, at: 0.96)
+                let leftEdgePeak = max(
+                    sampleRidgeCrestNormY(outerPoints: outerPoints, at: 0.0),
+                    sampleRidgeCrestNormY(outerPoints: outerPoints, at: 0.04)
+                )
+                let rightEdgePeak = max(
+                    sampleRidgeCrestNormY(outerPoints: outerPoints, at: 1.0),
+                    sampleRidgeCrestNormY(outerPoints: outerPoints, at: 0.96)
+                )
+                let leftClear = leftEdgePeak <= rightEdgePeak
                 let avgTag = Text("AVG")
                     .font(.system(size: 6.5, weight: .medium, design: .monospaced))
                     .foregroundColor(avgRuleColor.opacity(theme.isDark ? 0.90 : 0.84))
@@ -713,7 +756,7 @@ private struct StaticTopographicTerrainCanvas: View, Equatable {
                 // 2c. Deterministic organic stipple particle cloud along ridge crest (batched Paths)
                 let stepX: CGFloat = 2.3
                 let stepY: CGFloat = 2.3
-                let cols = Int(size.width / stepX)
+                let cols = Int(ceil(size.width / stepX))
                 let rows = Int((baseY - topPad + 4) / stepY)
                 var peakDots = Path()
                 var denseDots = Path()
@@ -736,7 +779,8 @@ private struct StaticTopographicTerrainCanvas: View, Equatable {
                         let jy = (Double((h >> 8) & 0xFF) / 255.0 - 0.5) * Double(stepY) * 0.92
                         let gx = px + CGFloat(jx)
                         let gy = basePy + CGFloat(jy)
-                        guard gx >= 0, gx <= size.width, gy <= baseY - 1 else { continue }
+                        let dotSize: CGFloat = ((h >> 26) & 1 == 0) ? 1.0 : 1.3
+                        guard gx >= 0, gx + dotSize <= size.width, gy <= baseY - 1 else { continue }
 
                         let distBelow = gy - crestY
                         let prob: Double
@@ -751,7 +795,6 @@ private struct StaticTopographicTerrainCanvas: View, Equatable {
 
                         let roll = Double((h >> 16) & 0x3FF) / 1023.0
                         if roll < prob {
-                            let dotSize: CGFloat = ((h >> 26) & 1 == 0) ? 1.0 : 1.3
                             let rect = CGRect(x: gx, y: gy, width: dotSize, height: dotSize)
                             if theme.isMultiColorSpectrum {
                                 let elev = Double(max(0, min(1, (baseY - gy) / usableH)))
@@ -956,13 +999,17 @@ private struct TopographicOverlayCanvas: View {
 
     var body: some View {
         Canvas { context, size in
+            let bleedX: CGFloat = 9
+            let plotW = max(1, size.width - 2 * bleedX)
+            let plotMinX = bleedX
+            let plotMaxX = bleedX + plotW
             let topPad: CGFloat = 22
             let baseY = size.height - 1
             let usableH = max(20, baseY - topPad)
             let outerPoints = ridge.layers.first?.points ?? []
 
             func toPt(_ p: Point2D) -> CGPoint {
-                CGPoint(x: CGFloat(p.x) * size.width, y: baseY - CGFloat(p.y) * usableH)
+                CGPoint(x: bleedX + CGFloat(p.x) * plotW, y: baseY - CGFloat(p.y) * usableH)
             }
 
             // Pre-compute peak HUD exclusion rect so sky calibration `+` never collides with callout text
@@ -974,20 +1021,24 @@ private struct TopographicOverlayCanvas: View {
                 let labelRight = anchor.x < 0.62
                 let elbowX = peakPt.x + (labelRight ? 18 : -18)
                 let elbowY = max(11, peakPt.y - 6)
-                let textX = labelRight ? min(size.width - 2, elbowX + 10) : max(2, elbowX - 10)
+                let textX = labelRight
+                    ? min(plotMaxX - 2, max(plotMinX + 2, elbowX + 10))
+                    : max(plotMinX + 2, min(plotMaxX - 2, elbowX - 10))
                 let boxW: CGFloat = 94
-                let minX = labelRight ? (textX - 6) : (textX - boxW)
-                return CGRect(x: minX, y: elbowY - 12, width: boxW + 8, height: 32)
+                let rawMinX = labelRight ? (textX - 6) : (textX - boxW)
+                let clampedMinX = max(plotMinX + 2, min(plotMaxX - 2, rawMinX))
+                let clampedMaxX = min(plotMaxX - 2, max(clampedMinX, rawMinX + boxW + 8))
+                return CGRect(x: clampedMinX, y: elbowY - 12, width: clampedMaxX - clampedMinX, height: 32)
             }()
 
             // 1. Batched coordinate-anchored survey `+` calibration crosses in clear sky above the ridge
             var skyCrosses = Path()
-            let gridDays = stride(from: 5, through: max(5, daysInMonth - 2), by: 5)
+            let gridDays = daysInMonth >= 7 ? Array(stride(from: 5, through: daysInMonth - 2, by: 5)) : []
             let gridElevs: [Double] = [0.34, 0.67, 0.96]
             for d in gridDays {
-                let nx = (Double(d) - 0.5) / Double(max(1, daysInMonth))
+                let nx = InstrumentMath.normalizedDayX(day: d, daysInMonth: daysInMonth)
                 let crestY = baseY - CGFloat(sampleRidgeCrestNormY(outerPoints: outerPoints, at: nx)) * usableH
-                let mx = CGFloat(nx) * size.width
+                let mx = bleedX + CGFloat(nx) * plotW
                 for elev in gridElevs {
                     let my = baseY - CGFloat(elev) * usableH
                     guard my < crestY - 13 else { continue }
@@ -1042,8 +1093,8 @@ private struct TopographicOverlayCanvas: View {
                 context.stroke(leader, with: .color(theme.accent.opacity(0.75)), lineWidth: 0.75)
 
                 let textX = labelRight
-                    ? min(size.width - 2, elbowX + 10)
-                    : max(2, elbowX - 10)
+                    ? min(plotMaxX - 2, max(plotMinX + 2, elbowX + 10))
+                    : max(plotMinX + 2, min(plotMaxX - 2, elbowX - 10))
                 let align: UnitPoint = labelRight ? .leading : .trailing
 
                 let line1 = Text(String(format: "PK.%02d  %@", pIdx + 1, formatCost(ridge.peakValue)))
@@ -1068,8 +1119,8 @@ private struct TopographicOverlayCanvas: View {
                 context.stroke(vline, with: .color(theme.accent.opacity(0.55)), lineWidth: 0.75)
 
                 var hline = Path()
-                hline.move(to: CGPoint(x: 0, y: pt.y))
-                hline.addLine(to: CGPoint(x: size.width, y: pt.y))
+                hline.move(to: CGPoint(x: plotMinX, y: pt.y))
+                hline.addLine(to: CGPoint(x: plotMaxX, y: pt.y))
                 context.stroke(
                     hline,
                     with: .color(theme.accent.opacity(0.36)),
@@ -1087,11 +1138,6 @@ private struct TopographicOverlayCanvas: View {
                     with: .color(theme.accent)
                 )
 
-                let labelRight = anchor.x < 0.62
-                let tagX = pt.x + (labelRight ? 11 : -11)
-                let tagY = max(12, min(baseY - 18, pt.y - 7))
-                let align: UnitPoint = labelRight ? .leading : .trailing
-
                 let hudLine1 = Text(String(format: "D%02d  %@", day, formatCostTabular(hoveredCost)))
                     .font(.system(size: 8, weight: .semibold, design: .monospaced))
                     .foregroundColor(theme.accent)
@@ -1099,8 +1145,25 @@ private struct TopographicOverlayCanvas: View {
                     .font(.system(size: 6.8, weight: .regular, design: .monospaced))
                     .foregroundColor(theme.inkSecondary)
 
-                context.draw(hudLine1, at: CGPoint(x: tagX, y: tagY), anchor: align)
-                context.draw(hudLine2, at: CGPoint(x: tagX, y: tagY + 9), anchor: align)
+                let resolved1 = context.resolve(hudLine1)
+                let resolved2 = context.resolve(hudLine2)
+                let hudW = max(resolved1.measure(in: size).width, resolved2.measure(in: size).width)
+
+                let labelRight = anchor.x < 0.62
+                let rawTagX = pt.x + (labelRight ? 11 : -11)
+                let tagX: CGFloat
+                if labelRight {
+                    let maxStart = max(plotMinX + 2, plotMaxX - 2 - hudW)
+                    tagX = min(maxStart, max(plotMinX + 2, rawTagX))
+                } else {
+                    let minEnd = min(plotMaxX - 2, plotMinX + 2 + hudW)
+                    tagX = max(minEnd, min(plotMaxX - 2, rawTagX))
+                }
+                let tagY = max(12, min(baseY - 18, pt.y - 7))
+                let align: UnitPoint = labelRight ? .leading : .trailing
+
+                context.draw(resolved1, at: CGPoint(x: tagX, y: tagY), anchor: align)
+                context.draw(resolved2, at: CGPoint(x: tagX, y: tagY + 9), anchor: align)
             }
         }
     }
