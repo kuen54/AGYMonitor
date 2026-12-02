@@ -1055,4 +1055,72 @@ struct QuotaParserTests {
             ) == nil
         )
     }
+
+    @Test("Decodes antigravityUnifiedStateSync.oauthToken protobuf fallback with expiry & freshness guards")
+    func extractUnifiedStateSyncAccessTokenFallback() throws {
+        let now = try #require(AppDate.parseISO8601("2026-12-02T10:00:00Z"))
+        let futureSec = UInt64(now.addingTimeInterval(1800).timeIntervalSince1970)
+        let pastSec = UInt64(now.addingTimeInterval(-3600).timeIntervalSince1970)
+
+        // Observed Antigravity Desktop wire format:
+        // outer f1 -> entry { f1: "oauthTokenInfoSentinelKey", f2: value { f1: base64(inner) } }
+        // inner { f1: "ya29....", f2: "Bearer", f3: "1//refresh...", f4: Timestamp { f1: sec } }
+        let futureInner = ProtobufWire.encodeStringField(1, "ya29.unified-sync-fresh-token")
+            + ProtobufWire.encodeStringField(2, "Bearer")
+            + ProtobufWire.encodeStringField(3, "1//refresh-token-never-returned")
+            + ProtobufWire.encodeBytesField(4, ProtobufWire.encodeVarintField(1, futureSec))
+        let futureWrapped = makeUnifiedSyncWrapper(sentinel: "oauthTokenInfoSentinelKey", innerBytes: futureInner)
+
+        // 1-arg pure decode works deterministically without clock dependency
+        #expect(AGYQuotaParser.extractUnifiedStateSyncAccessToken(futureWrapped) == "ya29.unified-sync-fresh-token")
+
+        // Explicit future protobuf expiry overrides stale file mtime
+        let staleMtime = now.addingTimeInterval(-3 * 3600)
+        #expect(
+            AGYQuotaParser.extractUnifiedStateSyncAccessToken(
+                futureWrapped,
+                fileModifiedAt: staleMtime,
+                now: now
+            ) == "ya29.unified-sync-fresh-token"
+        )
+
+        // Explicit expired protobuf expiry is rejected even when file mtime is fresh
+        let freshMtime = now.addingTimeInterval(-60)
+        let expiredInner = ProtobufWire.encodeStringField(1, "ya29.unified-sync-expired-token")
+            + ProtobufWire.encodeStringField(2, "Bearer")
+            + ProtobufWire.encodeBytesField(4, ProtobufWire.encodeVarintField(1, pastSec))
+        let expiredWrapped = makeUnifiedSyncWrapper(sentinel: "oauthTokenInfoSentinelKey", innerBytes: expiredInner)
+        #expect(AGYQuotaParser.extractUnifiedStateSyncAccessToken(expiredWrapped) == "ya29.unified-sync-expired-token")
+        #expect(
+            AGYQuotaParser.extractUnifiedStateSyncAccessToken(
+                expiredWrapped,
+                fileModifiedAt: freshMtime,
+                now: now
+            ) == nil
+        )
+
+        // Without explicit expiry field, falls back to fileModifiedAt freshness guard when `now` is supplied
+        let noExpiryInner = ProtobufWire.encodeStringField(1, "ya29.unified-sync-no-expiry")
+            + ProtobufWire.encodeStringField(2, "Bearer")
+        let nonNestedWrapped = makeUnifiedSyncWrapper(sentinel: "oauthTokenInfoSentinelKey", innerBytes: noExpiryInner, nestedEntry: false)
+        #expect(AGYQuotaParser.extractUnifiedStateSyncAccessToken(nonNestedWrapped) == "ya29.unified-sync-no-expiry")
+        #expect(AGYQuotaParser.extractUnifiedStateSyncAccessToken(nonNestedWrapped, fileModifiedAt: freshMtime, now: now) == "ya29.unified-sync-no-expiry")
+        #expect(AGYQuotaParser.extractUnifiedStateSyncAccessToken(nonNestedWrapped, fileModifiedAt: staleMtime, now: now) == nil)
+
+        // Refresh-token-only payload, IDE authState JSON without ya29, and malformed inputs return nil
+        let refreshOnly = makeUnifiedSyncWrapper(
+            sentinel: "oauthTokenInfoSentinelKey",
+            innerBytes: ProtobufWire.encodeStringField(3, "1//only-refresh-token")
+        )
+        #expect(AGYQuotaParser.extractUnifiedStateSyncAccessToken(refreshOnly) == nil)
+
+        let ideContextOnly = makeUnifiedSyncWrapper(
+            sentinel: "authStateWithContextSentinelKey",
+            innerBytes: Data(#"{"state":"authenticated","email":"dev@example.com"}"#.utf8)
+        )
+        #expect(AGYQuotaParser.extractUnifiedStateSyncAccessToken(ideContextOnly) == nil)
+
+        #expect(AGYQuotaParser.extractUnifiedStateSyncAccessToken("") == nil)
+        #expect(AGYQuotaParser.extractUnifiedStateSyncAccessToken("not-valid-base64-$$$") == nil)
+    }
 }

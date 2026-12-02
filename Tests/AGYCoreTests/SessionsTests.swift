@@ -905,4 +905,90 @@ struct SessionsTests {
         #expect(!termScript.contains("\u{00}") && !termScript.contains("\u{7F}"))
         #expect(!itermScript.contains("\u{00}") && !itermScript.contains("\u{7F}"))
     }
+
+    @Test("Parses enriched swarm members (desired_model, wait_since date/seq, last_read_seq), daemon hub JSON, and error-suppressed doneUnseen")
+    func swarmMemberEnrichmentDaemonHubAndFaultDoneSuppression() throws {
+        let swarmJSON = """
+        {
+          "title": "Deep Telemetry Swarm",
+          "members": {
+            "live-sensor": {
+              "conversation_id": "cid-live-1",
+              "role": "worker",
+              "phase": "RUNNING",
+              "wake_mode": "working",
+              "killed": false,
+              "applied_model": "gemini-4-neon-xhigh",
+              "desired_model": "gemini-4-carbon-high",
+              "wait_since": 14,
+              "last_read_seq": 20
+            },
+            "verifier": {
+              "conversation_id": "cid-ver-2",
+              "role": "worker",
+              "phase": "WAITING",
+              "wake_mode": "mentions",
+              "killed": false,
+              "desired_model": "claude-opus-5-5-high",
+              "wait_since": "2026-12-02T09:30:00Z",
+              "last_read_seq": 5
+            },
+            "bad-bools": {
+              "conversation_id": "cid-bool-3",
+              "role": "worker",
+              "phase": "RUNNING",
+              "wait_since": true,
+              "last_read_seq": false
+            }
+          }
+        }
+        """
+        let parsed = try #require(SessionLogic.parseSwarmMembersJSON(Data(swarmJSON.utf8)))
+        #expect(parsed.title == "Deep Telemetry Swarm")
+        #expect(parsed.members.count == 3)
+        let byName = Dictionary(uniqueKeysWithValues: parsed.members.map { ($0.name, $0) })
+
+        let live = try #require(byName["live-sensor"])
+        #expect(live.desiredModel == "gemini-4-carbon-high")
+        #expect(live.waitSince == nil)
+        #expect(live.waitSinceSeq == 14)
+        #expect(live.lastReadSeq == 20)
+        #expect(live.isActivelyWorking == true)
+
+        let ver = try #require(byName["verifier"])
+        #expect(ver.desiredModel == "claude-opus-5-5-high")
+        #expect(ver.waitSince == AppDate.parseISO8601("2026-12-02T09:30:00Z"))
+        #expect(ver.waitSinceSeq == nil)
+        #expect(ver.lastReadSeq == 5)
+
+        let bad = try #require(byName["bad-bools"])
+        #expect(bad.waitSince == nil)
+        #expect(bad.waitSinceSeq == nil)
+        #expect(bad.lastReadSeq == nil)
+
+        // Daemon hub_*.json parsing
+        let hubJSON = #"{"pid":55449,"httpPort":51234,"httpsPort":51235,"csrfToken":"tok-abc-123"}"#
+        let hub = try #require(SessionLogic.parseDaemonHubJSON(Data(hubJSON.utf8)))
+        #expect(hub == AGYDaemonHubInfo(pid: 55449, httpPort: 51234, csrfToken: "tok-abc-123"))
+        #expect(SessionLogic.parseDaemonHubJSON(Data(#"{"pid":0,"httpPort":51234,"csrfToken":"x"}"#.utf8)) == nil)
+        #expect(SessionLogic.parseDaemonHubJSON(Data(#"{"pid":123,"httpPort":99999,"csrfToken":"x"}"#.utf8)) == nil)
+        #expect(SessionLogic.parseDaemonHubJSON(Data(#"{"pid":true,"httpPort":8080,"csrfToken":"x"}"#.utf8)) == nil)
+
+        // SessionInfo waitReason maps status=9 waitingToolName cleanly
+        let cmdWait = SessionInfo(pid: 1, sessionId: "s-cmd", cwd: "/tmp", status: .waiting, waitingToolName: "run_command")
+        let askWait = SessionInfo(pid: 2, sessionId: "s-ask", cwd: "/tmp", status: .waiting, waitingToolName: "ask_question")
+        #expect(cmdWait.waitReason == .needsConfirmation)
+        #expect(askWait.waitReason == .needsInput)
+
+        // Faulted session transitioning busy -> idle MUST NOT enter doneUnseen or justFinished
+        let prev: [String: SessionStatus] = ["s-err": .busy, "s-ok": .busy]
+        let cur: [SessionInfo] = [
+            SessionInfo(pid: 1, sessionId: "s-err", cwd: "/tmp", status: .idle, hasError: true, faultReason: "STREAM ERROR"),
+            SessionInfo(pid: 2, sessionId: "s-ok", cwd: "/tmp", status: .idle, hasError: false),
+        ]
+        #expect(SessionLogic.justFinished(previous: prev, current: cur) == ["s-ok"])
+        let stepped = SessionLogic.stepDoneUnseen(prev: prev, current: cur, doneUnseen: ["s-err": 100.0], seenAll: false, now: 200.0)
+        #expect(stepped.doneUnseen["s-err"] == nil)
+        #expect(stepped.doneUnseen["s-ok"] == 200.0)
+    }
 }

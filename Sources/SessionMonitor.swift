@@ -321,7 +321,7 @@ final class SessionMonitor {
                 probedLockless.insert(cid)
                 let tx = readCachedTranscript(sessionId: cid)
                 let db = readCachedConversationDBTelemetry(sessionId: cid, modelHint: tx?.tailSummary.latestModel, maxActivityAgeForOpen: 600.0, now: now)
-                if (tx?.tailSummary.lastStepStatus != .error && (Self.isFresh(tx?.mtime, now: now, maxAge: 300) || Self.isFresh(db?.lastObservedActivityAt, now: now, maxAge: 300)))
+                if (tx?.tailSummary.lastStepHadError != true && db?.trailingFault == nil && (Self.isFresh(tx?.mtime, now: now, maxAge: 300) || Self.isFresh(db?.lastObservedActivityAt, now: now, maxAge: 300)))
                     || (db?.activeGeneratingStep != nil && Self.isFresh(db?.lastObservedActivityAt, now: now, maxAge: 600)) {
                     if let tx = tx { preloadedTx[cid] = tx }
                     if let db = db { preloadedDB[cid] = db }
@@ -344,23 +344,46 @@ final class SessionMonitor {
             let merged = LiveTPSTracker.mergeSamples(transcript: tx?.tailSummary.recentOutputSamples ?? [], db: db?.completedSamples ?? [])
             if !merged.isEmpty { samplesBySession[sid] = merged }
             if let g = db?.activeGeneratingStep { genBySession[sid] = g }
-            if let h = tx?.tailSummary.latestModel?.trimmingCharacters(in: .whitespacesAndNewlines), !h.isEmpty { hintBySession[sid] = h }
+            if let h = (tx?.tailSummary.latestModel ?? db?.latestModelId)?.trimmingCharacters(in: .whitespacesAndNewlines), !h.isEmpty { hintBySession[sid] = h }
         }
 
         for c in candidates {
             liveIds.insert(c.id)
             let synth = c.id.hasPrefix("proc-"), tx = synth ? nil : (preloadedTx[c.id] ?? readCachedTranscript(sessionId: c.id))
             let hasWorkers = swarmBusyCoords.contains(c.id)
-            let own = SessionLogic.resolveLiveSessionStatus(swarmWorkerBusy: false, rawStatus: c.meta?.rawStatus, notFullyIdle: c.meta?.notFullyIdle ?? false, transcriptSummary: tx?.tailSummary, transcriptFileMtime: tx?.mtime, now: now)
-            var status: SessionStatus = hasWorkers ? .busy : own.status, waitFor: String? = hasWorkers ? nil : own.waitingFor
-            let rootDB = synth ? nil : (preloadedDB[c.id] ?? readCachedConversationDBTelemetry(sessionId: c.id, modelHint: tx?.tailSummary.latestModel, maxActivityAgeForOpen: status == .busy ? nil : 120.0, now: now))
+            let rootDB = synth ? nil : (preloadedDB[c.id] ?? readCachedConversationDBTelemetry(sessionId: c.id, modelHint: tx?.tailSummary.latestModel, maxActivityAgeForOpen: nil, now: now))
+            let resolved = SessionLogic.resolveLiveSessionDetail(
+                swarmWorkerBusy: hasWorkers,
+                rawStatus: c.meta?.rawStatus,
+                notFullyIdle: c.meta?.notFullyIdle ?? false,
+                transcriptSummary: tx?.tailSummary,
+                transcriptFileMtime: tx?.mtime,
+                dbTelemetry: rootDB,
+                now: now
+            )
+            let own = SessionLogic.resolveLiveSessionStatus(
+                swarmWorkerBusy: false,
+                rawStatus: c.meta?.rawStatus,
+                notFullyIdle: c.meta?.notFullyIdle ?? false,
+                transcriptSummary: tx?.tailSummary,
+                transcriptFileMtime: tx?.mtime,
+                now: now,
+                waitingToolGate: rootDB?.activeWaitingToolGate,
+                trailingFault: rootDB?.trailingFault
+            )
+            let status = resolved.status, waitFor = resolved.waitingFor
             let freshGen = rootDB?.activeGeneratingStep != nil && Self.isFresh(rootDB?.lastObservedActivityAt, now: now, maxAge: 120.0)
-            if status == .idle && freshGen {
-                status = .busy
-                waitFor = nil
-            }
-            if let ts = tx?.tailSummary, let used = ts.latestContextUsedTokens {
-                contextSnaps[c.id] = SessionContextSnapshot.make(model: ts.latestModel ?? "", usedTokens: used, cacheHitRatio: ts.latestCacheHitRatio)
+            if let used = tx?.tailSummary.latestContextUsedTokens ?? rootDB?.latestContextUsedTokens {
+                let modelStr = tx?.tailSummary.latestModel ?? rootDB?.latestModelId ?? ""
+                let cacheHit = tx?.tailSummary.latestCacheHitRatio ?? rootDB?.latestCacheHitRatio
+                let lastPlannerAt = rootDB?.lastPlannerCompletedAt ?? tx?.tailSummary.lastPlannerTimestamp
+                let compactions = max(rootDB?.compactionCount ?? 0, tx?.tailSummary.checkpointCount ?? 0)
+                contextSnaps[c.id] = SessionContextSnapshot.make(
+                    model: modelStr, usedTokens: used, cacheHitRatio: cacheHit,
+                    runtimeContextLimit: rootDB?.runtimeContextLimit,
+                    lastPlannerTurnAt: lastPlannerAt, now: Date(timeIntervalSince1970: now),
+                    isLive: true, compactionCount: compactions
+                )
             }
             if status == .busy {
                 let pending = tx?.tailSummary.pendingToolNames ?? []
@@ -379,10 +402,13 @@ final class SessionMonitor {
             let txSec = tx?.tailSummary.lastStepAt.map(\.timeIntervalSince1970) ?? tx?.mtime ?? 0
             let bestMs = max(c.meta?.updatedAtMs ?? 0, max(txSec, rootDB?.lastObservedActivityAt ?? 0) * 1000)
             let validMs: Double? = bestMs > AITitleReader.minValidEpochSec * 1000 ? bestMs : nil
+            let swarmWorkers = swarmCache[c.id]?.liveWorkerIds.count ?? 0
             built.append(SessionInfo(
                 pid: c.pid, sessionId: c.id, cwd: c.cwd, status: status, waitingFor: waitFor,
                 startedAt: validMs, updatedAt: validMs, statusUpdatedAt: validMs, version: nil, kind: "interactive",
-                entrypoint: c.surface == AGYSurface.cli.rawValue ? "cli" : c.surface, surface: c.surface
+                entrypoint: c.surface == AGYSurface.cli.rawValue ? "cli" : c.surface, surface: c.surface,
+                waitingToolName: resolved.waitingToolName, hasError: resolved.hasError, faultReason: resolved.faultReason,
+                swarmWorkerCount: swarmWorkers
             ))
         }
 
@@ -628,19 +654,56 @@ final class SessionMonitor {
         if let hit = conversationDBCache[sessionId], hit.path == chosen.0, hit.stamp == chosen.1, hit.hint == cleanHint { return hit.tel }
         if let maxAge = maxActivityAgeForOpen, let nowTs = now, !(chosen.1.activityMtime > AITitleReader.minValidEpochSec && (nowTs - chosen.1.activityMtime) <= maxAge) { return nil }
 
-        let result: (rows: [ConversationDBStepRow]?, incompatible: Bool) = AppSQLite.withReadOnly(at: chosen.0) { db in
-            guard let cols = AppSQLite.tableColumns(in: db, table: "steps") else { return (nil, false) }
-            guard cols.contains("idx"), cols.contains("step_type"), cols.contains("status"), cols.contains("metadata") else { return (nil, true) }
-            let payloadExpr = cols.contains("step_payload") ? "CASE WHEN status = \(ConversationDBStepDecoder.generatingStatusCode) THEN step_payload ELSE NULL END" : "NULL"
-            var rows: [ConversationDBStepRow] = []
-            let rc = AppSQLite.stepEach(db, sql: "SELECT idx, step_type, status, metadata, \(payloadExpr) FROM steps WHERE step_type = 15 ORDER BY idx DESC LIMIT 8") { s in
-                rows.append(ConversationDBStepRow(stepIndex: Int(sqlite3_column_int(s, 0)), status: Int(sqlite3_column_int(s, 2)), metadata: AppSQLite.bytes(s, 3) ?? Data(), stepPayload: AppSQLite.bytes(s, 4)))
+        let result: (rows: [ConversationDBStepRow]?, genBlob: Data?, incompatible: Bool) = AppSQLite.withReadOnly(at: chosen.0) { db in
+            guard let cols = AppSQLite.tableColumns(in: db, table: "steps") else { return (nil, nil, false) }
+            guard cols.contains("idx"), cols.contains("step_type"), cols.contains("status"), cols.contains("metadata") else { return (nil, nil, true) }
+            let payloadExpr = cols.contains("step_payload")
+                ? "CASE WHEN status = \(ConversationDBStepDecoder.generatingStatusCode) OR step_type = \(ConversationDBStepDecoder.errorMessageStepType) THEN step_payload ELSE NULL END"
+                : "NULL"
+            let errExpr = cols.contains("error_details") ? "error_details" : "NULL"
+            var rows: [ConversationDBStepRow] = [], seenIdx = Set<Int>(), plannerCount = 0
+            let rc = AppSQLite.stepEach(db, sql: "SELECT idx, step_type, status, metadata, \(payloadExpr), \(errExpr) FROM steps ORDER BY idx DESC LIMIT 12") { s in
+                let idx = Int(sqlite3_column_int(s, 0))
+                let stype = Int(sqlite3_column_int(s, 1))
+                let st = Int(sqlite3_column_int(s, 2))
+                if seenIdx.insert(idx).inserted {
+                    if stype == ConversationDBStepDecoder.plannerResponseStepType { plannerCount &+= 1 }
+                    rows.append(ConversationDBStepRow(
+                        stepIndex: idx, stepType: stype, status: st,
+                        metadata: AppSQLite.bytes(s, 3) ?? Data(),
+                        stepPayload: AppSQLite.bytes(s, 4),
+                        errorDetails: AppSQLite.bytes(s, 5)
+                    ))
+                }
             }
-            return rc == SQLITE_DONE ? (rows, false) : (nil, rc == SQLITE_ERROR)
-        } ?? (nil, false)
+            guard rc == SQLITE_DONE else { return (nil, nil, rc == SQLITE_ERROR) }
+            if plannerCount < 4 {
+                _ = AppSQLite.stepEach(db, sql: "SELECT idx, step_type, status, metadata, \(payloadExpr) FROM steps WHERE step_type = \(ConversationDBStepDecoder.plannerResponseStepType) ORDER BY idx DESC LIMIT 8") { s in
+                    let idx = Int(sqlite3_column_int(s, 0))
+                    guard seenIdx.insert(idx).inserted else { return }
+                    rows.append(ConversationDBStepRow(
+                        stepIndex: idx, stepType: Int(sqlite3_column_int(s, 1)), status: Int(sqlite3_column_int(s, 2)),
+                        metadata: AppSQLite.bytes(s, 3) ?? Data(),
+                        stepPayload: AppSQLite.bytes(s, 4)
+                    ))
+                }
+            }
+            var genBlob: Data? = nil
+            if let gmCols = AppSQLite.tableColumns(in: db, table: "gen_metadata"), gmCols.contains("data") {
+                _ = AppSQLite.stepEach(db, sql: "SELECT data FROM gen_metadata ORDER BY idx DESC LIMIT 1") { s in
+                    if genBlob == nil { genBlob = AppSQLite.bytes(s, 0) }
+                }
+            }
+            return (rows, genBlob, false)
+        } ?? (nil, nil, false)
 
         if let rows = result.rows {
-            let tel = ConversationDBStepDecoder.decode(rows: rows, modelHint: cleanHint, lastObservedActivityAt: chosen.1.activityMtime > AITitleReader.minValidEpochSec ? chosen.1.activityMtime : nil)
+            let tel = ConversationDBStepDecoder.decode(
+                rows: rows,
+                genMetadataBlob: result.genBlob,
+                modelHint: cleanHint,
+                lastObservedActivityAt: chosen.1.activityMtime > AITitleReader.minValidEpochSec ? chosen.1.activityMtime : nil
+            )
             conversationDBCache[sessionId] = (chosen.0, chosen.1, cleanHint, tel)
             return tel
         }

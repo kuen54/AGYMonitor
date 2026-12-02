@@ -211,3 +211,214 @@ public struct TokenPresenceProbeState: Equatable, Sendable {
         return true
     }
 }
+
+public struct QuotaBurnSample: Equatable, Sendable {
+    public let timestamp: Date
+    public let remainingPercent: Double
+    public let resetsAt: Date?
+
+    public init(timestamp: Date, remainingPercent: Double, resetsAt: Date?) {
+        self.timestamp = timestamp
+        self.remainingPercent = CoreKit.clamp(remainingPercent, 0.0, 100.0)
+        self.resetsAt = resetsAt.flatMap { $0.timeIntervalSince1970.isFinite ? $0 : nil }
+    }
+}
+
+public struct QuotaBurnProjection: Equatable, Sendable {
+    public let burnPctPerHour: Double
+    public let projectedExhaustionAt: Date?
+    public let secondsToExhaustion: TimeInterval?
+    public let willExhaustBeforeReset: Bool
+
+    public init(
+        burnPctPerHour: Double,
+        projectedExhaustionAt: Date?,
+        secondsToExhaustion: TimeInterval?,
+        willExhaustBeforeReset: Bool
+    ) {
+        self.burnPctPerHour = CoreKit.nonNeg(burnPctPerHour)
+        self.projectedExhaustionAt = projectedExhaustionAt
+        self.secondsToExhaustion = secondsToExhaustion.flatMap { ($0.isFinite && $0 >= 0) ? $0 : nil }
+        self.willExhaustBeforeReset = willExhaustBeforeReset
+    }
+
+    public static let idle = QuotaBurnProjection(
+        burnPctPerHour: 0,
+        projectedExhaustionAt: nil,
+        secondsToExhaustion: nil,
+        willExhaustBeforeReset: false
+    )
+}
+
+public struct QuotaBurnProjector: Equatable, Sendable {
+    public static let gemini5hKey = "gemini_5h"
+    public static let claude5hKey = "claude_5h"
+    public static let geminiWeeklyKey = "gemini_weekly"
+    public static let claudeWeeklyKey = "claude_weekly"
+
+    public static let maxSamplesPerTrack = 6
+    public static let maxTracks = 16
+    public static let resetShiftThresholdSeconds: TimeInterval = 60.0
+    public static let remainingIncreaseResetThreshold: Double = 1.5
+    public static let dedupWindowSeconds: TimeInterval = 15.0
+    public static let minSlopeSpanSeconds: TimeInterval = 30.0
+    public static let recentSlopeTargetSpanSeconds: TimeInterval = 300.0
+    public static let recentBurstDropThresholdPercent: Double = 3.0
+    public static let minBurnPctPerHourForETA: Double = 0.5
+
+    public private(set) var tracks: [String: [QuotaBurnSample]] = [:]
+
+    public init() {}
+
+    public func samples(for trackKey: String) -> [QuotaBurnSample] {
+        tracks[CoreKit.trim(trackKey)] ?? []
+    }
+
+    public mutating func clear(trackKey: String) {
+        tracks.removeValue(forKey: CoreKit.trim(trackKey))
+    }
+
+    public mutating func reset() {
+        tracks.removeAll(keepingCapacity: false)
+    }
+
+    public mutating func record(
+        trackKey: String,
+        remainingPercent: Double,
+        resetsAt: Date?,
+        at timestamp: Date
+    ) {
+        let key = CoreKit.trim(trackKey)
+        guard !key.isEmpty, remainingPercent.isFinite, timestamp.timeIntervalSince1970.isFinite else { return }
+        let sample = QuotaBurnSample(timestamp: timestamp, remainingPercent: remainingPercent, resetsAt: resetsAt)
+
+        var buf = tracks[key] ?? []
+        if let prev = buf.last {
+            if sample.timestamp < prev.timestamp { return }
+
+            let resetShiftedForward: Bool = {
+                guard let pr = prev.resetsAt, let nr = sample.resetsAt else { return false }
+                return nr.timeIntervalSince(pr) > Self.resetShiftThresholdSeconds
+            }()
+            let remainingJumpedUp = (sample.remainingPercent - prev.remainingPercent) > Self.remainingIncreaseResetThreshold
+            let oldWindowExpiredIntoUnused = (prev.resetsAt.map { sample.timestamp >= $0 } == true) && sample.resetsAt == nil
+
+            if resetShiftedForward || remainingJumpedUp || oldWindowExpiredIntoUnused {
+                buf = [sample]
+            } else {
+                let dt = sample.timestamp.timeIntervalSince(prev.timestamp)
+                let sameRemaining = abs(sample.remainingPercent - prev.remainingPercent) < 1e-9
+                if dt < Self.dedupWindowSeconds && sameRemaining {
+                    if prev.resetsAt == nil && sample.resetsAt != nil {
+                        buf[buf.count - 1] = QuotaBurnSample(
+                            timestamp: prev.timestamp,
+                            remainingPercent: prev.remainingPercent,
+                            resetsAt: sample.resetsAt
+                        )
+                        tracks[key] = buf
+                    }
+                    return
+                }
+                if dt == 0 {
+                    buf[buf.count - 1] = sample
+                } else {
+                    buf.append(sample)
+                    if buf.count > Self.maxSamplesPerTrack {
+                        buf.removeFirst(buf.count - Self.maxSamplesPerTrack)
+                    }
+                }
+            }
+        } else {
+            if tracks.count >= Self.maxTracks, let victim = evictableTrackKey() {
+                tracks.removeValue(forKey: victim)
+            }
+            buf = [sample]
+        }
+        tracks[key] = buf
+    }
+
+    public func projection(for trackKey: String, now: Date? = nil) -> QuotaBurnProjection? {
+        let key = CoreKit.trim(trackKey)
+        guard let buf = tracks[key], buf.count >= 2, let latest = buf.last else { return nil }
+        let evalNow = now.flatMap { $0.timeIntervalSince1970.isFinite ? $0 : nil } ?? latest.timestamp
+        if let resetAt = latest.resetsAt, evalNow >= resetAt { return nil }
+
+        // Trim leading flat idle plateau (e.g. 3.5h at 100% before a Swarm burst begins)
+        // while keeping at least `minSlopeSpanSeconds` of observation span.
+        var startIdx = 0
+        while startIdx + 1 < buf.count,
+              abs(buf[startIdx + 1].remainingPercent - buf[startIdx].remainingPercent) < 1e-9,
+              latest.timestamp.timeIntervalSince(buf[startIdx + 1].timestamp) >= Self.minSlopeSpanSeconds {
+            startIdx += 1
+        }
+
+        let earliest = buf[startIdx]
+        let spanDt = latest.timestamp.timeIntervalSince(earliest.timestamp)
+        guard spanDt >= Self.minSlopeSpanSeconds else { return nil }
+
+        let spanDrop = max(0.0, earliest.remainingPercent - latest.remainingPercent)
+        let spanSlope = spanDrop / (spanDt / 3600.0)
+
+        // Pick a recent active anchor (>= 5m span, or >= 3% multi-percent burst over >= 30s)
+        // so sudden Swarm bursts after slow solo usage trigger immediate ETA warnings
+        // without amplifying 1% single-poll rounding noise.
+        var recentIdx = startIdx
+        for idx in stride(from: buf.count - 2, through: startIdx, by: -1) {
+            let dt = latest.timestamp.timeIntervalSince(buf[idx].timestamp)
+            guard dt >= Self.minSlopeSpanSeconds else { continue }
+            let drop = buf[idx].remainingPercent - latest.remainingPercent
+            if dt >= Self.recentSlopeTargetSpanSeconds || drop >= Self.recentBurstDropThresholdPercent {
+                recentIdx = idx
+                break
+            }
+        }
+
+        let rawBurn: Double
+        if recentIdx == startIdx {
+            rawBurn = spanSlope
+        } else {
+            let recentDt = latest.timestamp.timeIntervalSince(buf[recentIdx].timestamp)
+            let recentDrop = max(0.0, buf[recentIdx].remainingPercent - latest.remainingPercent)
+            let recentSlope = recentDt >= Self.minSlopeSpanSeconds ? (recentDrop / (recentDt / 3600.0)) : spanSlope
+            rawBurn = 0.70 * recentSlope + 0.30 * spanSlope
+        }
+        let burnPctPerHour = CoreKit.nonNeg(rawBurn)
+
+        let rem = latest.remainingPercent
+        let secondsToExhaustion: TimeInterval?
+        let projectedExhaustionAt: Date?
+        if burnPctPerHour >= Self.minBurnPctPerHourForETA && rem > 0 {
+            let secs = (rem / burnPctPerHour) * 3600.0
+            if secs.isFinite && secs > 0 {
+                secondsToExhaustion = secs
+                projectedExhaustionAt = evalNow.addingTimeInterval(secs)
+            } else {
+                secondsToExhaustion = nil
+                projectedExhaustionAt = nil
+            }
+        } else {
+            secondsToExhaustion = nil
+            projectedExhaustionAt = nil
+        }
+
+        let willExhaustBeforeReset: Bool = {
+            guard let eta = projectedExhaustionAt, let resetAt = latest.resetsAt else { return false }
+            return eta < resetAt
+        }()
+
+        return QuotaBurnProjection(
+            burnPctPerHour: burnPctPerHour,
+            projectedExhaustionAt: projectedExhaustionAt,
+            secondsToExhaustion: secondsToExhaustion,
+            willExhaustBeforeReset: willExhaustBeforeReset
+        )
+    }
+
+    private func evictableTrackKey() -> String? {
+        tracks.min { lhs, rhs in
+            let lt = lhs.value.last?.timestamp.timeIntervalSince1970 ?? -Double.infinity
+            let rt = rhs.value.last?.timestamp.timeIntervalSince1970 ?? -Double.infinity
+            return lt != rt ? lt < rt : lhs.key < rhs.key
+        }?.key
+    }
+}

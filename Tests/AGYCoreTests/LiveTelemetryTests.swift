@@ -7,21 +7,36 @@ struct LiveTelemetryTests {
 
     // MARK: - ContextWindowCatalog
 
-    @Test("Maps Gemini, Claude, Claude-1M, and fallback models to expected context windows")
+    @Test("Maps Gemini 4, 3.8-flash, Opus 5.5, legacy Claude/Gemini, runtime override, and fallback models to empirical context ceilings")
     func contextWindowCatalogLookup() {
-        #expect(ContextWindowCatalog.windowTokens(for: "gemini-4-carbon-high") == 1_000_000)
-        #expect(ContextWindowCatalog.windowTokens(for: "gemini-pro-orchestrator-argon") == 1_000_000)
-        #expect(ContextWindowCatalog.windowTokens(for: "gemini-pro-orchestrator-neon") == 1_000_000)
-        #expect(ContextWindowCatalog.windowTokens(for: "gemini-4-hydrogen-tiered-high") == 1_000_000)
+        #expect(ContextWindowCatalog.windowTokens(for: "gemini-4-carbon-high") == 512_000)
+        #expect(ContextWindowCatalog.windowTokens(for: "gemini-pro-orchestrator-argon") == 512_000)
+        #expect(ContextWindowCatalog.windowTokens(for: "gemini-pro-orchestrator-neon") == 512_000)
+        #expect(ContextWindowCatalog.windowTokens(for: "gemini-4-hydrogen-tiered-high") == 512_000)
+        #expect(ContextWindowCatalog.windowTokens(for: "gemini-flash-worker-agy") == 512_000)
+        #expect(ContextWindowCatalog.windowTokens(for: "orchestrator") == 512_000)
+
+        #expect(ContextWindowCatalog.windowTokens(for: "gemini-3.8-flash") == 256_000)
+        #expect(ContextWindowCatalog.windowTokens(for: "gemini-3.8-flash-low") == 256_000)
+        #expect(ContextWindowCatalog.windowTokens(for: "flash") == 256_000)
+
         #expect(ContextWindowCatalog.windowTokens(for: "gemini-2.5-flash") == 1_000_000)
         #expect(ContextWindowCatalog.windowTokens(for: "gemini-2.5-pro") == 1_000_000)
-        #expect(ContextWindowCatalog.windowTokens(for: "orchestrator") == 1_000_000)
+        #expect(ContextWindowCatalog.windowTokens(for: "gemini-3-pro") == 1_000_000)
 
+        #expect(ContextWindowCatalog.windowTokens(for: "claude-opus-5-5-high") == 840_000)
+        #expect(ContextWindowCatalog.windowTokens(for: "claude-sonnet-5-5-medium") == 840_000)
+        #expect(ContextWindowCatalog.windowTokens(for: "Claude Opus 5.5 (High)") == 840_000)
         #expect(ContextWindowCatalog.windowTokens(for: "claude-sonnet-4-5") == 200_000)
         #expect(ContextWindowCatalog.windowTokens(for: "claude-opus-4-6") == 200_000)
         #expect(ContextWindowCatalog.windowTokens(for: "haiku-4.5") == 200_000)
         #expect(ContextWindowCatalog.windowTokens(for: "claude-sonnet-4-1m") == 1_000_000)
         #expect(ContextWindowCatalog.windowTokens(for: "Claude Opus 4 (1M)") == 1_000_000)
+
+        // Runtime context limit from gen_metadata overrides static fallback
+        #expect(ContextWindowCatalog.windowTokens(for: "gemini-3.8-flash-tiered", runtimeContextLimit: 512_000) == 512_000)
+        #expect(ContextWindowCatalog.windowTokens(for: "claude-opus-5-5-high", runtimeContextLimit: 840_000) == 840_000)
+        #expect(ContextWindowCatalog.windowTokens(for: "gemini-4-carbon-high", runtimeContextLimit: nil) == 512_000)
 
         #expect(ContextWindowCatalog.windowTokens(for: "gpt-oss-120b") == 128_000)
         #expect(ContextWindowCatalog.windowTokens(for: "unknown-model") == 128_000)
@@ -32,15 +47,15 @@ struct LiveTelemetryTests {
 
     @Test("Computes nominal, warning, critical pressure levels and clamping accurately")
     func sessionContextPressureAndClamping() {
-        // Nominal: 75% remaining (exact boundary >= 0.25)
+        // Nominal: 75% remaining on 512K empirical ceiling (exact boundary >= 0.25)
         let nominal = SessionContextSnapshot.make(
             model: "gemini-4-carbon-high",
-            usedTokens: 250_000,
+            usedTokens: 128_000,
             cacheHitRatio: 0.91
         )
         #expect(nominal.modelClass == .carbon)
-        #expect(nominal.windowTokens == 1_000_000)
-        #expect(nominal.remainingTokens == 750_000)
+        #expect(nominal.windowTokens == 512_000)
+        #expect(nominal.remainingTokens == 384_000)
         #expect(nominal.remainingPercent == 75)
         #expect(nominal.pressureLevel == .nominal)
         #expect(nominal.needsCompactHint == false)
@@ -102,7 +117,7 @@ struct LiveTelemetryTests {
             cacheHitRatio: -0.2
         )
         #expect(negative.usedTokens == 0)
-        #expect(negative.remainingTokens == 1_000_000)
+        #expect(negative.remainingTokens == 512_000)
         #expect(negative.remainingPercent == 100)
         #expect(negative.pressureLevel == .nominal)
         #expect(negative.cacheHitRatio == 0.0)
@@ -1320,5 +1335,270 @@ struct LiveTelemetryTests {
             ConversationDBStepRow(stepIndex: 1, status: 4, metadata: corruptTsMeta),
         ])
         #expect(decodedCorruptTs.completedSamples.isEmpty)
+    }
+
+    // MARK: - CacheThermalMachine
+
+    @Test("CacheThermalMachine enforces 32K threshold and monotonic hot/cooling/cold transitions across 180s and 300s boundaries")
+    func cacheThermalMachineBoundariesAndMonotonicity() {
+        let t0 = Date(timeIntervalSince1970: 1_800_000_000)
+
+        // Inactive guards: context < 32K, nil timestamp, or not live
+        #expect(CacheThermalMachine.evaluate(usedTokens: 31_999, lastPlannerTurnAt: t0, now: t0.addingTimeInterval(200), isLive: true) == .inactive)
+        #expect(CacheThermalMachine.evaluate(usedTokens: 120_000, lastPlannerTurnAt: nil, now: t0, isLive: true) == .inactive)
+        #expect(CacheThermalMachine.evaluate(usedTokens: 120_000, lastPlannerTurnAt: t0, now: t0.addingTimeInterval(200), isLive: false) == .inactive)
+
+        // Negative clock skew clamps to elapsed=0 -> hot(300)
+        #expect(CacheThermalMachine.evaluate(usedTokens: 32_000, lastPlannerTurnAt: t0.addingTimeInterval(15), now: t0) == .hot(remainingTTL: 300))
+
+        // Hot phase [0, 180)
+        let hot0 = CacheThermalMachine.evaluate(usedTokens: 32_000, lastPlannerTurnAt: t0, now: t0)
+        let hot179 = CacheThermalMachine.evaluate(usedTokens: 32_000, lastPlannerTurnAt: t0, now: t0.addingTimeInterval(179.9))
+        #expect(hot0 == .hot(remainingTTL: 300))
+        #expect(hot179 == .hot(remainingTTL: 121))
+        #expect(hot0.badgeText == nil)
+
+        // Cooling phase [180, 300)
+        let cool180 = CacheThermalMachine.evaluate(usedTokens: 80_000, lastPlannerTurnAt: t0, now: t0.addingTimeInterval(180))
+        let cool240 = CacheThermalMachine.evaluate(usedTokens: 80_000, lastPlannerTurnAt: t0, now: t0.addingTimeInterval(240))
+        let cool299 = CacheThermalMachine.evaluate(usedTokens: 80_000, lastPlannerTurnAt: t0, now: t0.addingTimeInterval(299))
+        #expect(cool180 == .cooling(remainingTTL: 120))
+        #expect(cool180.badgeText == "TTL 2m00s")
+        #expect(cool240 == .cooling(remainingTTL: 60))
+        #expect(cool240.badgeText == "TTL 1m00s")
+        #expect(cool299 == .cooling(remainingTTL: 1))
+        #expect(cool299.badgeText == "TTL 1s")
+
+        // Cold phase [300, inf)
+        let cold300 = CacheThermalMachine.evaluate(usedTokens: 80_000, lastPlannerTurnAt: t0, now: t0.addingTimeInterval(300))
+        let cold450 = CacheThermalMachine.evaluate(usedTokens: 80_000, lastPlannerTurnAt: t0, now: t0.addingTimeInterval(450))
+        #expect(cold300 == .cold(idleSeconds: 300))
+        #expect(cold300.badgeText == "COLD")
+        #expect(cold450 == .cold(idleSeconds: 450))
+
+        // SessionContextSnapshot.make wires runtimeContextLimit + cacheThermal + compactionCount
+        let snap = SessionContextSnapshot.make(
+            model: "gemini-3.8-flash-tiered",
+            usedTokens: 128_000,
+            cacheHitRatio: 0.88,
+            runtimeContextLimit: 512_000,
+            lastPlannerTurnAt: t0,
+            now: t0.addingTimeInterval(210),
+            isLive: true,
+            compactionCount: 2
+        )
+        #expect(snap.windowTokens == 512_000)
+        #expect(snap.runtimeContextLimit == 512_000)
+        #expect(snap.remainingPercent == 75)
+        #expect(snap.cacheThermal == .cooling(remainingTTL: 90))
+        #expect(snap.cacheThermal.badgeText == "TTL 1m30s")
+        #expect(snap.compactionCount == 2)
+    }
+
+    // MARK: - SQLite Wire Decoding (status=9 Gate, ERROR_MESSAGE, CHECKPOINT, gen_metadata)
+
+    private static func encodeGenMetadata(contextLimit: Int, modelId: String) -> Data {
+        let f10 = encodeVarintField(field: 4, value: UInt64(contextLimit))
+        let f9 = encodeLengthDelimited(field: 10, payload: f10)
+        var chatGenMeta = encodeLengthDelimited(field: 9, payload: f9)
+        chatGenMeta.append(encodeLengthDelimited(field: 19, payload: Data(modelId.utf8)))
+        return encodeLengthDelimited(field: 1, payload: chatGenMeta)
+    }
+
+    private static func encodeToolCallMetadata(
+        toolName: String,
+        argsJSON: String = #"{"cmd":"secret"}"#,
+        createdAt: (Int64, Int32)? = nil,
+        updatedAt: (Int64, Int32)? = nil
+    ) -> Data {
+        var tc = encodeLengthDelimited(field: 1, payload: Data("call_1".utf8))
+        tc.append(encodeLengthDelimited(field: 2, payload: Data(toolName.utf8)))
+        tc.append(encodeLengthDelimited(field: 3, payload: Data(argsJSON.utf8)))
+        var meta = Data()
+        if let c = createdAt { meta.append(encodeLengthDelimited(field: 1, payload: encodeTimestamp(seconds: c.0, nanos: c.1))) }
+        meta.append(encodeLengthDelimited(field: 4, payload: tc))
+        if let u = updatedAt { meta.append(encodeLengthDelimited(field: 8, payload: encodeTimestamp(seconds: u.0, nanos: u.1))) }
+        return meta
+    }
+
+    @Test("Decodes status=9 waiting tool gate, ERROR_MESSAGE trailing fault with privacy redaction, CHECKPOINT count, and gen_metadata context ceiling")
+    func conversationDBWaitingGateFaultCheckpointAndGenMetadata() throws {
+        let baseSec: Int64 = 1_795_100_000
+
+        // 1. status=9 waiting tool gate on step_type=132 decodes toolName & updatedAt (fallback createdAt)
+        let waitMeta = Self.encodeToolCallMetadata(
+            toolName: "run_command",
+            createdAt: (baseSec, 0),
+            updatedAt: (baseSec + 5, 500_000_000)
+        )
+        let plannerMeta = Self.encodeMetadata(
+            createdAt: (baseSec - 20, 0),
+            completedAt: (baseSec - 10, 0),
+            usage: Self.encodeTokenUsage(input: 40_000, output: 1_200, cacheRead: 160_000)
+        )
+        let genBlob = Self.encodeGenMetadata(contextLimit: 840_000, modelId: "claude-opus-5-5-high")
+
+        let telWait = ConversationDBStepDecoder.decode(
+            rows: [
+                ConversationDBStepRow(stepIndex: 12, stepType: 132, status: 9, metadata: waitMeta),
+                ConversationDBStepRow(stepIndex: 11, stepType: 23, status: 3, metadata: Data()),
+                ConversationDBStepRow(stepIndex: 10, stepType: 15, status: 3, metadata: plannerMeta),
+            ],
+            genMetadataBlob: genBlob,
+            lastObservedActivityAt: Double(baseSec + 6)
+        )
+        let gate = try #require(telWait.activeWaitingToolGate)
+        #expect(gate.stepIndex == 12)
+        #expect(gate.toolName == "run_command")
+        #expect(gate.compactTag == "CMD")
+        #expect(gate.isInputQuestion == false)
+        #expect(abs((gate.waitingSince?.timeIntervalSince1970 ?? 0) - (Double(baseSec + 5) + 0.5)) < 1e-6)
+        #expect(telWait.compactionCount == 1)
+        #expect(telWait.latestCheckpointStepIndex == 11)
+        #expect(telWait.runtimeContextLimit == 840_000)
+        #expect(telWait.latestModelId == "claude-opus-5-5-high")
+        #expect(telWait.latestContextUsedTokens == 201_200)
+        #expect(abs((telWait.lastPlannerCompletedAt?.timeIntervalSince1970 ?? 0) - Double(baseSec - 10)) < 1e-6)
+        #expect(telWait.trailingFault == nil)
+
+        // 2. step_type=17 (ERROR_MESSAGE) with status=3 (DONE!) sets trailingFault & redacts secrets/paths
+        let errDetails = Self.encodeLengthDelimited(
+            field: 3,
+            payload: Data("failed to read file: open /Users/alice/secret/prompt.txt".utf8)
+        )
+        let telErr = ConversationDBStepDecoder.decode(rows: [
+            ConversationDBStepRow(stepIndex: 20, stepType: 17, status: 3, metadata: Data(), errorDetails: errDetails),
+            ConversationDBStepRow(stepIndex: 19, stepType: 15, status: 3, metadata: plannerMeta),
+        ])
+        let fault = try #require(telErr.trailingFault)
+        #expect(fault.stepIndex == 20)
+        #expect(fault.stepType == 17)
+        #expect(fault.status == 3)
+        #expect(fault.shortReason == "failed to read file: open")
+        #expect(fault.shortReason?.contains("/Users/") == false)
+
+        // 3. step_type=17 with NULL error_details falls back to step_payload field 24 -> 3 -> 2
+        let f3 = Self.encodeLengthDelimited(field: 2, payload: Data("API error (attempt 1): stream reading error (EOF)".utf8))
+        let f24 = Self.encodeLengthDelimited(field: 3, payload: f3)
+        let errPayload = Self.encodeLengthDelimited(field: 24, payload: f24)
+        let telPayloadErr = ConversationDBStepDecoder.decode(rows: [
+            ConversationDBStepRow(stepIndex: 21, stepType: 17, status: 3, metadata: Data(), stepPayload: errPayload),
+        ])
+        #expect(telPayloadErr.trailingFault?.shortReason == "STREAM ERROR")
+
+        // 4. Subsequent clean PLANNER_RESPONSE clears trailingFault
+        let telRecovered = ConversationDBStepDecoder.decode(rows: [
+            ConversationDBStepRow(stepIndex: 22, stepType: 15, status: 3, metadata: plannerMeta),
+            ConversationDBStepRow(stepIndex: 21, stepType: 17, status: 3, metadata: Data(), stepPayload: errPayload),
+        ])
+        #expect(telRecovered.trailingFault == nil)
+
+        // 5. status=7 (ERROR) and status=4 (INVALID) on trailing step also produce trailingFault
+        let rateErr = Self.encodeLengthDelimited(field: 2, payload: Data("HTTP 429 RESOURCE_EXHAUSTED ya29.secret_token".utf8))
+        let telStatus7 = ConversationDBStepDecoder.decode(rows: [
+            ConversationDBStepRow(stepIndex: 30, stepType: 132, status: 7, metadata: Data(), errorDetails: rateErr),
+        ])
+        #expect(telStatus7.trailingFault?.shortReason == "429 RATE LIMIT")
+
+        let telStatus4 = ConversationDBStepDecoder.decode(rows: [
+            ConversationDBStepRow(stepIndex: 31, stepType: 132, status: 4, metadata: Data()),
+        ])
+        #expect(telStatus4.trailingFault?.shortReason == "INVALID STEP")
+
+        // 6. Malformed gen_metadata returns nil safely
+        #expect(ConversationDBStepDecoder.decodeGenMetadataContextLimit(Data([0xFF, 0x0A, 0x99])) == nil)
+        #expect(ConversationDBStepDecoder.decodeGenMetadataContextLimit(Self.encodeGenMetadata(contextLimit: 50, modelId: "x")) == nil)
+
+        // 7. Tool name abbreviations are always <= 10 chars
+        #expect(LiveWaitingToolGate.abbreviateToolName("run_command") == "CMD")
+        #expect(LiveWaitingToolGate.abbreviateToolName("edit_file") == "EDIT")
+        #expect(LiveWaitingToolGate.abbreviateToolName("ask_question") == "ASK")
+        #expect(LiveWaitingToolGate.abbreviateToolName("some_very_long_custom_tool_name").count <= 10)
+    }
+
+    // MARK: - Pre-First-Token Prefill Thinking & Notch Live Wing Resolution
+
+    @Test("Tracks prefill-thinking sessions during silent status=8 TTFT and resolves Notch wing priority total order")
+    func prefillThinkingAndNotchWingResolution() {
+        var tracker = LiveTPSTracker()
+
+        // Turn 1 silent thinking: status=8, streamStartedAt=nil, streamedBytes=0 -> currentTPS=0, isPrefillThinking=true
+        let prefillGen = LiveGeneratingStep(
+            stepIndex: 1, startedAt: 1000.0, streamStartedAt: nil, streamedBytes: 0,
+            modelHint: "gemini-4-carbon-high", lastObservedActivityAt: 1005.0
+        )
+        #expect(prefillGen.isPrefillThinking == true)
+
+        let snapThink = tracker.update(
+            busySessionIds: ["s1"],
+            samplesBySession: [:],
+            generatingBySession: ["s1": prefillGen],
+            now: 1015.0
+        )
+        #expect(snapThink.currentTPS == 0.0)
+        #expect(snapThink.activeGeneratingCount == 1)
+        #expect(snapThink.thinkingSessionCount == 1)
+        #expect(snapThink.shouldShowInNotch == false)
+        #expect(snapThink.isPrefillThinking == true)
+
+        // First token arrives -> transitions smoothly from THINK to live streaming TPS
+        let streamGen = LiveGeneratingStep(
+            stepIndex: 1, startedAt: 1000.0, streamStartedAt: 1020.0, streamedBytes: 360,
+            modelHint: "gemini-4-carbon-high", lastObservedActivityAt: 1022.0
+        )
+        #expect(streamGen.isPrefillThinking == false)
+        let snapStream = tracker.update(
+            busySessionIds: ["s1"],
+            samplesBySession: [:],
+            generatingBySession: ["s1": streamGen],
+            now: 1022.0
+        )
+        #expect(snapStream.activeGeneratingCount == 1)
+        #expect(snapStream.thinkingSessionCount == 0)
+        #expect(snapStream.shouldShowInNotch == true)
+        #expect(snapStream.isPrefillThinking == false)
+
+        // Hung silent status=8 step (>1800s) does NOT stay stuck in THINK
+        var hungTracker = LiveTPSTracker()
+        let hungSnap = hungTracker.update(
+            busySessionIds: ["hung"],
+            samplesBySession: [:],
+            generatingBySession: ["hung": prefillGen],
+            now: 3000.0
+        )
+        #expect(hungSnap.activeGeneratingCount == 0)
+        #expect(hungSnap.thinkingSessionCount == 0)
+        #expect(hungSnap.isPrefillThinking == false)
+
+        // NotchLiveTelemetryWingResolver total priority order: waiting(tool) > streaming > thinking > done > fallback
+        let waitWing = NotchWingKind.waiting(sessionId: "s1", workspace: "AGYMonitor", surface: "CLI", needsConfirm: true)
+        let doneWing = NotchWingKind.done(sessionId: "s2", workspace: "AGYMonitor", surface: "CLI")
+
+        // 1. Waiting with tool name beats streaming and thinking
+        #expect(
+            NotchLiveTelemetryWingResolver.resolve(activeWing: waitWing, waitingToolName: "run_command", liveTPS: snapStream)
+                == .waiting(sessionId: "s1", workspace: "AGYMonitor", surface: "CLI", needsConfirm: true, toolTag: "CMD")
+        )
+        // 2. Streaming beats done banner
+        if case .streaming(let rate) = NotchLiveTelemetryWingResolver.resolve(activeWing: doneWing, waitingToolName: nil, liveTPS: snapStream) {
+            #expect(rate == snapStream.currentTPS)
+        } else {
+            Issue.record("Expected .streaming to take priority over .done")
+        }
+        // 3. Thinking beats done banner and fallback
+        #expect(
+            NotchLiveTelemetryWingResolver.resolve(activeWing: doneWing, waitingToolName: nil, liveTPS: snapThink)
+                == .thinking(count: 1)
+        )
+        // 4. Done banner beats fallback when idle
+        #expect(
+            NotchLiveTelemetryWingResolver.resolve(activeWing: doneWing, waitingToolName: nil, liveTPS: .idle)
+                == .done(sessionId: "s2", workspace: "AGYMonitor", surface: "CLI")
+        )
+        // 5. Idle with no wing falls back to menuBarValue
+        #expect(
+            NotchLiveTelemetryWingResolver.resolve(activeWing: nil, waitingToolName: nil, liveTPS: .idle)
+                == .fallbackValue
+        )
     }
 }

@@ -265,6 +265,103 @@ public enum AGYQuotaParser {
         return isDesktopAuthTokenFresh(fileModifiedAt: fileModifiedAt, now: now, maxAgeSeconds: maxAgeSeconds) ? token : nil
     }
 
+    public static func extractUnifiedStateSyncAccessToken(
+        _ rawValue: String,
+        fileModifiedAt: Date? = nil,
+        now: Date? = nil,
+        maxAgeSeconds: TimeInterval = 3300
+    ) -> String? {
+        guard let trimmed = CoreKit.nonEmpty(rawValue),
+              let outerData = decodeBase64Strict(trimmed),
+              let outerMsg = ProtobufWire.parse(outerData) else { return nil }
+
+        var payloads: [Data] = []
+        if let hit = findSentinel(in: outerMsg, sentinel: "oauthTokenInfoSentinelKey", depth: 2), !hit.isEmpty {
+            payloads.append(hit)
+        }
+        collectUnifiedSyncValuePayloads(in: outerMsg, depth: 2, into: &payloads)
+        if payloads.isEmpty {
+            payloads.append(outerData)
+        }
+
+        for payload in payloads {
+            if let tok = extractOAuthAccessToken(fromPayload: payload, fileModifiedAt: fileModifiedAt, now: now, maxAgeSeconds: maxAgeSeconds) {
+                return tok
+            }
+        }
+        return nil
+    }
+
+    private static func isValidGoogleAccessToken(_ raw: String?) -> Bool {
+        guard let s = CoreKit.nonEmpty(raw), s.hasPrefix("ya29."), s.count >= 12 else { return false }
+        return s.unicodeScalars.allSatisfy { v in v.value > 0x20 && v.value < 0x7F }
+    }
+
+    private static func collectUnifiedSyncValuePayloads(in msg: ProtobufWire.Message, depth: Int, into out: inout [Data]) {
+        if let f1 = msg.string(1), f1.lowercased().contains("key"),
+           let p = extractValuePayload(from: msg), !p.isEmpty {
+            out.append(p)
+        }
+        guard depth > 0 else { return }
+        for f in msg.fields {
+            if case .lengthDelimited(let d) = f.value, let sub = ProtobufWire.parse(d) {
+                collectUnifiedSyncValuePayloads(in: sub, depth: depth - 1, into: &out)
+            }
+        }
+    }
+
+    private static func extractOAuthAccessToken(
+        fromPayload payload: Data,
+        fileModifiedAt: Date?,
+        now: Date?,
+        maxAgeSeconds: TimeInterval
+    ) -> String? {
+        if let msg = ProtobufWire.parse(payload) {
+            let candidate: String? = {
+                if let f1 = CoreKit.nonEmpty(msg.string(1)), isValidGoogleAccessToken(f1) { return f1 }
+                for f in msg.fields {
+                    if case .lengthDelimited(let d) = f.value,
+                       let s = CoreKit.nonEmpty(ProtobufWire.utf8PrintableString(d)),
+                       isValidGoogleAccessToken(s) {
+                        return s
+                    }
+                }
+                return nil
+            }()
+            if let token = candidate {
+                guard let now else { return token }
+                let expiry = msg.data(4).flatMap(decodeProtoTimestamp)
+                    ?? msg.fields.lazy.compactMap { f -> Date? in
+                        guard f.number >= 2, case .lengthDelimited(let d) = f.value else { return nil }
+                        return decodeProtoTimestamp(d)
+                    }.first
+                if let exp = expiry {
+                    return exp > now.addingTimeInterval(30) ? token : nil
+                }
+                return isDesktopAuthTokenFresh(fileModifiedAt: fileModifiedAt, now: now, maxAgeSeconds: maxAgeSeconds) ? token : nil
+            }
+        }
+
+        if let str = CoreKit.nonEmpty(ProtobufWire.utf8PrintableString(payload)) {
+            if isValidGoogleAccessToken(str) {
+                guard let now else { return str }
+                return isDesktopAuthTokenFresh(fileModifiedAt: fileModifiedAt, now: now, maxAgeSeconds: maxAgeSeconds) ? str : nil
+            }
+            if str.hasPrefix("{") {
+                if let now {
+                    return extractDesktopOAuthAccessToken(from: str, fileModifiedAt: fileModifiedAt, now: now, maxAgeSeconds: maxAgeSeconds)
+                }
+                if let obj = CoreKit.jsonDict(str),
+                   let token = ["accessToken", "access_token", "apiKey", "oauthToken"]
+                       .compactMap({ CoreKit.nonEmpty(obj[$0] as? String) })
+                       .first(where: { isValidGoogleAccessToken($0) }) {
+                    return token
+                }
+            }
+        }
+        return nil
+    }
+
     public static func parseCLILogAccountInfo(_ logText: String) -> (email: String?, tier: String?) {
         var (email, tier) = (String?.none, String?.none)
         for sub in logText.split(separator: "\n") {

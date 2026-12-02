@@ -44,7 +44,8 @@ struct AgentTelemetryRadarView: View {
                     TPSSparklineCanvas(samples: tps.sparkline, accent: theme.accent,
                                        baselineColor: theme.hairline.opacity(theme.isDark ? 0.72 : 0.60), isDark: theme.isDark)
                         .equatable().frame(width: 36, height: 12)
-                    monoText(LiveTPSTracker.formatCompactTPS(tps.currentTPS), 8, weight: .semibold, color: theme.accent, tabular: true)
+                    monoText(tps.isPrefillThinking ? "THINK" : LiveTPSTracker.formatCompactTPS(tps.currentTPS),
+                             8, weight: .semibold, color: theme.accent, tabular: true)
                 }
                 .help(liveTPSTooltip(tps)).fixedSize()
                 Rectangle().fill(theme.hairlineStrong.opacity(0.75)).frame(width: 0.75, height: 8)
@@ -61,8 +62,12 @@ struct AgentTelemetryRadarView: View {
     }
 
     private func liveTPSTooltip(_ s: LiveTPSSnapshot) -> String {
-        let cur = LiveTPSTracker.formatCompactTPS(s.currentTPS), peak = LiveTPSTracker.formatCompactTPS(s.peakTPS)
+        let cur = s.isPrefillThinking ? "THINK" : LiveTPSTracker.formatCompactTPS(s.currentTPS)
+        let peak = LiveTPSTracker.formatCompactTPS(s.peakTPS)
         var parts = [loc("liveTpsHelp"), s.peakTPS >= 0.5 ? "\(cur) (\(loc("peakTag")) \(peak))" : cur]
+        if s.thinkingSessionCount > 0 {
+            parts.append(s.thinkingSessionCount == 1 ? "THINK" : "THINK ×\(s.thinkingSessionCount)")
+        }
         if s.activeSubagentCount > 0 {
             parts.append(s.activeSubagentCount == 1 ? loc("liveTpsSubagentSuffixOne") : String(format: loc("liveTpsSubagentSuffixFmt"), s.activeSubagentCount))
         }
@@ -82,6 +87,8 @@ struct AgentTelemetryRadarView: View {
             fnvMix(&acc, n.id)
             fnvMix(&acc, n.session.status.rawValue)
             fnvMix(&acc, n.session.waitReason == .needsConfirmation ? 1 : 0)
+            fnvMix(&acc, n.session.waitingToolName ?? "")
+            fnvMix(&acc, n.session.hasError ? 1 : 0)
             fnvMix(&acc, n.workspaceLabel)
             fnvMix(&acc, n.surfaceCode ?? "")
             fnvMix(&acc, Int((n.pos.x * 1000).rounded()))
@@ -248,8 +255,9 @@ struct AgentTelemetryRadarView: View {
                     ctx.fillDiamond(at: np, radius: 3.2, color: amb)
                     if theme.isDark && !isDim { ctx.fillCircle(at: np, radius: 1, color: theme.inkPrimary.opacity(0.88)) }
                     if !isDim {
-                        let tag = node.session.waitReason == .needsConfirmation ? confirmTag : inputTag
-                        let pillW = max(36, CGFloat(tag.count) * 5 + 10)
+                        let tag = node.session.waitingToolName.map { "WAIT · \(LiveWaitingToolGate.abbreviateToolName($0))" }
+                            ?? (node.session.waitReason == .needsConfirmation ? confirmTag : inputTag)
+                        let pillW = max(36, CGFloat(tag.count) * 4.8 + 10)
                         let pl = placeRadarLabelBox(near: np, awayFrom: hp, boxSize: CGSize(width: max(pillW, 48), height: 21), reticleGap: 14, bounds: size, occupied: occupied)
                         occupied.append(pl.rect.insetBy(dx: -2, dy: -1.5))
                         drawRadarLeaderLine(in: &ctx, from: np, to: pl.rect, reticleRadius: 11.5, color: amb.opacity(0.72), lineWidth: 0.75, allowVerticalAnchor: false)
@@ -277,7 +285,12 @@ struct AgentTelemetryRadarView: View {
                         drawTextLabel(in: &ctx, pl: pl, top: (pidStr, 6.8, theme.inkPrimary.opacity(0.92)), bottom: (coordStr, 6.5, theme.inkMuted, 13))
                     }
                 case .idle, .shell, .unknown:
-                    if isDone {
+                    let isErr = node.session.hasError
+                    if isErr {
+                        let r = theme.signalRed.opacity(alpha)
+                        ctx.strokeCircle(at: np, radius: 4.8, color: r.opacity(0.68), lineWidth: 0.85)
+                        ctx.fillCircle(at: np, radius: 2.2, color: r)
+                    } else if isDone {
                         let g = theme.signalGreen.opacity(alpha)
                         ctx.strokeCircle(at: np, radius: 4.8, color: g.opacity(0.68), lineWidth: 0.85)
                         ctx.fillCircle(at: np, radius: 2.2, color: g)
@@ -289,13 +302,14 @@ struct AgentTelemetryRadarView: View {
                         ctx.strokeCircle(at: np, radius: 2.1, color: sb.opacity(0.75), lineWidth: 0.7)
                     }
                     if !isDim {
-                        let tagStr = isDone ? (node.surfaceCode.map { "\($0)·\(doneTag)" } ?? doneTag) : (node.surfaceCode ?? "IDLE")
+                        let tagStr = isErr ? (node.surfaceCode.map { "\($0)·ERR" } ?? "ERR")
+                            : (isDone ? (node.surfaceCode.map { "\($0)·\(doneTag)" } ?? doneTag) : (node.surfaceCode ?? "IDLE"))
                         let compW = max(24, CGFloat(tagStr.count) * 4.5 + 4)
                         let two = placeRadarLabelBox(near: np, awayFrom: hp, boxSize: CGSize(width: max(compW, 46), height: 16.5), reticleGap: 9.5, bounds: size, occupied: occupied)
                         let useTwo = two.overlapArea < 18
                         let pl = useTwo ? two : placeRadarLabelBox(near: np, awayFrom: hp, boxSize: CGSize(width: compW, height: 9.5), reticleGap: 8.5, bounds: size, occupied: occupied)
                         occupied.append(pl.rect.insetBy(dx: -1.5, dy: -1))
-                        drawTextLabel(in: &ctx, pl: pl, top: (tagStr, 6.5, isDone ? theme.signalGreen : theme.inkSecondary),
+                        drawTextLabel(in: &ctx, pl: pl, top: (tagStr, 6.5, isErr ? theme.signalRed : (isDone ? theme.signalGreen : theme.inkSecondary)),
                                       bottom: useTwo ? (coordStr, 6.2, theme.inkMuted.opacity(0.85), 12.2) : nil)
                     }
                 }

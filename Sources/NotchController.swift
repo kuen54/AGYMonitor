@@ -71,6 +71,7 @@ final class NotchController: NSObject {
     private var globalMonitor, localMonitor: Any?
     private var rebuildWork, idleCacheTrimWork, wingTimer: DispatchWorkItem?
     private var wingState = NotchLiveWingState()
+    private var waitingToolBySession: [String: String] = [:]
     private var sessionWingObserver: AnyCancellable?
 
     init(store: UsageStore, onQuit: @escaping () -> Void, onOpenStateChanged: ((Bool) -> Void)? = nil) {
@@ -102,6 +103,7 @@ final class NotchController: NSObject {
         idleCacheTrimWork.cancelAndClear()
         wingTimer.cancelAndClear()
         wingState = NotchLiveWingState()
+        waitingToolBySession.removeAll()
         sessionWingObserver?.cancel()
         sessionWingObserver = nil
         removeMouseMonitor()
@@ -180,6 +182,7 @@ final class NotchController: NSObject {
         syncScreenMetrics(inst, ns)
         inst.vm.isOpen = isOpen
         inst.vm.activeWing = wingState.activeWing
+        inst.vm.waitingToolName = activeWingToolName()
         inst.vm.onAcquireModalLock = { [weak self, weak inst] lock in if let i = inst { self?.dispatch(i, event: .modalLockAcquired(lock)) } }
         inst.vm.onReleaseModalLock = { [weak self, weak inst] lock in
             guard let self = self, let i = inst else { return }
@@ -438,7 +441,9 @@ final class NotchController: NSObject {
             .receive(on: RunLoop.main)
             .sink { [weak self] sessions, doneUnseen, labels in
                 guard let self = self, self.coordinator.isStarted else { return }
+                var toolMap: [String: String] = [:]
                 let snaps = sessions.map { s -> NotchWingSessionSnapshot in
+                    if s.status == .waiting, let tool = s.waitingToolName, !tool.isEmpty { toolMap[s.sessionId] = tool }
                     let ws = labels[s.cwd] ?? SessionLogic.basename(s.cwd)
                     return NotchWingSessionSnapshot(
                         sessionId: s.sessionId, workspace: ws.isEmpty ? "session" : ws,
@@ -447,6 +452,7 @@ final class NotchController: NSObject {
                         isDoneUnseen: doneUnseen.contains(s.sessionId)
                     )
                 }
+                self.waitingToolBySession = toolMap
                 self.applyWingEvent(.sessionsUpdated(snaps, now: Date()))
             }
     }
@@ -469,14 +475,21 @@ final class NotchController: NSObject {
             case .cancelDoneRetract: wingTimer.cancelAndClear()
             }
         }
+        let toolName = activeWingToolName()
         var changed = false
-        for inst in instances.values where inst.vm.activeWing != wingState.activeWing {
+        for inst in instances.values where inst.vm.activeWing != wingState.activeWing || inst.vm.waitingToolName != toolName {
             inst.vm.activeWing = wingState.activeWing
+            inst.vm.waitingToolName = toolName
             syncCompactFrameIfNeeded(for: inst)
             NotchCoordinatorMachine.invalidatePointerSample(&coordinator, displayId: inst.displayId)
             changed = true
         }
         if changed { applyPanelState() }
+    }
+
+    private func activeWingToolName() -> String? {
+        guard case .waiting(let sid, _, _, _) = wingState.activeWing else { return nil }
+        return waitingToolBySession[sid]
     }
 
     private func applyPanelState() {

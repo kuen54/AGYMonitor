@@ -97,7 +97,7 @@ struct TopographicSignalPlot: View {
     private var inspectionScope: String { "\(year)-\(month)-\(kind.isCost ? 0 : 1)" }
     private var hoveredDay: Int? { inspection.scope == inspectionScope ? inspection.target : nil }
 
-    private let daysInMonth: Int, dailyKey: [Int], activeValues: [Double], dayTopCode: [String?], dayCacheHit: [Int?]
+    private let daysInMonth: Int, dailyKey: [Int], activeValues: [Double], dayTopCode: [String?], dayCacheHit: [Int?], dayCacheCliffs: [Int]
     private let maxValue: Double, avgValue: Double, ridge: TopographicRidgeResult, focusedRidge: TopographicRidgeResult?
     private let labelDays: [Int], todayDay: Int?
 
@@ -113,12 +113,14 @@ struct TopographicSignalPlot: View {
         let lookup = Dictionary(data.map { ($0.day, $0) }, uniquingKeysWith: { _, l in l }), scale: Double = kind.isCost ? 1000.0 : 1.0
         var totalVals = [Double](repeating: 0, count: totalDays), focusedVals = [Double](repeating: 0, count: totalDays)
         var topCodes = [String?](repeating: nil, count: totalDays), hits = [Int?](repeating: nil, count: totalDays)
+        var cliffs = [Int](repeating: 0, count: totalDays)
         let fidLower = focusedModelId?.lowercased(), targetClass = fidLower.flatMap { ModelClass.parse($0) }
 
         for day in 1...totalDays {
             let idx = day - 1
             guard let u = lookup[day] else { continue }
             totalVals[idx] = kind.isCost ? u.cost : Double(u.totalTokens)
+            cliffs[idx] = max(0, u.cacheCliffs)
             if let fid = focusedModelId {
                 if kind.isCost {
                     if let exact = u.models.first(where: { $0.id == fid || $0.id.lowercased() == fidLower }) { focusedVals[idx] = exact.cost }
@@ -143,6 +145,7 @@ struct TopographicSignalPlot: View {
         self.activeValues = kind.isCost ? totalVals : focusedVals
         self.dayTopCode = topCodes
         self.dayCacheHit = hits
+        self.dayCacheCliffs = cliffs
         self.maxValue = totalVals.max() ?? 0
         self.avgValue = UsageTelemetryLogic.dailyAverage(daily: data, modeIsCost: kind.isCost)
         self.ridge = SignalRidgeCache.ridge(values: totalVals, scaleFactor: scale, layerCount: kind.layerCount, samplesPerDay: kind.samplesPerDay)
@@ -199,7 +202,12 @@ struct TopographicSignalPlot: View {
                 let idx = day - 1, val = activeValues[idx]
                 let formatted = kind.isCost ? formatCostTabular(val) : formatTokensShort(safeRoundedInt(val, min: 0)).uppercased()
                 let suffix = (!kind.isCost ? dayCacheHit[idx].map { " · HIT \($0)%" } : nil) ?? dayTopCode[idx].map { " · \($0)" } ?? ""
-                monoText(String(format: "D%02d · %@%@", day, formatted, suffix), 8, weight: .semibold, color: theme.accent, tabular: true)
+                HStack(spacing: 3) {
+                    monoText(String(format: "D%02d · %@%@", day, formatted, suffix), 8, weight: .semibold, color: theme.accent, tabular: true).lineLimit(1)
+                    if !kind.isCost && dayCacheCliffs[idx] > 0 {
+                        monoText("· CLIFF \(dayCacheCliffs[idx])", 8, weight: .semibold, color: theme.signalAmber, tabular: true).lineLimit(1)
+                    }
+                }
             } else if let fid = focusedModelId {
                 monoText("\((ModelClass(rawValue: fid.lowercased()) ?? ModelClass.classify(fid)).shortCode) · ISOLATED", 8, weight: .semibold, color: theme.accent)
             } else {
@@ -509,7 +517,12 @@ struct BoreholeModelSection: View {
                 if let fid = focusedModelId, let fm = models.first(where: { $0.id == fid }) {
                     monoText(String(format: "%@ · %.1f%%", fm.shortCode, totalCost > 0 ? (fm.cost / totalCost) * 100 : 0), 8, weight: .semibold, color: theme.accent)
                 } else {
+                    let wsTooltip = usage.workspaces.prefix(3).map { ws -> String in
+                        let p = totalCost > 0 ? safeRoundedInt((CoreKit.nonNeg(ws.cost) / totalCost) * 100.0, min: 0, max: 100) : 0
+                        return "\(ws.name): \(formatCostTabular(ws.cost)) (\(p)%)"
+                    }.joined(separator: "\n")
                     monoText(String(format: "%02d STRATA", models.count), 8, weight: .medium, color: theme.accentSecondary.opacity(theme.isDark ? 0.88 : 0.82))
+                        .help(wsTooltip)
                 }
             }
             if models.isEmpty {

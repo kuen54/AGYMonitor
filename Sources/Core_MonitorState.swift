@@ -563,11 +563,37 @@ public enum SessionSurfaceBadge: String, Equatable, Sendable {
     }
 }
 
+public struct LiveSessionResolution: Equatable, Sendable {
+    public let status: SessionStatus
+    public let waitingFor: String?
+    public let waitingToolName: String?
+    public let hasError: Bool
+    public let faultReason: String?
+
+    public init(
+        status: SessionStatus,
+        waitingFor: String? = nil,
+        waitingToolName: String? = nil,
+        hasError: Bool = false,
+        faultReason: String? = nil
+    ) {
+        self.status = status
+        self.waitingFor = waitingFor
+        self.waitingToolName = waitingToolName.flatMap(CoreKit.nonEmpty)
+        self.hasError = hasError
+        self.faultReason = faultReason.flatMap(CoreKit.nonEmpty)
+    }
+}
+
 extension SessionLogic {
     public static func resolveLiveSessionStatus(
         swarmWorkerBusy: Bool, rawStatus: String?, notFullyIdle: Bool, transcriptSummary: TranscriptSummary?,
-        transcriptFileMtime: TimeInterval?, now: TimeInterval, waitingRecencySeconds: TimeInterval = 3600, busyRecencySeconds: TimeInterval = 180
+        transcriptFileMtime: TimeInterval?, now: TimeInterval, waitingRecencySeconds: TimeInterval = 3600, busyRecencySeconds: TimeInterval = 180,
+        waitingToolGate: LiveWaitingToolGate? = nil, trailingFault: LiveStepFault? = nil
     ) -> (status: SessionStatus, waitingFor: String?) {
+        if let gate = waitingToolGate {
+            return (.waiting, gate.isInputQuestion ? "input needed" : "tool confirmation")
+        }
         if swarmWorkerBusy { return (.busy, nil) }
         let pending = transcriptSummary?.pendingToolNames ?? []
         let pendingNonSwarm = pending.filter { $0 != "swarm_wait" }
@@ -580,13 +606,77 @@ extension SessionLogic {
             if raw.contains("RUNNING") || raw.contains("BUSY") || raw.contains("EXECUTING") { return (.busy, nil) }
         }
         if notFullyIdle { return (.busy, nil) }
+        if trailingFault != nil || transcriptSummary?.lastStepHadError == true { return (.idle, nil) }
         let busyRecent = transcriptFileMtime.map { (now - $0) < busyRecencySeconds }
             ?? transcriptSummary?.lastStepAt.map { (now - $0.timeIntervalSince1970) < busyRecencySeconds } ?? true
         if let ts = transcriptSummary {
             if (ts.lastStepStatus == .running || !pendingNonSwarm.isEmpty) && busyRecent { return (.busy, nil) }
             if onlySwarmWait { return (.idle, nil) }
-            if (ts.lastStepType == .userInput || ts.lastStepType == .generic) && ts.lastStepStatus != .error && busyRecent { return (.busy, nil) }
+            if (ts.lastStepType == .userInput || ts.lastStepType == .generic) && !ts.lastStepHadError && busyRecent { return (.busy, nil) }
         }
         return (.idle, nil)
+    }
+
+    public static func resolveLiveSessionDetail(
+        swarmWorkerBusy: Bool,
+        rawStatus: String?,
+        notFullyIdle: Bool,
+        transcriptSummary: TranscriptSummary?,
+        transcriptFileMtime: TimeInterval?,
+        dbTelemetry: ConversationDBTelemetry?,
+        now: TimeInterval,
+        waitingRecencySeconds: TimeInterval = 3600,
+        busyRecencySeconds: TimeInterval = 180
+    ) -> LiveSessionResolution {
+        let gate = dbTelemetry?.activeWaitingToolGate
+        let fault = dbTelemetry?.trailingFault
+        var (status, waitFor) = resolveLiveSessionStatus(
+            swarmWorkerBusy: swarmWorkerBusy,
+            rawStatus: rawStatus,
+            notFullyIdle: notFullyIdle,
+            transcriptSummary: transcriptSummary,
+            transcriptFileMtime: transcriptFileMtime,
+            now: now,
+            waitingRecencySeconds: waitingRecencySeconds,
+            busyRecencySeconds: busyRecencySeconds,
+            waitingToolGate: gate,
+            trailingFault: fault
+        )
+        let dbAct = dbTelemetry?.lastObservedActivityAt
+        let freshGen = dbTelemetry?.activeGeneratingStep != nil
+            && dbAct.map { $0.isFinite && $0 > 946_684_800.0 && (now - $0) >= -5.0 && (now - $0) <= 120.0 } == true
+        if status == .idle && freshGen {
+            status = .busy
+            waitFor = nil
+        }
+
+        let waitingToolName: String? = (status == .waiting) ? gate?.toolName : nil
+        let hasError: Bool
+        let faultReason: String?
+        if status == .busy || status == .waiting {
+            hasError = false
+            faultReason = nil
+        } else if let f = fault {
+            hasError = true
+            faultReason = f.shortReason
+        } else if let dbMax = dbTelemetry?.latestStepIndex, let txMax = transcriptSummary?.lastStepIndex, dbMax > txMax {
+            // DB is strictly newer than transcript and has no trailing fault
+            hasError = false
+            faultReason = nil
+        } else if transcriptSummary?.lastStepHadError == true {
+            hasError = true
+            faultReason = transcriptSummary?.lastStepStatus == .invalid ? "INVALID STEP" : "STEP ERROR"
+        } else {
+            hasError = false
+            faultReason = nil
+        }
+
+        return LiveSessionResolution(
+            status: status,
+            waitingFor: waitFor,
+            waitingToolName: waitingToolName,
+            hasError: hasError,
+            faultReason: faultReason
+        )
     }
 }

@@ -1,4 +1,5 @@
 import Combine
+import Darwin
 import Foundation
 
 struct AcousticSessionSnapshot: Equatable, Sendable {
@@ -123,6 +124,51 @@ final class SessionStore: ObservableObject {
             case .appOnly(let r): self?.setJumpHint(r == .permissionDenied ? "sessionJumpNeedsPermission" : "sessionJumpAppOnly")
             case .failed:         self?.setJumpHint("sessionJumpFailed")
             }
+        }
+    }
+
+    /// Discovers a live Antigravity Desktop daemon (`hub_*.json` with live PID) and sends a loopback POST to create a new Desktop session.
+    func createNewDesktopSession() {
+        let home = NSHomeDirectory()
+        DispatchQueue.global(qos: .userInitiated).async {
+            let daemonDir = (AGYLocator.surfaceRoot(home: home, surface: .desktop) as NSString).appendingPathComponent("daemon")
+            guard let entries = try? FileManager.default.contentsOfDirectory(atPath: daemonDir) else { return }
+            let hubFiles = entries.filter { $0.hasPrefix("hub_") && $0.hasSuffix(".json") }
+                .compactMap { name -> (path: String, mtime: Double)? in
+                    let fp = (daemonDir as NSString).appendingPathComponent(name)
+                    guard let st = AppFS.stat(fp), !st.isDir else { return nil }
+                    return (fp, st.mtime)
+                }
+                .sorted { $0.mtime > $1.mtime }
+
+            var liveHub: AGYDaemonHubInfo?
+            for item in hubFiles {
+                guard let data = try? Data(contentsOf: URL(fileURLWithPath: item.path)),
+                      let hub = SessionLogic.parseDaemonHubJSON(data) else { continue }
+                let rc = kill(pid_t(hub.pid), 0)
+                if rc == 0 || (rc == -1 && errno == EPERM) {
+                    liveHub = hub
+                    break
+                }
+            }
+            guard let hub = liveHub,
+                  let url = URL(string: "http://127.0.0.1:\(hub.httpPort)/product.v1.ConversationService/CreateConversation") else { return }
+
+            let cfg = URLSessionConfiguration.ephemeral
+            cfg.timeoutIntervalForRequest = 1.5
+            cfg.timeoutIntervalForResource = 1.5
+            let session = URLSession(configuration: cfg)
+            var req = URLRequest(url: url, timeoutInterval: 1.5)
+            req.httpMethod = "POST"
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            req.setValue("1", forHTTPHeaderField: "Connect-Protocol-Version")
+            req.setValue(hub.csrfToken, forHTTPHeaderField: "x-codeium-csrf-token")
+            req.httpBody = Data("{}".utf8)
+
+            let task = session.dataTask(with: req) { _, _, _ in
+                session.finishTasksAndInvalidate()
+            }
+            task.resume()
         }
     }
 

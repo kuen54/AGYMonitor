@@ -47,6 +47,122 @@ public enum QuotaPaceLogic {
     }
 }
 
+public enum ActiveTopologyDriver: Equatable, Sendable {
+    case swarm(workers: Int)
+    case workflow(agents: Int)
+    case subagents(count: Int)
+    case solo
+    case idle
+
+    public var badgeText: String? {
+        switch self {
+        case .swarm(let workers):   return "SWARM×\(max(1, workers))"
+        case .workflow(let agents): return "FLOW×\(max(1, agents))"
+        case .subagents(let count): return "SUB×\(max(1, count))"
+        case .solo:                 return "SOLO"
+        case .idle:                 return nil
+        }
+    }
+
+    public var isMultiAgent: Bool {
+        switch self {
+        case .swarm, .workflow, .subagents: return true
+        case .solo, .idle: return false
+        }
+    }
+
+    public static func derive(
+        from sessions: [SessionInfo],
+        titles: [String: String] = [:],
+        activeSubagentCount: Int = 0,
+        liveTopologies: [(topology: SessionTopologyKind, trackCount: Int)] = []
+    ) -> ActiveTopologyDriver {
+        let clampedActiveSubs = max(0, activeSubagentCount)
+        let busy = sessions.filter { $0.status == .busy }
+
+        func normalizedKind(_ s: SessionInfo) -> String { CoreKit.trim(s.kind ?? "").lowercased() }
+        func resolvedTitle(_ s: SessionInfo) -> String { (s.title ?? titles[s.sessionId] ?? "").lowercased() }
+        func isChild(_ s: SessionInfo) -> Bool { s.isInternal || !(s.parentSessionId ?? "").isEmpty }
+        func isSwarmKind(_ s: SessionInfo) -> Bool { normalizedKind(s).contains("swarm") }
+        func isWorkflowKind(_ s: SessionInfo) -> Bool {
+            let k = normalizedKind(s)
+            return k == "flow" || k.contains("workflow")
+        }
+        func isSubagentKind(_ s: SessionInfo) -> Bool {
+            let k = normalizedKind(s)
+            return k == "sub" || k.contains("subagent")
+        }
+
+        var busyChildrenByParent: [String: Int] = [:]
+        for s in busy {
+            if let pid = CoreKit.nonEmpty(s.parentSessionId) {
+                busyChildrenByParent[pid, default: 0] += 1
+            }
+        }
+
+        let explicitSwarm = busy.filter { isSwarmKind($0) || $0.swarmWorkerCount > 0 }
+        let explicitSwarmRootIds = Set(explicitSwarm.filter { ($0.parentSessionId ?? "").isEmpty }.map(\.sessionId))
+        let explicitSwarmChildren = busy.filter { s in
+            if let pid = CoreKit.nonEmpty(s.parentSessionId), explicitSwarmRootIds.contains(pid) { return true }
+            return isSwarmKind(s) && isChild(s)
+        }
+        let memberSwarmWorkers = busy.map(\.swarmWorkerCount).max() ?? 0
+        let titleBackedSwarmRoots = busy.filter { s in
+            resolvedTitle(s).contains("swarm") && (clampedActiveSubs > 0 || (busyChildrenByParent[s.sessionId] ?? 0) > 0)
+        }
+        let liveSwarmTracks = liveTopologies.filter { $0.topology == .swarm }.map { max(1, $0.trackCount - 1) }.max()
+
+        if !explicitSwarm.isEmpty {
+            let workerCount = max(
+                explicitSwarmChildren.isEmpty ? explicitSwarm.count : explicitSwarmChildren.count,
+                memberSwarmWorkers,
+                clampedActiveSubs,
+                liveSwarmTracks ?? 0
+            )
+            return .swarm(workers: max(1, workerCount))
+        }
+        if !titleBackedSwarmRoots.isEmpty || (liveSwarmTracks != nil && (!busy.isEmpty || clampedActiveSubs > 0)) {
+            let childCount = titleBackedSwarmRoots.reduce(0) { $0 + (busyChildrenByParent[$1.sessionId] ?? 0) }
+            let workerCount = max(childCount, clampedActiveSubs, liveSwarmTracks ?? 0)
+            return .swarm(workers: max(1, workerCount))
+        }
+
+        let explicitWorkflow = busy.filter(isWorkflowKind)
+        let explicitWorkflowRootIds = Set(explicitWorkflow.filter { ($0.parentSessionId ?? "").isEmpty }.map(\.sessionId))
+        let explicitWorkflowChildren = busy.filter { s in
+            if let pid = CoreKit.nonEmpty(s.parentSessionId), explicitWorkflowRootIds.contains(pid) { return true }
+            return isWorkflowKind(s) && isChild(s)
+        }
+        let titleBackedWorkflowRoots = busy.filter { s in
+            resolvedTitle(s).contains("workflow") && (clampedActiveSubs > 0 || (busyChildrenByParent[s.sessionId] ?? 0) > 0)
+        }
+        let liveWorkflowTracks = liveTopologies.filter { $0.topology == .dynamicWorkflow }.map { max(1, $0.trackCount - 1) }.max()
+
+        if !explicitWorkflow.isEmpty {
+            let agentCount = max(
+                explicitWorkflowChildren.isEmpty ? explicitWorkflow.count : explicitWorkflowChildren.count,
+                clampedActiveSubs,
+                liveWorkflowTracks ?? 0
+            )
+            return .workflow(agents: max(1, agentCount))
+        }
+        if !titleBackedWorkflowRoots.isEmpty || (liveWorkflowTracks != nil && (!busy.isEmpty || clampedActiveSubs > 0)) {
+            let childCount = titleBackedWorkflowRoots.reduce(0) { $0 + (busyChildrenByParent[$1.sessionId] ?? 0) }
+            let agentCount = max(childCount, clampedActiveSubs, liveWorkflowTracks ?? 0)
+            return .workflow(agents: max(1, agentCount))
+        }
+
+        let explicitSubagents = busy.filter { isSubagentKind($0) || isChild($0) }
+        let liveSubagentTracks = liveTopologies.filter { $0.topology == .subagentTree }.map { max(1, $0.trackCount - 1) }.max()
+        let subCount = max(explicitSubagents.count, clampedActiveSubs, !busy.isEmpty ? (liveSubagentTracks ?? 0) : 0)
+        if subCount > 0 {
+            return .subagents(count: subCount)
+        }
+
+        return busy.isEmpty ? .idle : .solo
+    }
+}
+
 public struct NotchWingSessionSnapshot: Equatable, Sendable {
     public let sessionId, workspace: String
     public let surface: String?

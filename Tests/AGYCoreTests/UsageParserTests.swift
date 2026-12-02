@@ -194,4 +194,84 @@ struct UsageParserTests {
         let yearTime = try #require(UsageParser.parseYearTime(yearJSON))
         #expect(yearTime.days == ["2026-11-01": 600])
     }
+
+    @Test("parsePeriod, parseDailyBreakdown, and mergeDailyUsages decode cache cliffs & top-5 workspaces")
+    func parseCacheCliffsAndWorkspaces() throws {
+        let json: [String: Any] = [
+            "grand_total_cost": 45.0,
+            "cache_cliffs": 7,
+            "cache_cliff_cost": 3.42,
+            "workspaces": [
+                ["name": "SmallRepo", "cost": 1.0, "tokens": 10_000, "sessions": 1],
+                ["name": "AGYMonitor", "cost": 28.5, "tokens": 200_000, "sessions": 6],
+                ["name": "   ", "cost": 99.0, "tokens": 1_000, "sessions": 1], // blank name ignored
+                ["name": "~", "cost": 9.0, "tokens": 70_000, "sessions": 3],
+                ["name": "RepoC", "cost": 4.0, "tokens": 40_000, "sessions": 2],
+                ["name": "RepoD", "cost": 2.0, "tokens": 20_000, "sessions": 1],
+                ["name": "RepoE", "cost": 0.5, "tokens": 5_000, "sessions": 1],
+            ],
+            "totals_by_model": [
+                "carbon": ["input_tokens": 100_000, "output_tokens": 10_000, "cache_read": 200_000, "cache_write": 0, "messages": 10, "cost": 45.0],
+            ],
+            "daily_breakdown": [
+                "2026-12-01": [
+                    "total_cost": 20.0,
+                    "cache_cliffs": 2,
+                    "cache_cliff_cost": 1.10,
+                    "workspaces": [
+                        ["name": "AGYMonitor", "cost": 15.0, "tokens": 100_000, "sessions": 3],
+                        ["name": "~", "cost": 5.0, "tokens": 40_000, "sessions": 2],
+                    ],
+                    "models": ["carbon": ["input_tokens": 50_000, "output_tokens": 5_000, "cache_read": 100_000, "cache_write": 0, "messages": 5, "cost": 20.0]],
+                ],
+                "2026-12-02": [
+                    "total_cost": 25.0,
+                    "cache_cliffs": 5,
+                    "cache_cliff_cost": 2.32,
+                    "workspaces": [
+                        ["name": "AGYMonitor", "cost": 13.5, "tokens": 100_000, "sessions": 3],
+                        ["name": "RepoC", "cost": 4.0, "tokens": 40_000, "sessions": 2],
+                    ],
+                    "models": ["carbon": ["input_tokens": 50_000, "output_tokens": 5_000, "cache_read": 100_000, "cache_write": 0, "messages": 5, "cost": 25.0]],
+                ],
+            ],
+        ]
+
+        let wire = try JSONSerialization.data(withJSONObject: json)
+        let dict = try #require(JSONSerialization.jsonObject(with: wire) as? [String: Any])
+
+        let period = try #require(UsageParser.parsePeriod(dict))
+        #expect(period.cacheCliffs == 7)
+        #expect(abs(period.cacheCliffCost - 3.42) < 1e-6)
+        #expect(period.workspaces.count == 5)
+        #expect(period.workspaces.map(\.name) == ["AGYMonitor", "~", "RepoC", "RepoD", "SmallRepo"])
+
+        let days = try #require(UsageParser.parseDailyBreakdown(dict, yearMonth: "2026-12"))
+        #expect(days.count == 2)
+        #expect(days[0].cacheCliffs == 2)
+        #expect(abs(days[0].cacheCliffCost - 1.10) < 1e-6)
+        #expect(days[0].workspaces.first?.name == "AGYMonitor")
+
+        let merged = UsageParser.mergeDailyUsages(days)
+        #expect(merged.cacheCliffs == 7)
+        #expect(abs(merged.cacheCliffCost - 3.42) < 1e-6)
+        #expect(merged.workspaces.map(\.name) == ["AGYMonitor", "~", "RepoC"])
+        #expect(abs(merged.workspaces[0].cost - 28.5) < 1e-6)
+        #expect(merged.workspaces[0].tokens == 200_000)
+        #expect(merged.workspaces[0].sessions == 6)
+
+        // Adversarial booleans & negatives are safely rejected / clamped
+        let badJSON: [String: Any] = [
+            "grand_total_cost": 1.0,
+            "cache_cliffs": true,
+            "cache_cliff_cost": -5.0,
+            "workspaces": [["name": "OK", "cost": -2.0, "tokens": true, "sessions": -3]],
+        ]
+        let badWire = try JSONSerialization.data(withJSONObject: badJSON)
+        let badDict = try #require(JSONSerialization.jsonObject(with: badWire) as? [String: Any])
+        let badPeriod = try #require(UsageParser.parsePeriod(badDict))
+        #expect(badPeriod.cacheCliffs == 0)
+        #expect(badPeriod.cacheCliffCost == 0.0)
+        #expect(badPeriod.workspaces == [WorkspaceUsage(name: "OK", cost: 0.0, tokens: 0, sessions: 0)])
+    }
 }

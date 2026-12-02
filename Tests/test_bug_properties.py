@@ -866,6 +866,62 @@ class TestHistoricalBugPropertiesPython(unittest.TestCase):
 
         for_all(self, "BUG-009 workspace map envelope & URI percent decoding", seed=0xB0091001, gen=gen, prop=prop, trials=50)
 
+    def test_prop_cache_cliff_bounds_and_summary_protobuf_totality(self) -> None:
+        def gen_turns(rng: random.Random) -> Tuple[int, int, int, int, str]:
+            return (
+                rng.randint(0, 300_000),
+                rng.randint(0, 500_000),
+                rng.randint(0, 400_000),
+                rng.randint(0, 400_000),
+                rng.choice(["gemini-4-carbon-high", "gemini-4-neon-xhigh", "claude-opus-5-5-thinking", "gemini-3.8-flash"]),
+            )
+
+        def prop_cliff(item: Tuple[int, int, int, int, str]) -> Optional[str]:
+            p_in, p_cr, c_in, c_cr, mdl = item
+            is_cliff, excess = au._cache_cliff_excess_tokens(p_in, p_cr, c_in, c_cr)
+            p_ctx, c_ctx = p_in + p_cr, c_in + c_cr
+            expected_trigger = (
+                p_ctx >= 50_000
+                and p_cr * 2 >= p_ctx
+                and c_in >= 50_000
+                and c_ctx * 2 >= p_ctx
+                and c_cr * 20 < c_ctx * 3
+            )
+            if is_cliff != expected_trigger:
+                return f"Trigger mismatch for {(p_in, p_cr, c_in, c_cr)}: got {is_cliff}, expected {expected_trigger}"
+            if excess < 0:
+                return f"Negative excess_tokens {excess}"
+            if not is_cliff and excess != 0:
+                return f"Non-zero excess {excess} when not a cliff"
+            if is_cliff and excess > min(c_in, p_cr):
+                return f"excess_tokens {excess} exceeded min(curr_inp={c_in}, prev_cr={p_cr})"
+            rates = au._resolved_rates(mdl)
+            cliff_cost = excess * max(0.0, rates[0] - rates[3])
+            turn_input_cost = c_in * rates[0]
+            if not math.isfinite(cliff_cost) or cliff_cost < 0.0 or cliff_cost > turn_input_cost + 1e-12:
+                return f"cliff_cost {cliff_cost} out of [0, {turn_input_cost}]"
+            return None
+
+        for_all(self, "Cache Cliff predicate, excess bounds & cost non-negativity", seed=0xC11FF001, gen=gen_turns, prop=prop_cliff, trials=400)
+
+        def gen_blob(rng: random.Random) -> bytes:
+            mode = rng.randint(0, 3)
+            if mode == 0:
+                return bytes(rng.getrandbits(8) for _ in range(rng.randint(0, 96)))
+            if mode == 1:
+                return _encode_len_field(9, b"file:///Users/test/repo")
+            if mode == 2:
+                return _encode_len_field(9, _encode_len_field(1, b"file:///opt/work/app"))
+            return _encode_varint((9 << 3) | 2) + _encode_varint(999_999) + b"\x00\xff"
+
+        def prop_blob(blob: bytes) -> Optional[str]:
+            uris = au._decode_summary_workspace_uris(blob)
+            if not isinstance(uris, list) or not all(isinstance(u, str) for u in uris):
+                return f"Bad return value: {uris!r}"
+            return None
+
+        for_all(self, "Summary protobuf field 9 decoder totality", seed=0x50AA0001, gen=gen_blob, prop=prop_blob, trials=300, shrink=shrink_bytes)
+
 
 if __name__ == "__main__":
     unittest.main()

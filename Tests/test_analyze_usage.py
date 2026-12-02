@@ -101,7 +101,7 @@ class TestPython39CompatibilityAndMeta(unittest.TestCase):
     def test_python39_syntax_and_version(self) -> None:
         src = SCRIPT_PATH.read_text(encoding="utf-8")
         tree = ast.parse(src, filename=str(SCRIPT_PATH))
-        self.assertEqual(au.__version__, "2.1.1")
+        self.assertEqual(au.__version__, "2.2.0")
         self.assertEqual(
             au.MODEL_CLASSES,
             ("carbon", "argon", "neon", "hydrogen", "flash", "claude", "other"),
@@ -235,10 +235,20 @@ class TestPricingAndFallback(unittest.TestCase):
         self.assertAlmostEqual(fl["output"], 7.50)
         self.assertAlmostEqual(fl["cache_read"], 0.15)
 
-        opus = au.lookup_fallback_pricing("claude-opus-5-5-high")
+        opus55 = au.lookup_fallback_pricing("claude-opus-5-5-high")
+        opus55_think = au.lookup_fallback_pricing("claude-opus-5-5-thinking")
+        opus4 = au.lookup_fallback_pricing("claude-opus-4-6")
         sonnet = au.lookup_fallback_pricing("claude-sonnet-5-5-high")
-        self.assertGreater(opus["input"], sonnet["input"])
-        self.assertAlmostEqual(opus["input"], 5.00)
+        self.assertGreater(opus55["input"], sonnet["input"])
+        self.assertAlmostEqual(opus55["input"], 4.00)
+        self.assertAlmostEqual(opus55["output"], 20.00)
+        self.assertAlmostEqual(opus55["cache_write"], 5.00)
+        self.assertAlmostEqual(opus55["cache_read"], 0.20)
+        self.assertEqual(opus55, opus55_think)
+        self.assertAlmostEqual(opus4["input"], 5.00)
+        self.assertAlmostEqual(opus4["output"], 25.00)
+        self.assertAlmostEqual(opus4["cache_write"], 6.25)
+        self.assertAlmostEqual(opus4["cache_read"], 0.50)
         self.assertAlmostEqual(sonnet["input"], 3.00)
 
         gpt_oss = au.lookup_fallback_pricing("gpt-oss-120b-medium")
@@ -596,8 +606,8 @@ class TestScannerTokenMathDedupSentinelAndSQLite(unittest.TestCase):
         self.assertEqual(claude["input_tokens"], 2000)
         self.assertEqual(claude["cache_read"], 6000)
         self.assertEqual(claude["output_tokens"], 400)
-        # Opus fallback rate: (2000*5 + 400*25 + 6000*0.50) / 1e6 = (10000+10000+3000)/1e6 = 0.023
-        self.assertAlmostEqual(claude["cost"], 0.023, places=4)
+        # Opus 5.5 calibrated fallback rate: (2000*4 + 400*20 + 6000*0.20) / 1e6 = (8000+8000+1200)/1e6 = 0.0172
+        self.assertAlmostEqual(claude["cost"], 0.0172, places=4)
 
         self.assertEqual(payload["diagnostics"]["skipped_encrypted_pb"], 1)
         self.assertEqual(len(payload["sessions"]), 5)
@@ -1355,6 +1365,329 @@ class TestActiveTimeIntervalsAndCache(unittest.TestCase):
             fetched = au._fetch_litellm_pricing(offline=False)
         self.assertIsNotNone(fetched)
         self.assertEqual(read_sizes, [16 * 1024 * 1024])
+
+
+class TestCheckpointCacheCliffAndWorkspaceDB(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.gemini_dir = self.root / "gemini"
+        self.cache_dir = self.root / "cache"
+        au.set_cache_dir(self.cache_dir)
+        au.load_pricing(offline=True)
+        au._GAP_MINUTES = 10
+
+    def tearDown(self) -> None:
+        au.set_cache_dir(au.DEFAULT_CACHE_DIR)
+        au._GAP_MINUTES = au.DEFAULT_GAP_MINUTES
+        self.tmp.cleanup()
+
+    def test_checkpoint_compaction_billing_dedup_and_model_usage_fallback(self) -> None:
+        lines = [
+            {
+                "step_index": 1,
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "created_at": "2026-11-16T04:00:00Z",
+                "model": "gemini-4-carbon-high",
+                "input_tokens": 10_000,
+                "cache_read_tokens": 90_000,
+                "output_tokens": 500,
+            },
+            # CHECKPOINT streaming rewrite + DONE (no "model" key -> inherits gemini-4-carbon-high)
+            {
+                "step_index": 2,
+                "type": "CHECKPOINT",
+                "status": "RUNNING",
+                "created_at": "2026-11-16T04:01:00Z",
+                "input_tokens": 20_000,
+                "cache_read_tokens": 80_000,
+                "output_tokens": 100,
+            },
+            {
+                "step_index": 2,
+                "type": "CHECKPOINT",
+                "status": "DONE",
+                "created_at": "2026-11-16T04:01:05Z",
+                "input_tokens": 20_000,
+                "cache_read_tokens": 80_000,
+                "output_tokens": 1_000,
+            },
+            # CHECKPOINT using nested modelUsage object
+            {
+                "step_index": 3,
+                "type": "CHECKPOINT",
+                "status": "DONE",
+                "created_at": "2026-11-16T04:02:00Z",
+                "modelUsage": {
+                    "inputTokens": 5_000,
+                    "cacheReadTokens": 10_000,
+                    "outputTokens": 200,
+                },
+            },
+        ]
+        _write_transcript(self.gemini_dir, "antigravity-cli", "cp-conv", lines)
+        # Mirror same conversation on desktop surface to confirm checkpoint dedup across surfaces
+        _write_transcript(self.gemini_dir, "antigravity", "cp-conv", lines[:3])
+
+        local_day = datetime.fromisoformat("2026-11-16T04:00:00+00:00").astimezone().strftime("%Y-%m-%d")
+        start_dt, end_dt = au.resolve_range(f"{local_day}:{local_day}")
+        s_cold, td_cold = au.scan_sessions(start_dt, end_dt, use_cache=True, data_dirs=[self.gemini_dir])
+        p_cold = au.build_json_payload(s_cold, include_sessions=True, time_days=td_cold)
+        s_warm, td_warm = au.scan_sessions(start_dt, end_dt, use_cache=True, data_dirs=[self.gemini_dir])
+        p_warm = au.build_json_payload(s_warm, include_sessions=True, time_days=td_warm)
+
+        carbon = p_cold["totals_by_model"]["carbon"]
+        self.assertEqual(carbon["messages"], 3)
+        self.assertEqual(carbon["input_tokens"], 35_000)
+        self.assertEqual(carbon["cache_read"], 180_000)
+        self.assertEqual(carbon["output_tokens"], 1_700)
+        self.assertEqual(p_cold["diagnostics"]["checkpoint_steps"], 2)
+        self.assertEqual(p_cold["totals_by_model"], p_warm["totals_by_model"])
+        self.assertEqual(p_cold["diagnostics"]["checkpoint_steps"], p_warm["diagnostics"]["checkpoint_steps"])
+
+    def test_cache_cliff_detection_thresholds_cost_and_cache_v2_schema(self) -> None:
+        lines = [
+            # Turn 1: Warm cache (prev_ctx=100k, prev_hit=90% >= 50%)
+            {
+                "step_index": 1,
+                "type": "PLANNER_RESPONSE",
+                "created_at": "2026-11-16T05:00:00Z",
+                "model": "gemini-4-carbon-high",
+                "input_tokens": 10_000,
+                "cache_read_tokens": 90_000,
+                "output_tokens": 500,
+            },
+            # Turn 2: TRUE CACHE CLIFF (curr_inp=100k >= 50k, curr_cr=5k -> hit=4.76% < 15%, ctx=105k >= 50k)
+            # excess = min(100_000, int(90_000 * 0.85) - 5_000) = 71_500
+            # cost = 71_500 * (4.00 - 0.20) / 1e6 = 0.2717
+            {
+                "step_index": 2,
+                "type": "PLANNER_RESPONSE",
+                "status": "RUNNING",
+                "created_at": "2026-11-16T05:06:00Z",
+                "model": "gemini-4-carbon-high",
+                "input_tokens": 100_000,
+                "cache_read_tokens": 5_000,
+                "output_tokens": 100,
+            },
+            {
+                "step_index": 2,
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "created_at": "2026-11-16T05:06:05Z",
+                "model": "gemini-4-carbon-high",
+                "input_tokens": 100_000,
+                "cache_read_tokens": 5_000,
+                "output_tokens": 600,
+            },
+            # Turn 3: Cache recovers (prev_ctx=120k, prev_hit=83.3%)
+            {
+                "step_index": 3,
+                "type": "PLANNER_RESPONSE",
+                "created_at": "2026-11-16T05:07:00Z",
+                "model": "gemini-4-carbon-high",
+                "input_tokens": 20_000,
+                "cache_read_tokens": 100_000,
+                "output_tokens": 400,
+            },
+            # Turn 4: Exact 15% boundary -> NOT a cliff (15_000 / 100_000 == 0.15, not < 0.15)
+            {
+                "step_index": 4,
+                "type": "PLANNER_RESPONSE",
+                "created_at": "2026-11-16T05:08:00Z",
+                "model": "gemini-4-carbon-high",
+                "input_tokens": 85_000,
+                "cache_read_tokens": 15_000,
+                "output_tokens": 300,
+            },
+            # Turn 5: Warm again (ctx=200k, hit=90%)
+            {
+                "step_index": 5,
+                "type": "PLANNER_RESPONSE",
+                "created_at": "2026-11-16T05:09:00Z",
+                "model": "gemini-4-carbon-high",
+                "input_tokens": 20_000,
+                "cache_read_tokens": 180_000,
+                "output_tokens": 200,
+            },
+            # Turn 6: Fresh small reset (< 0.5 * prev_ctx = 100k) -> NOT a cliff!
+            {
+                "step_index": 6,
+                "type": "PLANNER_RESPONSE",
+                "created_at": "2026-11-16T05:10:00Z",
+                "model": "gemini-4-carbon-high",
+                "input_tokens": 60_000,
+                "cache_read_tokens": 0,
+                "output_tokens": 200,
+            },
+        ]
+        _write_transcript(self.gemini_dir, "antigravity-cli", "cliff-conv", lines)
+        # Mirror across desktop surface -> must NOT double count the cliff!
+        _write_transcript(self.gemini_dir, "antigravity", "cliff-conv", lines)
+
+        local_day = datetime.fromisoformat("2026-11-16T05:00:00+00:00").astimezone().strftime("%Y-%m-%d")
+        start_dt, end_dt = au.resolve_range(f"{local_day}:{local_day}")
+
+        # Seed a stale v1 scan-cache.json -> must smoothly invalidate because SCAN_CACHE_FORMAT_VERSION == 2
+        self.assertEqual(au.SCAN_CACHE_FORMAT_VERSION, 2)
+        self.cache_dir.mkdir(parents=True, exist_ok=True)
+        (self.cache_dir / "scan-cache.json").write_text(
+            json.dumps({
+                "format_version": 1,
+                "script_version": au.__version__,
+                "tz": au._tz_stamp(),
+                "gap_minutes": 10,
+                "files": {"/stale/v1": {"conv_id": "stale"}},
+            }),
+            encoding="utf-8",
+        )
+        self.assertEqual(au._load_scan_cache(), {})
+
+        s_cold, td_cold = au.scan_sessions(start_dt, end_dt, use_cache=True, data_dirs=[self.gemini_dir])
+        p_cold = au.build_json_payload(s_cold, include_sessions=True, time_days=td_cold)
+        s_warm, td_warm = au.scan_sessions(start_dt, end_dt, use_cache=True, data_dirs=[self.gemini_dir])
+        p_warm = au.build_json_payload(s_warm, include_sessions=True, time_days=td_warm)
+
+        self.assertEqual(p_cold["cache_cliffs"], 1)
+        self.assertAlmostEqual(p_cold["cache_cliff_cost"], 0.2717, places=4)
+        self.assertEqual(p_cold["daily_breakdown"][local_day]["cache_cliffs"], 1)
+        self.assertAlmostEqual(p_cold["daily_breakdown"][local_day]["cache_cliff_cost"], 0.2717, places=4)
+        self.assertEqual(p_cold["cache_cliffs"], p_warm["cache_cliffs"])
+        self.assertEqual(p_cold["cache_cliff_cost"], p_warm["cache_cliff_cost"])
+
+        # Strict bool rejection in v2 cache entry validation
+        raw_cache = json.loads((self.cache_dir / "scan-cache.json").read_text(encoding="utf-8"))
+        self.assertEqual(raw_cache["format_version"], 2)
+        valid_entry = next(iter(raw_cache["files"].values()))
+        self.assertTrue(au._valid_cache_entry(valid_entry))
+
+        for mutate in (
+            lambda d: d.update({"cliffs": {"2026-11-16": {"m": [True, 100]}}}),
+            lambda d: d.update({"cliffs_no_ts": {"2026-11-16": {"m": [1, False]}}}),
+            lambda d: d.update({"cp_steps": [True]}),
+            lambda d: d.update({"cp_by_day": {"2026-11-16": True}}),
+            lambda d: d.update({"cp_no_ts": False}),
+        ):
+            bad = json.loads(json.dumps(valid_entry))
+            mutate(bad)
+            self.assertFalse(au._valid_cache_entry(bad))
+
+    def test_conversation_summaries_db_workspace_attribution_ro_immutable_and_top5(self) -> None:
+        home = Path.home()
+        # Create 6 sessions across 6 workspaces to verify top-5 sort & cap + home redaction
+        ws_specs = [
+            ("ws-alpha", f"file://{home}/Developer/RepoAlpha", 100_000, "json_col"),
+            ("ws-beta", f"file://{home}/Developer/Repo%20Beta", 80_000, "json_col_multi"),
+            ("ws-gamma", f"file://{home}", 60_000, "json_col"),
+            ("ws-delta", "file:///opt/work/DeltaCore", 40_000, "proto_direct"),
+            ("ws-eps", f"file://{home}/Projects/EpsilonLab", 20_000, "proto_nested"),
+            ("ws-zeta", f"file://{home}/Projects/ZetaTail", 5_000, "json_col"),
+        ]
+        for cid, _, inp, _ in ws_specs:
+            _write_transcript(
+                self.gemini_dir,
+                "antigravity-cli",
+                cid,
+                [
+                    {
+                        "step_index": 1,
+                        "type": "PLANNER_RESPONSE",
+                        "created_at": "2026-11-16T06:00:00Z",
+                        "model": "gemini-4-carbon-high",
+                        "input_tokens": inp,
+                        "output_tokens": 500,
+                    }
+                ],
+            )
+
+        # 1) Primary surface DB at antigravity-cli/conversation_summaries.db (WAL mode)
+        cli_dir = self.gemini_dir / "antigravity-cli"
+        cli_dir.mkdir(parents=True, exist_ok=True)
+        cli_db = cli_dir / "conversation_summaries.db"
+        conn = sqlite3.connect(str(cli_db))
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute(
+            "CREATE TABLE conversation_summaries "
+            "(conversation_id TEXT PRIMARY KEY, workspace_uris TEXT NOT NULL DEFAULT '', raw_summary BLOB)"
+        )
+        conn.execute("INSERT INTO conversation_summaries VALUES (?, ?, NULL)", ("ws-alpha", json.dumps([ws_specs[0][1]])))
+        # Multiple URIs (home + deeper repo) -> must pick deepest non-home repo!
+        conn.execute(
+            "INSERT INTO conversation_summaries VALUES (?, ?, NULL)",
+            ("ws-beta", json.dumps([f"file://{home}", ws_specs[1][1]])),
+        )
+        conn.execute("INSERT INTO conversation_summaries VALUES (?, ?, NULL)", ("ws-gamma", json.dumps([ws_specs[2][1]])))
+        # Protobuf field 9 nested message (f9 -> f1 = uri)
+        nested_f9 = _encode_len_field(9, _encode_len_field(1, ws_specs[4][1].encode("utf-8")))
+        conn.execute("INSERT INTO conversation_summaries VALUES (?, '', ?)", ("ws-eps", nested_f9))
+        conn.execute("INSERT INTO conversation_summaries VALUES (?, ?, NULL)", ("ws-zeta", json.dumps([ws_specs[5][1]])))
+        conn.commit()
+        conn.execute("PRAGMA wal_checkpoint(FULL)")
+        conn.close()
+        (cli_dir / "conversation_summaries.db-shm").unlink(missing_ok=True)
+        (cli_dir / "conversation_summaries.db-wal").unlink(missing_ok=True)
+
+        # 2) Secondary DB under antigravity/conversations/conversation_summaries.db using direct field 9 string in `summary` column
+        desk_conv_dir = self.gemini_dir / "antigravity" / "conversations"
+        desk_conv_dir.mkdir(parents=True, exist_ok=True)
+        desk_db = desk_conv_dir / "conversation_summaries.db"
+        conn2 = sqlite3.connect(str(desk_db))
+        conn2.execute("CREATE TABLE conversation_summaries (conversation_id TEXT PRIMARY KEY, summary BLOB)")
+        direct_f9 = _encode_len_field(9, ws_specs[3][1].encode("utf-8"))
+        conn2.execute("INSERT INTO conversation_summaries VALUES (?, ?)", ("ws-delta", direct_f9))
+        conn2.commit()
+        conn2.close()
+
+        # Verify 2-URI read-only fallback (`?mode=ro` -> `?mode=ro&immutable=1`) on OperationalError
+        real_connect = sqlite3.connect
+        attempted: List[str] = []
+
+        def sim_cantopen(database: str, *args: Any, **kwargs: Any) -> sqlite3.Connection:
+            attempted.append(database)
+            if "immutable=1" not in database:
+                raise sqlite3.OperationalError("unable to open database file")
+            return real_connect(database, *args, **kwargs)
+
+        au._MEM_WS_CACHE_KEY = None
+        au._MEM_WS_CACHE_MAP = None
+        with mock.patch.object(au.sqlite3, "connect", side_effect=sim_cantopen):
+            ws_map = au._load_workspace_map([self.gemini_dir])
+
+        self.assertGreaterEqual(len(attempted), 4)
+        self.assertTrue(any(u.endswith("?mode=ro") for u in attempted))
+        self.assertTrue(any("mode=ro&immutable=1" in u for u in attempted))
+
+        self.assertEqual(ws_map["ws-alpha"], "~/Developer/RepoAlpha")
+        self.assertEqual(ws_map["ws-beta"], "~/Developer/Repo Beta")
+        self.assertEqual(ws_map["ws-gamma"], "~")
+        self.assertEqual(ws_map["ws-delta"], "/opt/work/DeltaCore")
+        self.assertEqual(ws_map["ws-eps"], "~/Projects/EpsilonLab")
+        self.assertEqual(ws_map["ws-zeta"], "~/Projects/ZetaTail")
+
+        local_day = datetime.fromisoformat("2026-11-16T06:00:00+00:00").astimezone().strftime("%Y-%m-%d")
+        start_dt, end_dt = au.resolve_range(f"{local_day}:{local_day}")
+        sessions, td = au.scan_sessions(start_dt, end_dt, use_cache=True, data_dirs=[self.gemini_dir])
+        payload = au.build_json_payload(sessions, include_sessions=False, time_days=td)
+
+        # Top 5 sorted by cost desc, ZetaTail (6th) trimmed, zero `/Users/` leak!
+        top_ws = payload["workspaces"]
+        self.assertEqual(len(top_ws), 5)
+        self.assertEqual([w["name"] for w in top_ws], ["RepoAlpha", "Repo Beta", "~", "DeltaCore", "EpsilonLab"])
+        self.assertTrue(all("/Users/" not in w["name"] for w in top_ws))
+        self.assertEqual(top_ws[0]["sessions"], 1)
+        self.assertEqual(top_ws[0]["tokens"], 100_500)
+        self.assertEqual([w["name"] for w in payload["daily_breakdown"][local_day]["workspaces"]], ["RepoAlpha", "Repo Beta", "~", "DeltaCore", "EpsilonLab"])
+
+        # Verify --server handles `--no-sessions` WITH workspace attribution & memoized cache hit
+        req = ["--json", "--no-sessions", "--offline", "--data-dir", str(self.gemini_dir), "--cache-dir", str(self.cache_dir), "--range", f"{local_day}:{local_day}"]
+        resp1 = json.loads(au._handle_server_request(au._parse_cli_args(req)) or "{}")
+        self.assertTrue(resp1["ok"])
+        self.assertEqual([w["name"] for w in resp1["data"]["workspaces"]], ["RepoAlpha", "Repo Beta", "~", "DeltaCore", "EpsilonLab"])
+        with mock.patch.object(au, "_read_summaries_db_workspaces", side_effect=AssertionError("should hit mtime+size cache")):
+            resp2 = json.loads(au._handle_server_request(au._parse_cli_args(req)) or "{}")
+        self.assertTrue(resp2["ok"])
+        self.assertEqual(resp2["data"]["workspaces"], resp1["data"]["workspaces"])
 
 
 if __name__ == "__main__":

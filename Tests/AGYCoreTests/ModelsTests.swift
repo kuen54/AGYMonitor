@@ -84,4 +84,50 @@ struct ModelsTests {
         #expect(restored == snap)
         #expect(restored.dailyBreakdown?.first?.id == "2026-11-16")
     }
+
+    @Test("WorkspaceUsage, cache cliffs, and legacy v2.1 PeriodUsage/DailyUsage JSON decode cleanly")
+    func workspaceUsageAndLegacySnapshotDecode() throws {
+        let ws = [
+            WorkspaceUsage(name: "AGYMonitor", cost: 18.40, tokens: 120_000, sessions: 4),
+            WorkspaceUsage(name: "~", cost: 4.10, tokens: 30_000, sessions: 2),
+        ]
+        #expect(ws[0].id == "AGYMonitor")
+
+        let mu = ModelUsage(id: "carbon", name: "Carbon", cost: 22.50, messages: 12, inputTokens: 40_000, outputTokens: 10_000, cacheRead: 100_000)
+        let richPeriod = PeriodUsage(
+            cost: 22.50, models: [mu], totalMessages: 12, totalTokens: 150_000,
+            cacheCliffs: 3, cacheCliffCost: 1.85, workspaces: ws
+        )
+        let richDay = DailyUsage(
+            dateString: "2026-12-01", day: 1, cost: 22.50, totalTokens: 150_000, models: [mu],
+            cacheCliffs: 3, cacheCliffCost: 1.85, workspaces: ws
+        )
+
+        let encPeriod = try JSONEncoder().encode(richPeriod)
+        let decPeriod = try JSONDecoder().decode(PeriodUsage.self, from: encPeriod)
+        #expect(decPeriod == richPeriod)
+
+        let encDay = try JSONEncoder().encode(richDay)
+        let decDay = try JSONDecoder().decode(DailyUsage.self, from: encDay)
+        #expect(decDay == richDay)
+
+        // Legacy snapshot JSON without cacheCliffs / cacheCliffCost / workspaces must decode losslessly
+        let legacyPeriodJSON = """
+        {"cost":9.5,"models":[],"totalMessages":2,"totalTokens":1500}
+        """
+        let legacyPeriod = try JSONDecoder().decode(PeriodUsage.self, from: Data(legacyPeriodJSON.utf8))
+        #expect(legacyPeriod.cost == 9.5)
+        #expect(legacyPeriod.cacheCliffs == 0)
+        #expect(legacyPeriod.cacheCliffCost == 0.0)
+        #expect(legacyPeriod.workspaces.isEmpty)
+
+        let legacyDayJSON = """
+        {"dateString":"2026-11-16","day":16,"cost":9.5,"totalTokens":1500,"models":[]}
+        """
+        let legacyDay = try JSONDecoder().decode(DailyUsage.self, from: Data(legacyDayJSON.utf8))
+        #expect(legacyDay.dateString == "2026-11-16")
+        #expect(legacyDay.cacheCliffs == 0)
+        #expect(legacyDay.cacheCliffCost == 0.0)
+        #expect(legacyDay.workspaces.isEmpty)
+    }
 }

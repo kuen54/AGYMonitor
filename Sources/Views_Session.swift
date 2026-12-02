@@ -377,8 +377,12 @@ private struct SessionRow: View {
         SessionLogic.dotKind(status: session.status, doneUnseen: sessionStore.doneUnseen.contains(session.sessionId))
     }
 
+    private var surfaceBadge: SessionSurfaceBadge? {
+        SessionSurfaceBadge.from(entrypoint: session.entrypoint, surface: session.surface)
+    }
+
     private var surfaceCode: String? {
-        switch SessionSurfaceBadge.from(entrypoint: session.entrypoint, surface: session.surface) {
+        switch surfaceBadge {
         case .cli: return "CLI"
         case .desktop: return "DESK"
         case .ide: return "IDE"
@@ -387,6 +391,7 @@ private struct SessionRow: View {
     }
 
     private var statusLabel: String {
+        if session.hasError { return session.faultReason ?? "Error" }
         if dotKind == .doneUnseen { return loc("sessionFinishedUnread") }
         switch session.status {
         case .busy:         return loc("sessionWorking")
@@ -397,7 +402,8 @@ private struct SessionRow: View {
     }
 
     var body: some View {
-        let isWaiting = (dotKind == .waiting), active = hovering || isSelected, focusTint = isWaiting ? theme.signalAmber : theme.accent
+        let isWaiting = (dotKind == .waiting), active = hovering || isSelected
+        let focusTint = isWaiting ? theme.signalAmber : (session.hasError ? theme.signalRed : theme.accent)
         let rawTitle = sessionStore.titles[session.sessionId], baseName = SessionLogic.basename(session.cwd)
         let titleText = (rawTitle?.isEmpty == false ? rawTitle! : (baseName.isEmpty ? loc("sessionUntitled") : baseName))
         let rawSub = sessionStore.instructions[session.sessionId]
@@ -408,7 +414,12 @@ private struct SessionRow: View {
                 monoText(String(format: "%02d", rowIndex), 7.5, color: active ? focusTint : theme.inkMuted.opacity(0.72), tabular: true)
                     .frame(width: 14, alignment: .leading)
             }
-            RadarStatusDot(kind: dotKind).accessibilityLabel(statusLabel)
+            if session.hasError {
+                Circle().fill(theme.signalRed).frame(width: 5.5, height: 5.5).frame(width: 12, height: 12)
+                    .accessibilityLabel(statusLabel)
+            } else {
+                RadarStatusDot(kind: dotKind).accessibilityLabel(statusLabel)
+            }
 
             VStack(alignment: .leading, spacing: 2.5) {
                 HStack(spacing: 5.5) {
@@ -421,10 +432,25 @@ private struct SessionRow: View {
                             .background(theme.surfaceRaised.opacity(theme.isDark ? 0.25 : 0.42))
                             .overlay(Rectangle().stroke(theme.hairline.opacity(0.80), lineWidth: 0.55)).fixedSize()
                     }
+                    if session.swarmWorkerCount > 0 {
+                        let swarmTint = session.status == .busy ? theme.accent : theme.inkSecondary
+                        monoText("SWARM · \(session.swarmWorkerCount)W", 7, weight: .semibold, color: swarmTint, tracking: 0.45, tabular: true)
+                            .padding(.horizontal, 4).padding(.vertical, 1)
+                            .background(swarmTint.opacity(theme.isDark ? 0.14 : 0.09))
+                            .overlay(Rectangle().stroke(swarmTint.opacity(0.45), lineWidth: 0.55)).fixedSize()
+                    }
                     Spacer(minLength: 6)
                     if isWaiting {
-                        DiamondTagBadge(text: "\(loc(session.waitReason == .needsConfirmation ? "badgeConfirm" : "badgeInput")) ↗",
-                                        color: theme.signalAmber, showDiamond: false).fixedSize()
+                        if let tool = session.waitingToolName {
+                            DiamondTagBadge(text: "WAIT · \(LiveWaitingToolGate.abbreviateToolName(tool)) ↗",
+                                            color: theme.signalAmber, showDiamond: false).fixedSize().help(tool)
+                        } else {
+                            DiamondTagBadge(text: "\(loc(session.waitReason == .needsConfirmation ? "badgeConfirm" : "badgeInput")) ↗",
+                                            color: theme.signalAmber, showDiamond: false).fixedSize()
+                        }
+                    } else if session.hasError {
+                        DiamondTagBadge(text: "ERR", color: theme.signalRed, showDiamond: false)
+                            .fixedSize().help(session.faultReason ?? "Error")
                     } else if dotKind == .doneUnseen {
                         DiamondTagBadge(text: loc("badgeDone"), color: theme.signalGreen, showDiamond: false).fixedSize()
                     } else if let updated = session.updatedAt {
@@ -456,6 +482,17 @@ private struct SessionRow: View {
         .overlay(alignment: .leading) { if isSelected { Rectangle().fill(focusTint).frame(width: 1.5) } }
         .pointingCursor("session-row-\(session.sessionId)") { hovering = $0 }
         .onTapGesture { sessionStore.jump(session) }
+        .contextMenu {
+            Button(loc("contextMenuCopyCompact")) {
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString("/compact", forType: .string)
+            }
+            if surfaceBadge == .desktop {
+                Button(loc("contextMenuNewDesktopSession")) {
+                    sessionStore.createNewDesktopSession()
+                }
+            }
+        }
     }
 
     private func contextMicroMeter(_ ctx: SessionContextSnapshot) -> some View {
@@ -463,10 +500,26 @@ private struct SessionRow: View {
             ctx.pressureLevel == .critical ? theme.signalRed : (ctx.pressureLevel == .warning ? theme.signalAmber : nom)
         }
         let used = Self.formatCompactTokens(ctx.usedTokens), win = Self.formatCompactTokens(ctx.windowTokens)
-        let tip = ctx.cacheHitRatio.map { String(format: loc("contextRemainingHelpCacheFmt"), used, win, ctx.remainingPercent, Int(($0 * 100).rounded())) }
+        let baseTip = ctx.cacheHitRatio.map { String(format: loc("contextRemainingHelpCacheFmt"), used, win, ctx.remainingPercent, Int(($0 * 100).rounded())) }
             ?? String(format: loc("contextRemainingHelpFmt"), used, win, ctx.remainingPercent)
+        var tipParts = [baseTip]
+        switch ctx.cacheThermal {
+        case .hot(let rem): tipParts.append("KV HOT · TTL \(rem)s")
+        case .cooling(let rem): tipParts.append("KV COOLING · \(ctx.cacheThermal.badgeText ?? "TTL \(rem)s")")
+        case .cold(let idle): tipParts.append("KV COLD · idle \(idle / 60)m")
+        case .inactive: break
+        }
+        if ctx.compactionCount > 0 { tipParts.append("\(ctx.compactionCount)× CHECKPOINT") }
+        let tip = tipParts.joined(separator: " · ")
 
         return HStack(spacing: 4.5) {
+            if let thermalText = ctx.cacheThermal.badgeText {
+                let thermalColor: Color = {
+                    if case .cooling = ctx.cacheThermal { return theme.signalAmber }
+                    return theme.signalRed
+                }()
+                DiamondTagBadge(text: thermalText, color: thermalColor, fontSize: 7, showDiamond: false, tracking: 0.25)
+            }
             if ctx.needsCompactHint {
                 DiamondTagBadge(text: loc("contextCompactHint"), color: theme.signalRed, fontSize: 7, showDiamond: false, tracking: 0.25)
             }
