@@ -289,7 +289,13 @@ struct ArchivalSpecimenCardView: View {
     private var contourCanvas: some View {
         Canvas { context, size in
             var ctx = context
-            let field = snapshot.yearContourField, monthly = snapshot.yearMonthlyHours
+            drawContour(in: &ctx, size: size)
+        }
+        .allowsHitTesting(false)
+    }
+
+    private func drawContour(in ctx: inout GraphicsContext, size: CGSize) {
+        let field = snapshot.yearContourField, monthly = snapshot.yearMonthlyHours
             let stripH: CGFloat = 34, gapH: CGFloat = 8, topoH = max(44, size.height - stripH - gapH)
             let topoRect = CGRect(x: 0, y: 0, width: size.width, height: topoH)
             let monthRect = CGRect(x: 0, y: topoH + gapH, width: size.width, height: stripH)
@@ -336,7 +342,5 @@ struct ArchivalSpecimenCardView: View {
                 ctx.drawMono(String(shortMonthNames[m].prefix(1)), size: 7, weight: isPk ? .bold : .regular,
                              color: isPk ? theme.accent : theme.inkMuted, at: CGPoint(x: x0 + cellW * 0.5, y: monthRect.maxY - 4.5))
             }
-        }
-        .allowsHitTesting(false)
     }
 }

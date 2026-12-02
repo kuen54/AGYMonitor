@@ -356,8 +356,13 @@ struct SessionReplayDeckView: View {
 
     private func replayRadarCanvas(tl: ReplayTimeline, nodes: [ReplayRadarNode], snapshot: ReplayPlayheadSnapshot, hoveredNodeId: String?) -> some View {
         Canvas { context, size in
-            guard size.width > 24, size.height > 24 else { return }
             var ctx = context
+            drawReplayRadar(in: &ctx, size: size, tl: tl, nodes: nodes, snapshot: snapshot, hoveredNodeId: hoveredNodeId)
+        }
+    }
+
+    private func drawReplayRadar(in ctx: inout GraphicsContext, size: CGSize, tl: ReplayTimeline, nodes: [ReplayRadarNode], snapshot: ReplayPlayheadSnapshot, hoveredNodeId: String?) {
+        guard size.width > 24, size.height > 24 else { return }
             let (cw, ch) = (size.width, size.height), center = CGPoint(x: cw * 0.5, y: ch * 0.5), outerR = min(cw * 0.36, ch * 0.44)
             let nodeById = Dictionary(nodes.map { ($0.id, $0) }, uniquingKeysWith: { _, l in l })
             let trackById = Dictionary(tl.tracks.map { ($0.id, $0) }, uniquingKeysWith: { _, l in l })
@@ -445,7 +450,6 @@ struct SessionReplayDeckView: View {
                 ctx.drawMono(name, size: 7, weight: .semibold, color: theme.inkPrimary, at: CGPoint(x: tx, y: pl.rect.minY + 5.5), anchor: anc)
                 ctx.drawMono(sub, size: 6.2, color: info.color, at: CGPoint(x: tx, y: pl.rect.minY + 14.5), anchor: anc)
             }
-        }
     }
 
     private func drawTopologyLinks(in ctx: inout GraphicsContext, tl: ReplayTimeline, nodes: [ReplayRadarNode], snapshot: ReplayPlayheadSnapshot, size: CGSize, outerR: CGFloat, nodeById: [String: ReplayRadarNode], trackById: [String: ReplayTrack], pt: (ReplayRadarNode) -> CGPoint) {

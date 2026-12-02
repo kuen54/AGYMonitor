@@ -214,6 +214,11 @@ struct TopographicSignalPlot: View {
 
     private var staticPlotCanvas: some View {
         Canvas { context, size in
+            drawStaticPlot(in: context, size: size)
+        }
+    }
+
+    private func drawStaticPlot(in context: GraphicsContext, size: CGSize) {
             let topPad = kind.topPad, baseY = size.height - 1, usableH = max(20, baseY - topPad)
             let outerPoints = ridge.layers.first?.points ?? []
             func toPt(_ p: Point2D) -> CGPoint { CGPoint(x: CGFloat(p.x) * size.width, y: baseY - CGFloat(p.y) * usableH) }
@@ -272,7 +277,6 @@ struct TopographicSignalPlot: View {
                                lineWidth: kind.isCost ? 1.15 : 1.05)
             }
             context.fillRect(CGRect(x: 0, y: baseY, width: size.width, height: 0.85), color: theme.hairlineStrong)
-        }
     }
 
     private func drawCostStipple(in context: GraphicsContext, size: CGSize, silhouette: Path, outerPoints: [Point2D], topPad: CGFloat, baseY: CGFloat, usableH: CGFloat) {
@@ -414,6 +418,11 @@ struct TopographicSignalPlot: View {
 
     private var overlayCanvas: some View {
         Canvas { context, size in
+            drawOverlay(in: context, size: size)
+        }
+    }
+
+    private func drawOverlay(in context: GraphicsContext, size: CGSize) {
             let bleedX: CGFloat = 9, plotMinX = bleedX, plotW = max(1, size.width - 2 * bleedX), plotMaxX = plotMinX + plotW
             let topPad = kind.topPad, baseY = size.height - 1, usableH = max(20, baseY - topPad), count = max(1, daysInMonth)
             let outerPoints = ridge.layers.first?.points ?? []
@@ -468,7 +477,6 @@ struct TopographicSignalPlot: View {
                 drawHUD(l1: String(format: "PK.%02d  %@", pIdx + 1, pkVal), l2: String(format: "X%.2f  Y%.2f", a.x, a.y),
                         l2Col: theme.inkMuted, right: right, refX: elbowX, refY: elbowY - 0.8, gap: 9.5)
             }
-        }
     }
 }
 

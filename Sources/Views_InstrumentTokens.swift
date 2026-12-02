@@ -199,6 +199,11 @@ struct FoldedTokenFlowChart: View {
 
     private var baseCanvas: some View {
         Canvas { context, size in
+            drawBase(in: context, size: size)
+        }
+    }
+
+    private func drawBase(in context: GraphicsContext, size: CGSize) {
             let (w, h) = (size.width, size.height), x0 = Self.leftBarX + Self.barW + 1, x1 = w - Self.barW - 1, midX = (x0 + x1) * 0.5
             context.strokeLine(CGPoint(x: midX, y: 3), CGPoint(x: midX, y: h - 3), color: theme.hairline.opacity(0.70), lineWidth: 0.65, dash: [2, 3.5])
             var ticks = Path()
@@ -257,7 +262,6 @@ struct FoldedTokenFlowChart: View {
                 context.fillRect(Self.barRect(x: Self.leftBarX, y0: dom.srcY0, y1: dom.srcY1, height: h), color: theme.accent)
                 context.fillRect(Self.barRect(x: w - Self.barW, y0: dom.dstY0, y1: dom.dstY1, height: h), color: theme.accentSecondary)
             }
-        }
     }
 
     private func focusCanvas(focusedModelId curModelId: String?) -> some View {

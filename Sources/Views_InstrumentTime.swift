@@ -430,6 +430,12 @@ struct PolarChronometerWeekChart: View {
     private func polarActivityCanvas(arcs: [PolarArc], dayKeys: [String], symbols: [String], todayKey: String, peakArc: PolarArc?, hoveredArc: PolarArc?, hoveredDayKey: String?, pinnedDayKey: String?, hubFocus: (top: String, bottom: String)?, hubR: CGFloat) -> some View {
         let gateLetters = polarGateWeekdayLetters(for: loc.language)
         return Canvas { ctx, size in
+            drawPolarActivity(in: ctx, size: size, arcs: arcs, dayKeys: dayKeys, symbols: symbols, todayKey: todayKey, peakArc: peakArc, hoveredArc: hoveredArc, hoveredDayKey: hoveredDayKey, pinnedDayKey: pinnedDayKey, hubFocus: hubFocus, hubR: hubR, gateLetters: gateLetters)
+        }
+        .allowsHitTesting(false)
+    }
+
+    private func drawPolarActivity(in ctx: GraphicsContext, size: CGSize, arcs: [PolarArc], dayKeys: [String], symbols: [String], todayKey: String, peakArc: PolarArc?, hoveredArc: PolarArc?, hoveredDayKey: String?, pinnedDayKey: String?, hubFocus: (top: String, bottom: String)?, hubR: CGFloat, gateLetters: [String]) {
             let cx = size.width * 0.5, cy = size.height * 0.5, center = CGPoint(x: cx, y: cy), bezelR = outerRadius + 7.5
             let labelR = bezelR + 11.8, railOffset: CGFloat = 2.0, sepR = (ringR(4) + ringR(5)) * 0.5 + 0.4
             let activeUserKey = hoveredArc?.dayKey ?? hoveredDayKey ?? pinnedDayKey, anyFocus = (activeUserKey != nil)
@@ -545,8 +551,6 @@ struct PolarChronometerWeekChart: View {
                 ctx.drawMono(focus.top, size: 7, weight: .semibold, color: theme.inkSecondary, at: CGPoint(x: cx, y: cy - 6), tracking: 0.5)
                 ctx.drawMono(focus.bottom, size: 8.6, weight: .bold, color: theme.accent, at: CGPoint(x: cx, y: cy + 7))
             }
-        }
-        .allowsHitTesting(false)
     }
 
     private func weekdayLedgerStrip(arcs: [PolarArc], dayKeys: [String], todayKey: String, symbols: [String], peakDayKey: String?, hoveredArc: PolarArc?, hoveredDayKey: String?, pinnedDayKey: String?) -> some View {
@@ -781,7 +785,13 @@ struct TopographicYearContourChart: View {
     private func staticContourCanvas(field: ContourFieldResult, monthColumns: [Int], noDataLabel: String) -> some View {
         Canvas { context, size in
             var ctx = context
-            let padY = Self.padY, innerH = max(20, size.height - padY * 2), cutoffX = field.cutoffNormX.map { CGFloat($0) * size.width } ?? size.width
+            drawStaticContour(in: &ctx, size: size, field: field, monthColumns: monthColumns, noDataLabel: noDataLabel)
+        }
+        .allowsHitTesting(false)
+    }
+
+    private func drawStaticContour(in ctx: inout GraphicsContext, size: CGSize, field: ContourFieldResult, monthColumns: [Int], noDataLabel: String) {
+        let padY = Self.padY, innerH = max(20, size.height - padY * 2), cutoffX = field.cutoffNormX.map { CGFloat($0) * size.width } ?? size.width
             let pt: (Point2D) -> CGPoint = { CGPoint(x: CGFloat($0.x) * size.width, y: padY + CGFloat($0.y) * innerH) }
             drawMonthMeridians(in: &ctx, columns: monthColumns, size: size, withTicks: true, theme: theme)
             let wy = padY + (5.0 / 7.0) * innerH
@@ -872,8 +882,6 @@ struct TopographicYearContourChart: View {
                 ctx.fill(Path(roundedRect: CGRect(x: chosen.x - valW * 0.5, y: chosen.y - valH * 0.5, width: valW, height: valH), cornerRadius: valH * 0.5), with: .color(theme.canvas.opacity(0.76)))
                 ctx.drawMono(String(format: "%.1fh", pk.hours), size: 7, weight: .medium, color: prim ? theme.accent : theme.inkPrimary.opacity(0.88), at: chosen)
             }
-        }
-        .allowsHitTesting(false)
     }
 
     private static func scanline(_ segs: [Segment2D], ny: Double, width: CGFloat, out: inout [CGFloat]) {
@@ -1118,6 +1126,11 @@ struct MonthElevationInstrumentChart: View {
     private func staticElevationCanvas(slots: [MonthElevationSlot], monthTotal: Int, avgSec: Int, peakIndex: Int?, scale: MonthElevationScale, weekdaySymbols: [String], noDataLabel: String) -> some View {
         let avgHours = Double(avgSec) / 3600.0
         return Canvas { ctx, size in
+            drawStaticElevation(in: ctx, size: size, slots: slots, monthTotal: monthTotal, avgSec: avgSec, avgHours: avgHours, peakIndex: peakIndex, scale: scale, weekdaySymbols: weekdaySymbols, noDataLabel: noDataLabel)
+        }
+    }
+
+    private func drawStaticElevation(in ctx: GraphicsContext, size: CGSize, slots: [MonthElevationSlot], monthTotal: Int, avgSec: Int, avgHours: Double, peakIndex: Int?, scale: MonthElevationScale, weekdaySymbols: [String], noDataLabel: String) {
             let count = max(1, slots.count), pr = Self.plotRect(for: size), slotW = pr.width / CGFloat(count)
             let colTone = theme.isMultiColorSpectrum ? theme.accentQuaternary : theme.accentSecondary
             ctx.fillRect(pr, color: theme.isNotch ? theme.surfaceRaised.opacity(0.55) : (theme.isDark ? theme.surface.opacity(0.42) : theme.surfaceRaised.opacity(0.50)))
@@ -1260,7 +1273,6 @@ struct MonthElevationInstrumentChart: View {
             ctx.fill(majT, with: .color(theme.hairlineStrong))
             ctx.fillIfNonEmpty(pkT, color: theme.accent)
             ctx.fillIfNonEmpty(tdT, color: theme.accent)
-        }
     }
 
     private func elevationHoverCanvas(slots: [MonthElevationSlot], hoveredDayIndex: Int?, scale: MonthElevationScale) -> some View {

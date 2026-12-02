@@ -160,8 +160,16 @@ struct AgentTelemetryRadarView: View {
     ) -> some View {
         let doneUnseen = sessionStore.doneUnseen
         return Canvas { context, size in
-            guard size.width > 20, size.height > 20 else { return }
             var ctx = context
+            drawRadarStatic(in: &ctx, size: size, layout: layout, confirmTag: confirmTag, inputTag: inputTag, doneTag: doneTag, showStaticBusyRing: showStaticBusyRing, doneUnseen: doneUnseen)
+        }
+    }
+
+    private func drawRadarStatic(
+        in ctx: inout GraphicsContext, size: CGSize, layout: SessionRadarLayout,
+        confirmTag: String, inputTag: String, doneTag: String, showStaticBusyRing: Bool, doneUnseen: Set<String>
+    ) {
+        guard size.width > 20, size.height > 20 else { return }
             let (cw, ch) = (size.width, size.height), center = CGPoint(x: cw * 0.5, y: ch * 0.5)
             let bounds = CGRect(x: 2, y: 2, width: cw - 4, height: ch - 4)
             func pt(_ p: Point2D) -> CGPoint { CGPoint(x: CGFloat(p.x) * cw, y: CGFloat(p.y) * ch) }
@@ -292,7 +300,6 @@ struct AgentTelemetryRadarView: View {
                     }
                 }
             }
-        }
     }
 
     private func drawTextLabel(
