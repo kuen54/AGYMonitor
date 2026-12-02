@@ -302,7 +302,12 @@ struct SessionReplayDeckView: View {
                   : (tl.topology == .battle ? String(format: "%02d BRN", max(1, nonRoot)) : "01 CORE")))
         func hitNode(at pt: CGPoint, size: CGSize) -> ReplayRadarNode? {
             guard size.width > 10, size.height > 10 else { return nil }
-            return nodes.map { ($0, hypot(pt.x - CGFloat($0.normX) * size.width, pt.y - CGFloat($0.normY) * size.height)) }.filter { $0.1 < 18 }.min { $0.1 < $1.1 }?.0
+            var best: (node: ReplayRadarNode, dist: CGFloat)?
+            for node in nodes {
+                let d = hypot(pt.x - CGFloat(node.normX) * size.width, pt.y - CGFloat(node.normY) * size.height)
+                if d < 18, best == nil || d < best!.dist { best = (node, d) }
+            }
+            return best?.node
         }
 
         return VStack(alignment: .leading, spacing: 6) {

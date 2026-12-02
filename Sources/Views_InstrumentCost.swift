@@ -431,9 +431,14 @@ struct TopographicSignalPlot: View {
                 let r1 = context.resolve(monoText(l1, 8, weight: .semibold, color: theme.accent)), r2 = context.resolve(monoText(l2, 6.8, color: l2Col))
                 let s1 = r1.measure(in: size), s2 = r2.measure(in: size), w = max(s1.width, s2.width)
                 let pad: CGFloat = kind.isCost ? 2 : 5, minX = plotMinX + pad, maxX = plotMaxX - pad
-                let tagX = right ? min(max(minX, maxX - w), max(minX, refX + gap)) : max(min(maxX, minX + w), min(maxX, refX - gap))
+                let rightLimit = max(minX, maxX - w)
+                let leftLimit = min(maxX, minX + w)
+                let tagX = right ? min(rightLimit, max(minX, refX + gap)) : max(leftLimit, min(maxX, refX - gap))
                 if !kind.isCost {
-                    let mw = w + 6, mx = min(max(plotMinX + 2, right ? (tagX - 3) : (tagX - mw + 3)), max(plotMinX + 2, plotMaxX - 2 - mw))
+                    let mw = w + 6
+                    let rawMX = right ? (tagX - 3) : (tagX - mw + 3)
+                    let maxMX = max(plotMinX + 2, plotMaxX - 2 - mw)
+                    let mx = min(max(plotMinX + 2, rawMX), maxMX)
                     context.fillRect(CGRect(x: mx, y: refY - s1.height * 0.5 - 1, width: mw, height: s1.height + s2.height + 3), color: theme.canvas.opacity(0.85))
                 }
                 let anc: UnitPoint = right ? .leading : .trailing

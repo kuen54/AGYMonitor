@@ -853,11 +853,19 @@ struct TopographicYearContourChart: View {
 
             let cR: CGFloat = 4.5, valW: CGFloat = 24, valH: CGFloat = 9.5
             var placed: [CGRect] = nowTag.map { [$0.insetBy(dx: -2, dy: -2)] } ?? []
+            let clampMaxX = max(CGFloat(7), cutoffX - 7.5), clampMaxY = max(CGFloat(7), size.height - 7)
             let centers = field.peaks.map { pk -> CGPoint in
                 let raw = pt(Point2D(x: pk.x, y: pk.y))
-                let cp = CGPoint(x: min(max(raw.x, 7), max(7, cutoffX - 7.5)), y: min(max(raw.y, 7), max(7, size.height - 7)))
+                let cp = CGPoint(x: min(max(raw.x, 7), clampMaxX), y: min(max(raw.y, 7), clampMaxY))
                 placed.append(.centered(at: cp, radius: 6))
                 return cp
+            }
+            let minCX = valW * 0.5 + 2.5
+            let maxCX = max(minCX, cutoffX - valW * 0.5 - 3)
+            let minCY = valH * 0.5 + 2
+            let maxCY = max(minCY, size.height - valH * 0.5 - 2)
+            func clampPeakLabel(_ p: CGPoint) -> CGPoint {
+                CGPoint(x: min(max(p.x, minCX), maxCX), y: min(max(p.y, minCY), maxCY))
             }
             for (idx, pk) in field.peaks.enumerated() {
                 let p = centers[idx], prim = (idx == 0)
@@ -865,14 +873,16 @@ struct TopographicYearContourChart: View {
                 ctx.strokeCircle(at: p, radius: cR, color: theme.accent.opacity(prim ? 1.0 : 0.84), lineWidth: 0.75)
                 ctx.drawMono("H", size: 6, weight: .semibold, color: theme.accent.opacity(prim ? 1.0 : 0.88), at: p)
                 let dx: CGFloat = cR + valW * 0.5 + 3.5, prefL = (p.x + dx + valW * 0.5 + 2.5) > cutoffX
-                let cands: [CGPoint] = (prefL ? [] : [CGPoint(x: p.x + dx, y: p.y)]) + [
-                    CGPoint(x: p.x - dx, y: p.y), CGPoint(x: p.x + (prefL ? -dx : dx) * 0.85, y: p.y - 8.5),
-                    CGPoint(x: p.x + (prefL ? -dx : dx) * 0.85, y: p.y + 8.5), CGPoint(x: p.x, y: p.y - 10.5), CGPoint(x: p.x, y: p.y + 10.5),
-                ]
-                let clamp: (CGPoint) -> CGPoint = { CGPoint(x: min(max($0.x, valW * 0.5 + 2.5), max(valW * 0.5 + 2.5, cutoffX - valW * 0.5 - 3)), y: min(max($0.y, valH * 0.5 + 2), max(valH * 0.5 + 2, size.height - valH * 0.5 - 2))) }
-                var chosen = clamp(cands[0])
+                let altDx: CGFloat = (prefL ? -dx : dx) * 0.85
+                var cands: [CGPoint] = prefL ? [] : [CGPoint(x: p.x + dx, y: p.y)]
+                cands.append(contentsOf: [
+                    CGPoint(x: p.x - dx, y: p.y), CGPoint(x: p.x + altDx, y: p.y - 8.5),
+                    CGPoint(x: p.x + altDx, y: p.y + 8.5), CGPoint(x: p.x, y: p.y - 10.5), CGPoint(x: p.x, y: p.y + 10.5),
+                ])
+                var chosen = clampPeakLabel(cands[0])
                 for c in cands {
-                    let cp = clamp(c), rect = CGRect(x: cp.x - valW * 0.5 - 1.5, y: cp.y - valH * 0.5 - 1, width: valW + 3, height: valH + 2)
+                    let cp = clampPeakLabel(c)
+                    let rect = CGRect(x: cp.x - valW * 0.5 - 1.5, y: cp.y - valH * 0.5 - 1, width: valW + 3, height: valH + 2)
                     if placed.allSatisfy({ !$0.intersects(rect) }) {
                         chosen = cp
                         placed.append(rect)
@@ -1102,7 +1112,9 @@ struct MonthElevationInstrumentChart: View {
                         if case .active(let pt) = phase {
                             let pr = CGRect(x: 0, y: 2, width: max(40, geo.size.width), height: max(20, geo.size.height - 16))
                             if pt.x >= pr.minX && pt.x <= pr.maxX && pt.y >= pr.minY - 2 && pt.y <= pr.maxY + 14 {
-                                let idx = min(profile.bins.count - 1, max(0, Int(floor((pt.x - pr.minX) / (pr.width / CGFloat(profile.bins.count))))))
+                                let binW: CGFloat = pr.width / CGFloat(profile.bins.count)
+                                let rawIdx = Int(floor((pt.x - pr.minX) / binW))
+                                let idx = min(profile.bins.count - 1, max(0, rawIdx))
                                 inspection.syncScope(prefix)
                                 if inspection.target != .diurnalBin(idx) {
                                     inspection.setTarget(.diurnalBin(idx))

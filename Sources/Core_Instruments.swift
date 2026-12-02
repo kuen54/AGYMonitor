@@ -629,9 +629,11 @@ public enum InstrumentMath {
         case 4: return [Point2D(x: 0.24, y: 0.36), Point2D(x: 0.74, y: 0.36), Point2D(x: 0.26, y: 0.66), Point2D(x: 0.76, y: 0.66)]
         default:
             let cols = min(3, count), rows = (count + cols - 1) / cols
-            return (0..<count).map { i in
-                Point2D(x: 0.22 + (Double(i % cols) / Double(max(1, cols - 1))) * 0.56,
-                        y: rows == 1 ? 0.50 : 0.32 + (Double(i / cols) / Double(max(1, rows - 1))) * 0.38)
+            let colDen = Double(max(1, cols - 1)), rowDen = Double(max(1, rows - 1))
+            return (0..<count).map { i -> Point2D in
+                let x = 0.22 + (Double(i % cols) / colDen) * 0.56
+                let y = rows == 1 ? 0.50 : 0.32 + (Double(i / cols) / rowDen) * 0.38
+                return Point2D(x: x, y: y)
             }
         }
     }
