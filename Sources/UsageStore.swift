@@ -52,6 +52,7 @@ class UsageStore: ObservableObject {
     @Published var quotaError: QuotaError?
     @Published var quotaUpdatedAt: Date?
     @Published var quotaRetryAt: Date?
+    @Published private(set) var quotaBurnProjector = QuotaBurnProjector()
     var onRefreshTriggered: ((Date) -> Void)?
 
     private static let maxYearCache = 6
@@ -62,6 +63,8 @@ class UsageStore: ObservableObject {
     private var monthNav: MonthNavigationState, yearLoadGate = YearLoadGate(), archiveSweepGate = ArchiveSweepGate()
     private var quotaFetchGen = QuotaFetchGenerationState(), wallpaperState = BlueprintWallpaperState()
     private var isSyncingMonthNav = false
+    private var lastLiveQuotaEmail: String?
+    private var topologyCancellable: AnyCancellable?
     private var lastScanFingerprint: String?, lastScanResults: ScanResults?
 
     private struct ScanResults {
@@ -161,6 +164,28 @@ class UsageStore: ObservableObject {
         )
         applyQuotaEvent(.tokenPresenceChanged(SubscriptionQuotaService.shared.hasOAuthToken))
         updateService.languageProvider = { [weak self] in self?.language ?? .en }
+        topologyCancellable = Publishers.CombineLatest3(
+            sessionStore.$sessions,
+            sessionStore.$titles,
+            sessionStore.$liveTPS.map(\.activeSubagentCount).removeDuplicates()
+        )
+        .map { [weak self] sessions, titles, activeSubs -> ActiveTopologyDriver in
+            let liveTopos = self?.sessionStore.replayMissions
+                .filter(\.isLive)
+                .map { (topology: $0.topology, trackCount: $0.trackCount) } ?? []
+            return ActiveTopologyDriver.derive(
+                from: sessions,
+                titles: titles,
+                activeSubagentCount: activeSubs,
+                liveTopologies: liveTopos
+            )
+        }
+        .removeDuplicates()
+        .dropFirst()
+        .sink { [weak self] _ in
+            guard let self = self, self.selectedTab == .subscription else { return }
+            self.objectWillChange.send()
+        }
     }
 
     private func syncViewingNavIfNeeded() {
@@ -186,9 +211,96 @@ class UsageStore: ObservableObject {
     func checkForUpdatesManually() { updateService.checkForUpdatesManually() }
     func reconcileQuotaCooldown(now: Date = Date()) { applyQuotaEvent(.cooldownExpired(now: now)) }
 
+    var activeTopologyDriver: ActiveTopologyDriver {
+        let liveTopos = sessionStore.replayMissions
+            .filter(\.isLive)
+            .map { (topology: $0.topology, trackCount: $0.trackCount) }
+        return ActiveTopologyDriver.derive(
+            from: sessionStore.sessions,
+            titles: sessionStore.titles,
+            activeSubagentCount: sessionStore.liveTPS.activeSubagentCount,
+            liveTopologies: liveTopos
+        )
+    }
+
+    func quotaBurnProjection(for trackKey: String, now: Date = Date()) -> QuotaBurnProjection? {
+        quotaBurnProjector.projection(for: trackKey, now: now)
+    }
+
+    func recordLiveQuotaBurnSamples(_ usage: OAuthUsage, at timestamp: Date = Date()) {
+        guard !usage.isOfflineCached else { return }
+        let email = usage.accountEmail?.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let prev = lastLiveQuotaEmail, let cur = email, !cur.isEmpty, prev != cur {
+            quotaBurnProjector.reset()
+        }
+        if let cur = email, !cur.isEmpty { lastLiveQuotaEmail = cur }
+
+        func nonEmpty(_ s: String?) -> Bool {
+            !(s?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+        }
+        func remainingPct(_ utilization: Double) -> Double {
+            guard utilization.isFinite else { return 100.0 }
+            return min(100.0, max(0.0, 100.0 - utilization))
+        }
+
+        let hasGemini5h = usage.five_hour.resets_at != nil || usage.five_hour.utilization > 0
+            || nonEmpty(usage.five_hour.label) || usage.scopedModelLimits.isEmpty
+        if hasGemini5h {
+            quotaBurnProjector.record(
+                trackKey: QuotaBurnProjector.gemini5hKey,
+                remainingPercent: remainingPct(usage.five_hour.utilization),
+                resetsAt: usage.fiveHourResetDate,
+                at: timestamp
+            )
+        }
+
+        let hasClaude5h = usage.seven_day.resets_at != nil || usage.seven_day.utilization > 0 || nonEmpty(usage.seven_day.label)
+        if hasClaude5h {
+            quotaBurnProjector.record(
+                trackKey: QuotaBurnProjector.claude5hKey,
+                remainingPercent: remainingPct(usage.seven_day.utilization),
+                resetsAt: usage.sevenDayResetDate,
+                at: timestamp
+            )
+        }
+
+        for lim in usage.scopedModelLimits {
+            guard let pct = lim.percent, pct.isFinite else { continue }
+            let rawId = lim.scope?.model?.id?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let trackKey: String
+            switch rawId {
+            case "gemini_weekly":         trackKey = QuotaBurnProjector.geminiWeeklyKey
+            case "claude_partner_weekly": trackKey = QuotaBurnProjector.claudeWeeklyKey
+            default:                      trackKey = !rawId.isEmpty ? rawId : (lim.modelDisplayName ?? "")
+            }
+            guard !trackKey.isEmpty else { continue }
+            quotaBurnProjector.record(
+                trackKey: trackKey,
+                remainingPercent: remainingPct(pct),
+                resetsAt: lim.resetDate,
+                at: timestamp
+            )
+        }
+
+        if let sonnet = usage.seven_day_sonnet, sonnet.displayPercent > 0 || sonnet.resets_at != nil {
+            quotaBurnProjector.record(
+                trackKey: "claude_sonnet",
+                remainingPercent: remainingPct(sonnet.utilization),
+                resetsAt: usage.sevenDaySonnetResetDate,
+                at: timestamp
+            )
+        }
+    }
+
     private func applyQuotaEvent(_ event: QuotaStateEvent<OAuthUsage>) {
         let next = QuotaStateReducer.reduce(quotaState, event: event)
-        if next == .noAccount { quotaFetchGen.invalidate() }
+        if next == .noAccount {
+            quotaFetchGen.invalidate()
+            quotaBurnProjector.reset()
+            lastLiveQuotaEmail = nil
+        } else if case .fetched(let q, let src, let at, _) = event, src == .live, !q.isOfflineCached {
+            recordLiveQuotaBurnSamples(q, at: at)
+        }
         assign(\.quotaState, next)
         assign(\.hasOAuthToken, next.hasAccountSurface)
         assign(\.subscriptionQuota, next.snapshot)
