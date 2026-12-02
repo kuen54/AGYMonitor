@@ -1320,4 +1320,445 @@ struct ReplayTests {
         #expect(ReplayPlaybackMachine.reduce(&state, event: .stepNext(timeline: tl)) == [.haptic(.stepEvent)])
         #expect(ReplayPlaybackMachine.reduce(&state, event: .stepPrev(timeline: tl)) == [.haptic(.stepEvent)])
     }
+
+    // MARK: - 12. SQLite Protobuf Wire Decoder, Phase Anatomy, DB-Only Synthesis & Opus 5.5 Pricing
+
+    private func pbVarint(_ value: UInt64) -> Data {
+        var v = value
+        var out = Data()
+        while v >= 0x80 {
+            out.append(UInt8((v & 0x7F) | 0x80))
+            v >>= 7
+        }
+        out.append(UInt8(v))
+        return out
+    }
+
+    private func pbFieldVarint(_ field: Int, _ value: UInt64) -> Data {
+        var d = pbVarint(UInt64((field << 3) | 0))
+        d.append(pbVarint(value))
+        return d
+    }
+
+    private func pbFieldBytes(_ field: Int, _ payload: Data) -> Data {
+        var d = pbVarint(UInt64((field << 3) | 2))
+        d.append(pbVarint(UInt64(payload.count)))
+        d.append(payload)
+        return d
+    }
+
+    private func pbFieldString(_ field: Int, _ text: String) -> Data {
+        pbFieldBytes(field, Data(text.utf8))
+    }
+
+    private func pbTimestamp(sec: Int64, nanos: Int64 = 0) -> Data {
+        var d = pbFieldVarint(1, UInt64(bitPattern: sec))
+        if nanos != 0 { d.append(pbFieldVarint(2, UInt64(bitPattern: nanos))) }
+        return d
+    }
+
+    private func pbDuration(sec: Int64, nanos: Int64 = 0) -> Data {
+        var d = Data()
+        if sec != 0 { d.append(pbFieldVarint(1, UInt64(bitPattern: sec))) }
+        if nanos != 0 { d.append(pbFieldVarint(2, UInt64(bitPattern: nanos))) }
+        return d
+    }
+
+    private func pbUsage(
+        modelEnum: Int = 0, inp: Int = 0, out: Int = 0, cw: Int = 0, cr: Int = 0, think: Int = 0, resp: Int = 0
+    ) -> Data {
+        var d = Data()
+        if modelEnum > 0 { d.append(pbFieldVarint(1, UInt64(modelEnum))) }
+        if inp > 0 { d.append(pbFieldVarint(2, UInt64(inp))) }
+        if out > 0 { d.append(pbFieldVarint(3, UInt64(out))) }
+        if cw > 0 { d.append(pbFieldVarint(4, UInt64(cw))) }
+        if cr > 0 { d.append(pbFieldVarint(5, UInt64(cr))) }
+        if think > 0 { d.append(pbFieldVarint(9, UInt64(think))) }
+        if resp > 0 { d.append(pbFieldVarint(10, UInt64(resp))) }
+        return d
+    }
+
+    private func pbToolCall(callId: String, toolName: String, argsJson: String? = nil) -> Data {
+        var d = pbFieldString(1, callId)
+        d.append(pbFieldString(2, toolName))
+        if let args = argsJson { d.append(pbFieldString(3, args)) }
+        return d
+    }
+
+    private func pbTransitions(_ entries: [(Int, Int64, Int64)]) -> Data {
+        var d = Data()
+        for (code, sec, nanos) in entries {
+            var entry = pbFieldVarint(1, UInt64(code))
+            entry.append(pbFieldBytes(2, pbTimestamp(sec: sec, nanos: nanos)))
+            d.append(pbFieldBytes(1, entry))
+        }
+        return d
+    }
+
+    private func pbGenMetadata(
+        stepIndices: [Int], packed: Bool = true, usage: Data? = nil, ttft: Data? = nil, decode: Data? = nil, modelId: String? = nil
+    ) -> Data {
+        var chat = Data()
+        if let usage { chat.append(pbFieldBytes(4, usage)) }
+        if let ttft { chat.append(pbFieldBytes(11, ttft)) }
+        if let decode { chat.append(pbFieldBytes(12, decode)) }
+        if let modelId { chat.append(pbFieldString(19, modelId)) }
+        var outer = pbFieldBytes(1, chat)
+        if packed && !stepIndices.isEmpty {
+            var packedBuf = Data()
+            for idx in stepIndices { packedBuf.append(pbVarint(UInt64(idx))) }
+            outer.append(pbFieldBytes(2, packedBuf))
+        } else {
+            for idx in stepIndices { outer.append(pbFieldVarint(2, UInt64(idx))) }
+        }
+        return outer
+    }
+
+    @Test("SQLite steps.metadata decoder extracts timestamps, Usage, ToolCall (skipping field 3 args_json), and status=9 gateWaitSec")
+    func sqliteStepMetadataAndGateWaitDecoding() {
+        let t0: Int64 = 1_794_900_000
+        // Build a tool step (step_type = 132) with huge args_json in field 3 + multi-transition status 9 WAITING gate
+        let hugeArgs = "{\"Content\":\"" + String(repeating: "A", count: 8192) + "\"}"
+        var toolMeta = Data()
+        toolMeta.append(pbFieldBytes(1, pbTimestamp(sec: t0, nanos: 100_000_000)))
+        toolMeta.append(pbFieldBytes(4, pbToolCall(callId: "call_42", toolName: "default_api:run_command", argsJson: hugeArgs)))
+        toolMeta.append(pbFieldBytes(6, pbTimestamp(sec: t0, nanos: 500_000_000)))
+        toolMeta.append(pbFieldBytes(7, pbTimestamp(sec: t0, nanos: 500_000_000)))
+        toolMeta.append(pbFieldBytes(8, pbTimestamp(sec: t0 + 20, nanos: 0)))
+        // PENDING 0..3.5s, RUNNING 3.5..5.0s (1.5s), WAITING 5.0..17.5s (12.5s), RUNNING 17.5..19.0s (1.5s), DONE at 19.0s
+        toolMeta.append(pbFieldBytes(26, pbTransitions([
+            (1, t0, 0),
+            (2, t0 + 3, 500_000_000),
+            (9, t0 + 5, 0),
+            (2, t0 + 17, 500_000_000),
+            (3, t0 + 19, 0),
+        ])))
+
+        let decoded = ReplayLogic.decodeSQLiteStepRow(ReplaySQLiteStepRow(
+            index: 2, stepType: 132, status: 3, metadata: toolMeta, errorDetails: nil
+        ))
+        #expect(decoded.index == 2)
+        #expect(decoded.stepType == 132)
+        #expect(decoded.toolCallId == "call_42")
+        #expect(decoded.toolName == "run_command") // default_api: prefix stripped
+        #expect(abs((decoded.createdAt ?? 0) - (Double(t0) + 0.1)) < 1e-6)
+        #expect(abs(decoded.gateWaitSec - 12.5) < 1e-6)
+        #expect(abs(decoded.toolActiveSec - 3.0) < 1e-6) // 1.5s + 1.5s active execution, excludes PENDING & WAITING
+        #expect(decoded.transitions.count == 5)
+        #expect(decoded.hasErrorDetails == false)
+
+        // Malformed / truncated / sentinel bytes never crash and produce clean defaults
+        let badMeta = Data([0x0A, 0xFF, 0xFF, 0x01, 0x99])
+        let badDecoded = ReplayLogic.decodeSQLiteStepRow(ReplaySQLiteStepRow(
+            index: 99, stepType: 15, status: 7, metadata: badMeta, errorDetails: Data("boom".utf8)
+        ))
+        #expect(badDecoded.createdAt == nil)
+        #expect(badDecoded.gateWaitSec == 0)
+        #expect(badDecoded.hasErrorDetails == true)
+    }
+
+    @Test("SQLite gen_metadata decoder handles packed & unpacked step_indices, sub-second durations, thinkingTokens, and avoids double-counting")
+    func sqliteGenMetadataAndPhaseAnatomy() {
+        let t0: Int64 = 1_794_900_100
+        let u1 = pbUsage(modelEnum: 1402, inp: 10_000, out: 1_000, cw: 500, cr: 4_000, think: 650, resp: 350)
+        var s1Meta = pbFieldBytes(1, pbTimestamp(sec: t0))
+        s1Meta.append(pbFieldBytes(6, pbTimestamp(sec: t0 + 6)))
+        s1Meta.append(pbFieldBytes(7, pbTimestamp(sec: t0 + 18)))
+        s1Meta.append(pbFieldBytes(9, u1))
+
+        var s2Meta = pbFieldBytes(1, pbTimestamp(sec: t0 + 18))
+        s2Meta.append(pbFieldBytes(4, pbToolCall(callId: "c1", toolName: "edit_file")))
+        s2Meta.append(pbFieldBytes(26, pbTransitions([(2, t0 + 18, 0), (3, t0 + 22, 0)])))
+
+        // swarm_wait parked step must NOT inflate toolSec or steal dominantToolName
+        var s3Meta = pbFieldBytes(1, pbTimestamp(sec: t0 + 22))
+        s3Meta.append(pbFieldBytes(4, pbToolCall(callId: "c2", toolName: "swarm_wait")))
+        s3Meta.append(pbFieldBytes(26, pbTransitions([(2, t0 + 22, 0), (3, t0 + 222, 0)])))
+
+        // Checkpoint step (step_type = 23) with its own Usage
+        var cpMeta = pbFieldBytes(1, pbTimestamp(sec: t0 + 225))
+        cpMeta.append(pbFieldBytes(9, pbUsage(modelEnum: 1669, inp: 5_000, out: 500, think: 100, resp: 400)))
+
+        // Error step (step_type = 17)
+        let errMeta = pbFieldBytes(1, pbTimestamp(sec: t0 + 230))
+
+        // Second planner turn using unpacked step_indices + sub-second TTFT (field 1 omitted, only nanos!)
+        let u2 = pbUsage(modelEnum: 1535, inp: 2_000, out: 500, think: 250, resp: 0) // responseTokens omitted -> derived 500 - 250 = 250!
+        let s5Meta = pbFieldBytes(1, pbTimestamp(sec: t0 + 235))
+
+        let stepRows = [
+            ReplaySQLiteStepRow(index: 1, stepType: 15, status: 3, metadata: s1Meta),
+            ReplaySQLiteStepRow(index: 2, stepType: 132, status: 3, metadata: s2Meta),
+            ReplaySQLiteStepRow(index: 3, stepType: 132, status: 3, metadata: s3Meta),
+            ReplaySQLiteStepRow(index: 4, stepType: 23, status: 3, metadata: cpMeta),
+            ReplaySQLiteStepRow(index: 5, stepType: 17, status: 7, metadata: errMeta, errorDetails: Data([1])),
+            ReplaySQLiteStepRow(index: 6, stepType: 15, status: 3, metadata: s5Meta),
+        ]
+        let genRows = [
+            // Packed step_indices [1, 2, 3] links ONLY to primary step 1 (no 3x multiplication!)
+            ReplaySQLiteGenMetaRow(index: 0, data: pbGenMetadata(
+                stepIndices: [1, 2, 3], packed: true,
+                usage: u1,
+                ttft: pbDuration(sec: 6, nanos: 250_000_000),
+                decode: pbDuration(sec: 12, nanos: 500_000_000),
+                modelId: "claude-opus-5-5-thinking"
+            )),
+            // Unpacked step_indices [6] with sub-second TTFT (0.45s) and 3.0s decode
+            ReplaySQLiteGenMetaRow(index: 1, data: pbGenMetadata(
+                stepIndices: [6], packed: false,
+                usage: u2,
+                ttft: pbDuration(sec: 0, nanos: 450_000_000),
+                decode: pbDuration(sec: 3, nanos: 0),
+                modelId: "gemini-4-neon-xhigh"
+            )),
+        ]
+
+        let trackData = ReplayLogic.decodeSQLiteTrackData(stepRows: stepRows, genMetaRows: genRows)
+        let a = trackData.anatomy
+        // TTFT = 6.25 + 0.45 = 6.70s; Decode = 12.50 + 3.00 = 15.50s; Tool = 4.0s (swarm_wait 200s excluded!)
+        #expect(abs(a.ttftSec - 6.70) < 1e-6)
+        #expect(abs(a.decodeSec - 15.50) < 1e-6)
+        #expect(abs(a.toolSec - 4.0) < 1e-6)
+        #expect(a.gateWaitSec == 0)
+        // Thinking = 650 (turn 1) + 100 (checkpoint) + 250 (turn 2) = 1000
+        // Response = 350 (turn 1) + 400 (checkpoint) + 250 (derived turn 2) = 1000 -> share = 0.50!
+        #expect(a.thinkingTokens == 1_000)
+        #expect(a.responseTokens == 1_000)
+        #expect(abs(a.thinkingShare - 0.50) < 1e-6)
+        #expect(a.dominantToolName == "edit_file")
+        #expect(a.errorStepCount == 1)
+        #expect(a.checkpointCount == 1)
+    }
+
+    @Test("DB-only track synthesis builds full ReplayTrack & ReplayTimeline without transcript.jsonl")
+    func dbOnlyTrackSynthesisAndTimeline() {
+        let t0: Int64 = 1_794_900_200
+        let userMeta = pbFieldBytes(1, pbTimestamp(sec: t0))
+        let u1 = pbUsage(modelEnum: 1402, inp: 1_000_000, out: 1_000_000, cw: 1_000_000, cr: 1_000_000, think: 400_000, resp: 600_000)
+        let p1Meta = pbFieldBytes(1, pbTimestamp(sec: t0 + 2)) + pbFieldBytes(9, u1)
+        var toolMeta = pbFieldBytes(1, pbTimestamp(sec: t0 + 15))
+        toolMeta.append(pbFieldBytes(4, pbToolCall(callId: "c1", toolName: "run_command")))
+        toolMeta.append(pbFieldBytes(26, pbTransitions([(2, t0 + 15, 0), (9, t0 + 20, 0), (2, t0 + 25, 0), (3, t0 + 28, 0)])))
+        let errMeta = pbFieldBytes(1, pbTimestamp(sec: t0 + 30))
+
+        let stepRows = [
+            ReplaySQLiteStepRow(index: 0, stepType: 14, status: 3, metadata: userMeta),
+            ReplaySQLiteStepRow(index: 1, stepType: 15, status: 3, metadata: p1Meta),
+            ReplaySQLiteStepRow(index: 2, stepType: 132, status: 3, metadata: toolMeta),
+            ReplaySQLiteStepRow(index: 3, stepType: 17, status: 7, metadata: errMeta, errorDetails: Data([1])),
+        ]
+        let genRows = [
+            ReplaySQLiteGenMetaRow(index: 0, data: pbGenMetadata(
+                stepIndices: [1, 2], packed: true, usage: u1,
+                ttft: pbDuration(sec: 5), decode: pbDuration(sec: 8), modelId: "claude-opus-5-5-thinking"
+            )),
+        ]
+
+        // Empty DB returns nil
+        #expect(ReplayLogic.buildTrackFromSQLite(id: "empty", name: "empty", roleLabel: "Solo", kind: .root, stepRows: [], genMetaRows: []) == nil)
+
+        // Standalone track synthesis
+        let track = ReplayLogic.buildTrackFromSQLite(
+            id: "db-only-1", name: "session", roleLabel: "Solo Agent", kind: .root,
+            stepRows: stepRows, genMetaRows: genRows
+        )
+        #expect(track != nil)
+        guard let track else { return }
+        #expect(track.modelClass == .claude)
+        #expect(track.totalTokens == 4_000_000)
+        #expect(track.outputTokens == 1_000_000)
+        // Calibrated Opus 5.5 cost: $4.00 inp + $0.20 cr + $5.00 cw + $20.00 out = $29.20!
+        #expect(abs(track.estimatedCostUSD - 29.20) < 1e-6)
+        #expect(track.anatomy != nil)
+        #expect(abs((track.anatomy?.ttftSec ?? 0) - 5.0) < 1e-6)
+        #expect(abs((track.anatomy?.decodeSec ?? 0) - 8.0) < 1e-6)
+        #expect(abs((track.anatomy?.toolSec ?? 0) - 8.0) < 1e-6) // 5s + 3s RUNNING
+        #expect(abs((track.anatomy?.gateWaitSec ?? 0) - 5.0) < 1e-6) // 5s WAITING
+        #expect(abs((track.anatomy?.thinkingShare ?? 0) - 0.40) < 1e-6)
+        #expect(track.anatomy?.dominantToolName == "run_command")
+        #expect(track.anatomy?.errorStepCount == 1)
+
+        // Segment carries span-level thinkingTokens, ttftSec, decodeSec, toolName, isError
+        #expect(track.segments.count == 1)
+        let seg: ReplayTurnSpan = track.segments[0]
+        #expect(seg.thinkingTokens == 400_000)
+        #expect(abs(seg.ttftSec - 5.0) < 1e-6)
+        #expect(abs(seg.decodeSec - 8.0) < 1e-6)
+        #expect(seg.toolName == "run_command")
+        #expect(seg.isError == true)
+
+        // Full timeline synthesis from DB-only rows
+        let sqData = ReplayLogic.decodeSQLiteTrackData(stepRows: stepRows, genMetaRows: genRows)
+        let rawSteps = ReplayLogic.buildRawSteps(fromSQLite: sqData)
+        let tl = ReplayLogic.buildTimeline(
+            meta: ReplayMissionMeta(conversationId: "db-only-1", title: "DB Only", workspaceLabel: "mia"),
+            rootSteps: rawSteps, children: [], boardEvents: [], rootSQLiteData: sqData
+        )
+        #expect(tl.anatomy == track.anatomy)
+        #expect(abs(tl.totalCostUSD - 29.20) < 1e-6)
+    }
+
+    @Test("enrichTrack and mergeRawSteps enrich JSONL tracks with SQLite anatomy and recover omitted error/checkpoint steps")
+    func jsonlEnrichmentAndMerge() {
+        let t0: Int64 = 1_794_901_000
+        let jsonlSteps = [
+            ReplayRawStep(
+                stepIndex: 1, timestamp: Double(t0), type: "PLANNER_RESPONSE", status: "DONE",
+                model: "gemini-4-neon-xhigh", inputTokens: 10_000, outputTokens: 800,
+                toolNames: ["run_workflow"], workflowDescriptions: ["Build pipeline"]
+            ),
+            ReplayRawStep(
+                stepIndex: 2, timestamp: Double(t0 + 25), type: "GENERIC", status: "DONE",
+                toolNames: ["read_file"]
+            ),
+        ]
+        let baseTL = ReplayLogic.buildTimeline(
+            meta: ReplayMissionMeta(conversationId: "m-enrich", title: "Enrich", workspaceLabel: "WS"),
+            rootSteps: jsonlSteps, children: [], boardEvents: []
+        )
+        #expect(baseTL.anatomy == nil) // Pure JSONL has no SQLite anatomy
+        #expect(baseTL.tracks[0].anatomy == nil)
+
+        // SQLite rows for the same session + an omitted step_type=23 checkpoint!
+        let u1 = pbUsage(modelEnum: 1535, inp: 10_000, out: 800, think: 320, resp: 480)
+        let s1Meta = pbFieldBytes(1, pbTimestamp(sec: t0)) + pbFieldBytes(9, u1)
+        var s2Meta = pbFieldBytes(1, pbTimestamp(sec: t0 + 25))
+        s2Meta.append(pbFieldBytes(4, pbToolCall(callId: "c1", toolName: "read_file")))
+        s2Meta.append(pbFieldBytes(26, pbTransitions([(2, t0 + 25, 0), (3, t0 + 27, 0)])))
+        let cpMeta = pbFieldBytes(1, pbTimestamp(sec: t0 + 30)) + pbFieldBytes(9, pbUsage(modelEnum: 1669, inp: 4_000, out: 200, think: 80, resp: 120))
+
+        let stepRows = [
+            ReplaySQLiteStepRow(index: 1, stepType: 15, status: 3, metadata: s1Meta),
+            ReplaySQLiteStepRow(index: 2, stepType: 132, status: 3, metadata: s2Meta),
+            ReplaySQLiteStepRow(index: 3, stepType: 23, status: 3, metadata: cpMeta),
+        ]
+        let genRows = [
+            ReplaySQLiteGenMetaRow(index: 0, data: pbGenMetadata(
+                stepIndices: [1, 2], packed: true, usage: u1,
+                ttft: pbDuration(sec: 4, nanos: 500_000_000), decode: pbDuration(sec: 9, nanos: 500_000_000),
+                modelId: "gemini-4-neon-xhigh"
+            )),
+        ]
+
+        // 1. Standalone enrichTrack on JSONL-built track
+        let enrichedTrack = ReplayLogic.enrichTrack(baseTL.tracks[0], stepRows: stepRows, genMetaRows: genRows, originTimestamp: Double(t0))
+        #expect(enrichedTrack.anatomy != nil)
+        #expect(abs((enrichedTrack.anatomy?.ttftSec ?? 0) - 4.5) < 1e-6)
+        #expect(abs((enrichedTrack.anatomy?.decodeSec ?? 0) - 9.5) < 1e-6)
+        #expect(abs((enrichedTrack.anatomy?.toolSec ?? 0) - 2.0) < 1e-6)
+        #expect(enrichedTrack.anatomy?.thinkingTokens == 400) // 320 + 80
+        #expect(enrichedTrack.anatomy?.checkpointCount == 1)
+        #expect(enrichedTrack.segments[0].thinkingTokens == 400)
+        #expect(abs(enrichedTrack.segments[0].ttftSec - 4.5) < 1e-6)
+        #expect(abs(enrichedTrack.segments[0].decodeSec - 9.5) < 1e-6)
+        #expect(enrichedTrack.segments[0].toolName == "read_file")
+
+        // 2. mergeRawSteps preserves JSONL workflowDescriptions while recovering omitted checkpoint step 3
+        let sqData = ReplayLogic.decodeSQLiteTrackData(stepRows: stepRows, genMetaRows: genRows)
+        let merged = ReplayLogic.mergeRawSteps(jsonlSteps, sqliteData: sqData)
+        #expect(merged.count == 3)
+        #expect(merged[0].workflowDescriptions == ["Build pipeline"])
+        #expect(merged[0].thinkingTokens == 320)
+        #expect(abs(merged[0].ttftSec - 4.5) < 1e-6)
+        #expect(merged[2].type == "CHECKPOINT")
+        #expect(merged[2].thinkingTokens == 80)
+
+        // 3. enrichTimeline aggregates mission-level anatomy
+        let enrichedTL = ReplayLogic.enrichTimeline(baseTL, sqliteByTrackId: ["m-enrich": (stepRows, genRows)], originTimestamp: Double(t0))
+        #expect(enrichedTL.anatomy == enrichedTrack.anatomy)
+    }
+
+    @Test("estimateStepCostUSD calibrates claude-opus-5-5* ($4/$20/$5/$0.20) ahead of generic Opus 4 ($5/$25/$6.25/$0.50)")
+    func claudeOpus55CalibratedPricing() {
+        let m = 1_000_000
+        // Opus 5.5 variants: $4.00 inp + $0.20 cr + $5.00 cw + $20.00 out = $29.20
+        for variant in ["claude-opus-5-5-high", "claude-opus-5-5-medium", "claude-opus-5-5-thinking", "Claude Opus 5.5 (Medium)"] {
+            let cost = ReplayLogic.estimateStepCostUSD(
+                modelClass: .claude, inputTokens: m, cacheReadTokens: m, cacheWriteTokens: m, outputTokens: m, model: variant
+            )
+            #expect(abs(cost - 29.20) < 1e-9, "Unexpected Opus 5.5 cost \(cost) for \(variant)")
+        }
+        // Generic Opus 4: $5.00 inp + $0.50 cr + $6.25 cw + $25.00 out = $36.75
+        let opus4 = ReplayLogic.estimateStepCostUSD(
+            modelClass: .claude, inputTokens: m, cacheReadTokens: m, cacheWriteTokens: m, outputTokens: m, model: "claude-opus-4-1"
+        )
+        #expect(abs(opus4 - 36.75) < 1e-9)
+        // Sonnet stays at $3.00 + $0.30 + $3.75 + $15.00 = $22.05
+        let sonnet = ReplayLogic.estimateStepCostUSD(
+            modelClass: .claude, inputTokens: m, cacheReadTokens: m, cacheWriteTokens: m, outputTokens: m, model: "claude-sonnet-4"
+        )
+        #expect(abs(sonnet - 22.05) < 1e-9)
+        // Haiku: $1.00 + $0.10 + $1.25 + $5.00 = $7.35
+        let haiku = ReplayLogic.estimateStepCostUSD(
+            modelClass: .claude, inputTokens: m, cacheReadTokens: m, cacheWriteTokens: m, outputTokens: m, model: "claude-haiku-4"
+        )
+        #expect(abs(haiku - 7.35) < 1e-9)
+    }
+
+    @Test("Multi-track aggregateAnatomy, unlinked gen_metadata, and timestamp fallback TTFT/Decode work without loss")
+    func multiTrackAnatomyAggregationAndFallback() {
+        let t0: Int64 = 1_794_902_000
+        // Track A: no gen_metadata -> falls back to createdAt/streamStartedAt/completedAt for TTFT (3.0s) & Decode (7.0s)
+        var sA1 = pbFieldBytes(1, pbTimestamp(sec: t0))
+        sA1.append(pbFieldBytes(6, pbTimestamp(sec: t0 + 3)))
+        sA1.append(pbFieldBytes(7, pbTimestamp(sec: t0 + 10)))
+        sA1.append(pbFieldBytes(9, pbUsage(modelEnum: 1427, inp: 1000, out: 400, think: 100, resp: 300)))
+        var sA2 = pbFieldBytes(1, pbTimestamp(sec: t0 + 10))
+        sA2.append(pbFieldBytes(4, pbToolCall(callId: "a1", toolName: "read_file")))
+        sA2.append(pbFieldBytes(26, pbTransitions([(2, t0 + 10, 0), (3, t0 + 12, 0)]))) // 2s read_file
+
+        let sqA = ReplayLogic.decodeSQLiteTrackData(
+            stepRows: [
+                ReplaySQLiteStepRow(index: 0, stepType: 15, status: 3, metadata: sA1),
+                ReplaySQLiteStepRow(index: 1, stepType: 132, status: 3, metadata: sA2),
+            ],
+            genMetaRows: []
+        )
+        #expect(abs(sqA.anatomy.ttftSec - 3.0) < 1e-6)
+        #expect(abs(sqA.anatomy.decodeSec - 7.0) < 1e-6)
+        #expect(abs(sqA.anatomy.toolSec - 2.0) < 1e-6)
+
+        // Track B: has an unlinked gen_metadata row (empty step_indices) + 5s run_command
+        var sB1 = pbFieldBytes(1, pbTimestamp(sec: t0 + 5))
+        sB1.append(pbFieldBytes(4, pbToolCall(callId: "b1", toolName: "run_command")))
+        sB1.append(pbFieldBytes(26, pbTransitions([(2, t0 + 5, 0), (3, t0 + 10, 0)]))) // 5s run_command
+        let unlinkedGen = ReplaySQLiteGenMetaRow(index: 0, data: pbGenMetadata(
+            stepIndices: [], packed: true,
+            usage: pbUsage(inp: 500, out: 600, think: 450, resp: 150),
+            ttft: pbDuration(sec: 2), decode: pbDuration(sec: 4), modelId: "gemini-4-carbon-high"
+        ))
+        let sqB = ReplayLogic.decodeSQLiteTrackData(
+            stepRows: [ReplaySQLiteStepRow(index: 0, stepType: 132, status: 3, metadata: sB1)],
+            genMetaRows: [unlinkedGen]
+        )
+        #expect(abs(sqB.anatomy.ttftSec - 2.0) < 1e-6)
+        #expect(abs(sqB.anatomy.decodeSec - 4.0) < 1e-6)
+        #expect(sqB.anatomy.thinkingTokens == 450)
+        #expect(sqB.anatomy.responseTokens == 150)
+
+        let tl = ReplayLogic.buildTimeline(
+            meta: ReplayMissionMeta(conversationId: "coord", title: "Multi", workspaceLabel: "WS", hasSwarmDir: true),
+            rootSteps: ReplayLogic.buildRawSteps(fromSQLite: sqA),
+            children: [
+                ReplayChildInput(
+                    conversationId: "w1", name: "worker-1", roleLabel: "Worker", kind: .swarmWorker,
+                    parentId: "coord", depth: 1, steps: ReplayLogic.buildRawSteps(fromSQLite: sqB)
+                ),
+            ],
+            boardEvents: [],
+            rootSQLiteData: sqA,
+            childSQLiteData: ["w1": sqB]
+        )
+        guard let agg = tl.anatomy else {
+            Issue.record("Expected aggregated mission ReplayPhaseAnatomy")
+            return
+        }
+        #expect(abs(agg.ttftSec - 5.0) < 1e-6)   // 3 + 2
+        #expect(abs(agg.decodeSec - 11.0) < 1e-6) // 7 + 4
+        #expect(abs(agg.toolSec - 7.0) < 1e-6)    // 2 + 5
+        #expect(agg.thinkingTokens == 550)        // 100 + 450
+        #expect(agg.responseTokens == 450)        // 300 + 150
+        #expect(abs(agg.thinkingShare - 0.55) < 1e-6)
+        #expect(agg.dominantToolName == "run_command") // 5s beats 2s read_file
+    }
 }
