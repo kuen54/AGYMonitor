@@ -257,7 +257,7 @@ struct CraftStateTests {
             &state,
             event: .manualApply(todayKey: "2026-11-22", style: .darkMonolith, hasYearCache: false, now: 100.0)
         )
-        #expect(e1 == [.fetchYearDataSilently])
+        #expect(e1 == [.fetchYearDataSilently(generation: 1)])
         #expect(state.phase == .awaitingYearData(trigger: .manualApply, style: .darkMonolith, dateKey: "2026-11-22", generation: 1))
 
         let e2 = BlueprintWallpaperMachine.reduce(&state, event: .yearDataReady(todayKey: "2026-11-22"))

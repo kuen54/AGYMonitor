@@ -1,284 +1,199 @@
 import Foundation
 
 // MARK: - Usage JSON parsing & merging — pure core
-//
-// Stateless statics over the `analyze_usage.py --json` output dictionary.
-// No process spawning, no file I/O, no Date() — fully testable with synthetic
-// JSON fixtures. UsageStore owns orchestration/caching and calls into these.
 public enum UsageParser {
+    private struct ModelAccum { var inp = 0, out = 0, cr = 0, cw = 0, msgs = 0, cost = 0.0, present = false }
+    private static let allClasses = ModelClass.allCases
 
-    private struct ModelAccum {
-        var inp: Int = 0
-        var out: Int = 0
-        var cr: Int = 0
-        var cw: Int = 0
-        var msgs: Int = 0
-        var cost: Double = 0.0
+    @inline(__always) private static func classIndex(_ cls: ModelClass) -> Int {
+        switch cls { case .carbon: return 0; case .argon: return 1; case .neon: return 2; case .hydrogen: return 3; case .flash: return 4; case .claude: return 5; case .other: return 6 }
     }
 
-    private static func isBoolean(_ any: Any) -> Bool {
-        if type(of: any) == Bool.self { return true }
-        if let n = any as? NSNumber {
-            return CFGetTypeID(n) == CFBooleanGetTypeID()
-        }
-        return false
+    @inline(__always) private static func intVal(_ any: Any?) -> Int? {
+        guard let any = any else { return nil }
+        let t = type(of: any)
+        if t == Int.self { return any as? Int }
+        if t == Bool.self { return nil }
+        if t == Double.self { let d = any as! Double; return d.isFinite ? Int(exactly: d.rounded()) : nil }
+        if let n = any as? NSNumber, CFGetTypeID(n) != CFBooleanGetTypeID() { let d = n.doubleValue; return d.isFinite ? Int(exactly: d.rounded()) : nil }
+        return nil
     }
 
-    private static func intVal(_ any: Any?) -> Int? {
-        guard let any = any, !isBoolean(any) else { return nil }
-        if let i = any as? Int { return i }
-        if let d = any as? Double {
-            return Int(exactly: d.rounded())
+    @inline(__always) private static func doubleVal(_ any: Any?) -> Double {
+        guard let any = any else { return 0.0 }
+        let t = type(of: any)
+        if t == Double.self { let d = any as! Double; return d.isFinite ? d : 0.0 }
+        if t == Int.self { return Double(any as! Int) }
+        if t == Bool.self { return 0.0 }
+        if let n = any as? NSNumber, CFGetTypeID(n) != CFBooleanGetTypeID() { let d = n.doubleValue; return d.isFinite ? d : 0.0 }
+        return 0.0
+    }
+
+    @inline(__always) private static func resolveClass(_ rawKey: String) -> ModelClass {
+        switch rawKey {
+        case "carbon": return .carbon; case "argon": return .argon; case "neon": return .neon
+        case "hydrogen": return .hydrogen; case "flash": return .flash; case "claude": return .claude; case "other": return .other
+        default: return ModelClass(rawValue: rawKey.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()) ?? ModelClass.classify(rawKey)
         }
-        if let n = any as? NSNumber {
-            return Int(exactly: n.doubleValue.rounded())
+    }
+
+    private struct ModelSlots {
+        var s0 = ModelAccum(), s1 = ModelAccum(), s2 = ModelAccum(), s3 = ModelAccum(), s4 = ModelAccum(), s5 = ModelAccum(), s6 = ModelAccum()
+
+        @inline(__always) mutating func add(_ idx: Int, inp: Int, out: Int, cr: Int, cw: Int, msgs: Int, cost: Double) {
+            @inline(__always) func acc(_ s: inout ModelAccum) { s.present = true; s.inp &+= inp; s.out &+= out; s.cr &+= cr; s.cw &+= cw; s.msgs &+= msgs; s.cost += cost }
+            switch idx { case 0: acc(&s0); case 1: acc(&s1); case 2: acc(&s2); case 3: acc(&s3); case 4: acc(&s4); case 5: acc(&s5); default: acc(&s6) }
+        }
+
+        @inline(__always) mutating func addAny(_ key: String, _ data: [String: Any]) {
+            var inp = 0, out = 0, cr = 0, cw = 0, msgs = 0, cost = 0.0
+            for (fk, fv) in data {
+                switch fk.utf8.count {
+                case 4 where fk == "cost": cost = UsageParser.doubleVal(fv)
+                case 8 where fk == "messages": msgs = UsageParser.intVal(fv) ?? 0
+                case 10 where fk == "cache_read": cr = UsageParser.intVal(fv) ?? 0
+                case 11 where fk == "cache_write": cw = UsageParser.intVal(fv) ?? 0
+                case 12 where fk == "input_tokens": inp = UsageParser.intVal(fv) ?? 0
+                case 13 where fk == "output_tokens": out = UsageParser.intVal(fv) ?? 0
+                default: break
+                }
+            }
+            add(UsageParser.classIndex(UsageParser.resolveClass(key)), inp: inp, out: out, cr: cr, cw: cw, msgs: msgs, cost: cost)
+        }
+
+        @inline(__always) mutating func addDbl(_ key: String, _ data: [String: Double]) {
+            var inp = 0, out = 0, cr = 0, cw = 0, msgs = 0, cost = 0.0
+            @inline(__always) func toI(_ d: Double) -> Int { d.isFinite ? (Int(exactly: d.rounded()) ?? 0) : 0 }
+            for (fk, d) in data {
+                switch fk.utf8.count {
+                case 4 where fk == "cost": cost = d.isFinite ? d : 0.0
+                case 8 where fk == "messages": msgs = toI(d); case 10 where fk == "cache_read": cr = toI(d)
+                case 11 where fk == "cache_write": cw = toI(d); case 12 where fk == "input_tokens": inp = toI(d)
+                case 13 where fk == "output_tokens": out = toI(d); default: break
+                }
+            }
+            add(UsageParser.classIndex(UsageParser.resolveClass(key)), inp: inp, out: out, cr: cr, cw: cw, msgs: msgs, cost: cost)
+        }
+
+        @inline(__always) func emit() -> (models: [ModelUsage], totalMessages: Int, totalTokens: Int) {
+            var models: [ModelUsage] = [], totalMessages = 0, totalTokens = 0; models.reserveCapacity(7)
+            @inline(__always) func push(_ i: Int, _ a: ModelAccum) {
+                guard a.present else { return }
+                let cls = UsageParser.allClasses[i]
+                let mu = ModelUsage(id: cls.rawValue, name: cls.displayName, cost: a.cost, messages: a.msgs,
+                                    inputTokens: a.inp, outputTokens: a.out, cacheRead: a.cr, cacheWrite: a.cw)
+                models.append(mu); totalMessages &+= a.msgs; totalTokens &+= mu.totalTokens
+            }
+            push(0, s0); push(1, s1); push(2, s2); push(3, s3); push(4, s4); push(5, s5); push(6, s6)
+            return (models, totalMessages, totalTokens)
+        }
+    }
+
+    @inline(__always) private static func parseModelsAny(_ raw: Any?) -> (models: [ModelUsage], totalMessages: Int, totalTokens: Int)? {
+        guard let raw = raw else { return nil }
+        var slots = ModelSlots()
+        if let t = raw as? [String: [String: Double]] { for (k, v) in t { slots.addDbl(k, v) }; return slots.emit() }
+        if let t = raw as? [String: [String: Any]] { for (k, v) in t { slots.addAny(k, v) }; return slots.emit() }
+        if let d = raw as? [String: Any] {
+            for (k, v) in d { if let dbl = v as? [String: Double] { slots.addDbl(k, dbl) } else if let m = v as? [String: Any] { slots.addAny(k, m) } }
+            return slots.emit()
         }
         return nil
     }
 
-    private static func doubleVal(_ any: Any?) -> Double {
-        guard let any = any, !isBoolean(any) else { return 0.0 }
-        if let d = any as? Double, d.isFinite { return d }
-        if let i = any as? Int { return Double(i) }
-        if let n = any as? NSNumber, n.doubleValue.isFinite { return n.doubleValue }
-        return 0.0
-    }
-
-    /// Normalize a JSON model key via `ModelClass(rawValue:) ?? ModelClass.classify(key)`
-    /// per the shared AGYMonitor contract.
-    private static func resolveClass(_ rawKey: String) -> ModelClass {
-        let lower = rawKey.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        return ModelClass(rawValue: lower) ?? ModelClass.classify(rawKey)
-    }
-
-    private static func parseModelsMap(_ rawDict: [String: Any]) -> (models: [ModelUsage], totalMessages: Int, totalTokens: Int) {
-        var accum: [ModelClass: ModelAccum] = [:]
-        for (key, rawVal) in rawDict {
-            guard let data = rawVal as? [String: Any] else { continue }
-            let cls = resolveClass(key)
-            var entry = accum[cls] ?? ModelAccum()
-            entry.inp  += intVal(data["input_tokens"]) ?? 0
-            entry.out  += intVal(data["output_tokens"]) ?? 0
-            entry.cr   += intVal(data["cache_read"]) ?? 0
-            entry.cw   += intVal(data["cache_write"]) ?? 0
-            entry.msgs += intVal(data["messages"]) ?? 0
-            entry.cost += doubleVal(data["cost"])
-            accum[cls] = entry
-        }
-
-        var models: [ModelUsage] = []
-        var totalMessages = 0
-        var totalTokens = 0
-        for cls in ModelClass.allCases {
-            guard let a = accum[cls] else { continue }
-            let mu = ModelUsage(
-                id: cls.rawValue,
-                name: cls.displayName,
-                cost: a.cost,
-                messages: a.msgs,
-                inputTokens: a.inp,
-                outputTokens: a.out,
-                cacheRead: a.cr,
-                cacheWrite: a.cw
-            )
-            models.append(mu)
-            totalMessages += a.msgs
-            totalTokens += mu.totalTokens
-        }
-        return (models, totalMessages, totalTokens)
-    }
-
-    /// Parse PeriodUsage from JSON.
     public static func parsePeriod(_ json: [String: Any]) -> PeriodUsage? {
         let grandTotal = doubleVal(json["grand_total_cost"])
-        if let totals = json["totals_by_model"] as? [String: Any] {
-            let parsed = parseModelsMap(totals)
-            return PeriodUsage(
-                cost: grandTotal,
-                models: parsed.models,
-                totalMessages: parsed.totalMessages,
-                totalTokens: parsed.totalTokens
-            )
+        if let p = parseModelsAny(json["totals_by_model"]) {
+            return PeriodUsage(cost: grandTotal, models: p.models, totalMessages: p.totalMessages, totalTokens: p.totalTokens)
         }
         return PeriodUsage(cost: grandTotal, models: [], totalMessages: 0, totalTokens: 0)
     }
 
-    /// Parse `daily_breakdown` from JSON filtered by `yearMonth` ("YYYY-MM").
     public static func parseDailyBreakdown(_ json: [String: Any], yearMonth: String) -> [DailyUsage]? {
-        guard AppDate.isValidMonthKey(yearMonth),
-              let breakdown = json["daily_breakdown"] as? [String: Any],
-              !breakdown.isEmpty else {
-            return nil
-        }
+        guard AppDate.isValidMonthKey(yearMonth), let bd = json["daily_breakdown"] as? [String: Any], !bd.isEmpty else { return nil }
         let prefix = yearMonth + "-"
-        var result: [DailyUsage] = []
-        for dateStr in breakdown.keys.sorted() {
-            guard AppDate.isValidDayKey(dateStr),
-                  dateStr.hasPrefix(prefix),
-                  let dayData = breakdown[dateStr] as? [String: Any],
-                  let day = parseDayEntry(dateStr, dayData) else { continue }
-            result.append(day)
+        var res: [DailyUsage] = []; res.reserveCapacity(min(31, bd.count))
+        for (k, v) in bd where k.hasPrefix(prefix) {
+            guard let c = AppDate.parseDayKeyComponents(k), let d = v as? [String: Any] else { continue }
+            res.append(buildDayEntry(k, dayNum: c.day, dayData: d))
         }
-        return result.isEmpty ? nil : result
+        guard !res.isEmpty else { return nil }; res.sort { $0.day < $1.day }; return res
     }
 
-    /// Parse the whole `daily_breakdown` with no month filter — used by the
-    /// archive sweep. Invalid/malformed and sentinel date keys are skipped.
     public static func parseAllDailyBreakdown(_ json: [String: Any]) -> [DailyUsage]? {
-        guard let breakdown = json["daily_breakdown"] as? [String: Any], !breakdown.isEmpty else {
-            return nil
+        guard let bd = json["daily_breakdown"] as? [String: Any], !bd.isEmpty else { return nil }
+        var keyed: [(Int, DailyUsage)] = []; keyed.reserveCapacity(bd.count)
+        for (k, v) in bd {
+            guard let c = AppDate.parseDayKeyComponents(k), let d = v as? [String: Any] else { continue }
+            keyed.append((c.year &* 10_000 &+ c.month &* 100 &+ c.day, buildDayEntry(k, dayNum: c.day, dayData: d)))
         }
-        var result: [DailyUsage] = []
-        for dateStr in breakdown.keys.sorted() {
-            guard AppDate.isValidDayKey(dateStr),
-                  let dayData = breakdown[dateStr] as? [String: Any],
-                  let day = parseDayEntry(dateStr, dayData) else { continue }
-            result.append(day)
-        }
-        return result.isEmpty ? nil : result
+        guard !keyed.isEmpty else { return nil }; keyed.sort { $0.0 < $1.0 }; return keyed.map(\.1)
     }
 
-    private static func parseDayEntry(_ dateStr: String, _ dayData: [String: Any]) -> DailyUsage? {
-        guard AppDate.isValidDayKey(dateStr),
-              let dayNum = Int(dateStr.suffix(2)) else {
-            return nil
-        }
-        let dayCost = doubleVal(dayData["total_cost"])
-        var models: [ModelUsage] = []
-        var totalTokens = 0
-        if let modelsDict = dayData["models"] as? [String: Any] {
-            let parsed = parseModelsMap(modelsDict)
-            models = parsed.models
-            totalTokens = parsed.totalTokens
-        }
-        return DailyUsage(
-            dateString: dateStr,
-            day: dayNum,
-            cost: dayCost,
-            totalTokens: totalTokens,
-            models: models
-        )
+    @inline(__always) private static func buildDayEntry(_ dateStr: String, dayNum: Int, dayData: [String: Any]) -> DailyUsage {
+        let parsed = parseModelsAny(dayData["models"])
+        return DailyUsage(dateString: dateStr, day: dayNum, cost: doubleVal(dayData["total_cost"]), totalTokens: parsed?.totalTokens ?? 0, models: parsed?.models ?? [])
     }
 
-    /// Merge multiple DailyUsage entries into a single PeriodUsage.
     public static func mergeDailyUsages(_ days: [DailyUsage]) -> PeriodUsage {
-        guard !days.isEmpty else {
-            return PeriodUsage(cost: 0, models: [], totalMessages: 0, totalTokens: 0)
-        }
-        var totalCost = 0.0
-        var accum: [ModelClass: ModelAccum] = [:]
+        guard !days.isEmpty else { return PeriodUsage(cost: 0, models: [], totalMessages: 0, totalTokens: 0) }
+        var totalCost = 0.0, unattrTok = 0, slots = ModelSlots()
         for day in days {
             totalCost += day.cost
-            for m in day.models {
-                let cls = resolveClass(m.id)
-                var prev = accum[cls] ?? ModelAccum()
-                prev.inp  += m.inputTokens
-                prev.out  += m.outputTokens
-                prev.cr   += m.cacheRead
-                prev.cw   += m.cacheWrite
-                prev.msgs += m.messages
-                prev.cost += m.cost
-                accum[cls] = prev
-            }
+            if day.models.isEmpty { unattrTok &+= day.totalTokens }
+            else { for m in day.models { slots.add(classIndex(resolveClass(m.id)), inp: m.inputTokens, out: m.outputTokens, cr: m.cacheRead, cw: m.cacheWrite, msgs: m.messages, cost: m.cost) } }
         }
-        var models: [ModelUsage] = []
-        var totalTokens = 0
-        for cls in ModelClass.allCases {
-            guard let a = accum[cls] else { continue }
-            let mu = ModelUsage(
-                id: cls.rawValue,
-                name: cls.displayName,
-                cost: a.cost,
-                messages: a.msgs,
-                inputTokens: a.inp,
-                outputTokens: a.out,
-                cacheRead: a.cr,
-                cacheWrite: a.cw
-            )
-            models.append(mu)
-            totalTokens += mu.totalTokens
-        }
-        return PeriodUsage(
-            cost: totalCost,
-            models: models,
-            totalMessages: models.reduce(0) { $0 + $1.messages },
-            totalTokens: totalTokens
-        )
+        let e = slots.emit()
+        return PeriodUsage(cost: totalCost, models: e.models, totalMessages: e.totalMessages, totalTokens: e.totalTokens &+ unattrTok)
     }
 
-    // MARK: Active time ("time" section / --time-year output)
+    // MARK: Active time ("time" section / --time-year output, CE-13j guarded)
 
-    /// Parse the additive top-level `"time"` section of a month/range scan:
-    ///   {"gap_minutes": G, "days": {"yyyy-MM-dd": {"intervals": [[s,e,model|null],...],
-    ///                                              "total_seconds": N}, ...}}
-    public static func parseTimeSection(_ json: [String: Any]) -> TimeData? {
-        guard let section = json["time"] as? [String: Any],
-              let gap = intVal(section["gap_minutes"]),
-              let daysRaw = section["days"] as? [String: Any] else { return nil }
-        var days: [String: DayTimeUsage] = [:]
-        for (dayKey, value) in daysRaw {
-            guard AppDate.isValidDayKey(dayKey),
-                  let dayDict = value as? [String: Any],
-                  let entriesRaw = dayDict["intervals"] as? [Any],
-                  let total = intVal(dayDict["total_seconds"]) else { continue }
-            var intervals: [ActiveInterval] = []
-            for entryAny in entriesRaw {
-                guard let entry = entryAny as? [Any], (2...3).contains(entry.count),
-                      let s = intVal(entry[0]), let e = intVal(entry[1]),
-                      s >= 0, s <= e, e <= 86400 else { continue }
-                let normalizedModel: String?
-                if entry.count == 3,
-                   let rawModel = entry[2] as? String,
-                   !rawModel.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    normalizedModel = resolveClass(rawModel).rawValue
-                } else {
-                    normalizedModel = nil
-                }
-                intervals.append(ActiveInterval(startSec: s, endSec: e, model: normalizedModel))
+    @inline(__always) private static func parseInterval(_ entry: [Any]) -> ActiveInterval? {
+        guard entry.count == 2 || entry.count == 3, let s = intVal(entry[0]), let e = intVal(entry[1]), s >= 0, s <= e, e <= 86_400 else { return nil }
+        let model: String?
+        if entry.count == 3, let raw = entry[2] as? String, !raw.isEmpty {
+            switch raw {
+            case "carbon", "argon", "neon", "hydrogen", "flash", "claude", "other": model = raw
+            default: let t = raw.trimmingCharacters(in: .whitespacesAndNewlines); model = t.isEmpty ? nil : resolveClass(t).rawValue
             }
-            days[dayKey] = DayTimeUsage(intervals: intervals, totalSeconds: total)
+        } else { model = nil }
+        return ActiveInterval(startSec: s, endSec: e, model: model)
+    }
+
+    public static func parseTimeSection(_ json: [String: Any]) -> TimeData? {
+        guard let sec = json["time"] as? [String: Any], let gap = intVal(sec["gap_minutes"]), let daysRaw = sec["days"] as? [String: Any] else { return nil }
+        var days: [String: DayTimeUsage] = [:]; days.reserveCapacity(daysRaw.count)
+        for (k, v) in daysRaw {
+            guard AppDate.isValidDayKey(k), let d = v as? [String: Any], let total = intVal(d["total_seconds"]),
+                  total >= 0, total <= 86_400, let rawIvs = d["intervals"] else { continue }
+            var ivs: [ActiveInterval] = []
+            if let typed = rawIvs as? [[Any]] { ivs.reserveCapacity(typed.count); for e in typed { if let iv = parseInterval(e) { ivs.append(iv) } } }
+            else if let arr = rawIvs as? [Any] { ivs.reserveCapacity(arr.count); for a in arr { if let e = a as? [Any], let iv = parseInterval(e) { ivs.append(iv) } } }
+            else { continue }
+            days[k] = DayTimeUsage(intervals: ivs, totalSeconds: total)
         }
         return TimeData(gapMinutes: gap, days: days)
     }
 
-    /// Parse `--time-year YYYY` output:
-    ///   {"year": YYYY, "gap_minutes": G, "days": {"yyyy-MM-dd": total_seconds}}
     public static func parseYearTime(_ json: [String: Any]) -> (year: Int, gapMinutes: Int, days: [String: Int])? {
-        guard let year = intVal(json["year"]),
-              let gap = intVal(json["gap_minutes"]),
-              let daysRaw = json["days"] as? [String: Any] else { return nil }
-        var days: [String: Int] = [:]
-        for (dayKey, value) in daysRaw {
-            guard AppDate.isValidDayKey(dayKey),
-                  let seconds = intVal(value) else { continue }
-            days[dayKey] = seconds
-        }
+        guard let year = intVal(json["year"]), let gap = intVal(json["gap_minutes"]), let daysRaw = json["days"] as? [String: Any] else { return nil }
+        var days: [String: Int] = [:]; days.reserveCapacity(daysRaw.count)
+        for (k, v) in daysRaw { if AppDate.isValidDayKey(k), let s = intVal(v), s >= 0, s <= 86_400 { days[k] = s } }
         return (year: year, gapMinutes: gap, days: days)
     }
 
-    /// Merge the month scan's time days with the cross-week extra scan's:
-    /// override days REPLACE base days.
     public static func mergeTimeData(base: TimeData?, override: TimeData?) -> TimeData? {
-        guard let base = base else { return override }
-        guard let override = override else { return base }
-        var merged = base
-        merged.days.merge(override.days) { _, overrideDay in overrideDay }
-        return merged
+        guard var merged = base else { return override }
+        guard let ov = override else { return base }
+        merged.days.merge(ov.days) { _, o in o }; return merged
     }
 
-    // MARK: Cache snapshot codec (pure — UsageStore owns the file I/O)
-
-    /// Encode a MonthlySnapshot with ISO-8601 dates.
     public static func encodeSnapshot(_ snapshot: MonthlySnapshot) -> Data? {
-        let encoder = JSONEncoder()
-        encoder.dateEncodingStrategy = .iso8601
-        return try? encoder.encode(snapshot)
+        let e = JSONEncoder(); e.dateEncodingStrategy = .iso8601; return try? e.encode(snapshot)
     }
 
-    /// Decode a MonthlySnapshot from the on-disk cache format.
     public static func decodeSnapshot(_ data: Data) -> MonthlySnapshot? {
-        let decoder = JSONDecoder()
-        decoder.dateDecodingStrategy = .iso8601
-        return try? decoder.decode(MonthlySnapshot.self, from: data)
+        let d = JSONDecoder(); d.dateDecodingStrategy = .iso8601; return try? d.decode(MonthlySnapshot.self, from: data)
     }
 }

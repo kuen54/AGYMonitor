@@ -1,22 +1,11 @@
 import Cocoa
 
-// ╔══════════════════════════════════════════════════════════════╗
-// ║  AGYMonitor — macOS Menu Bar & Notch App                     ║
-// ║  Monitors Google Antigravity usage, sessions, time & quota   ║
-// ╚══════════════════════════════════════════════════════════════╝
-
-// MARK: - Entry Point
-
-// Single-instance guard for `open -n` (force-new-instance) scenarios.
-// Normal `open` is handled by applicationShouldHandleReopen in AppDelegate.
-let fallbackBundleID = AGYLocator.bundleIdentifier
-let myBundleID = Bundle.main.bundleIdentifier ?? fallbackBundleID
-let running = NSRunningApplication.runningApplications(withBundleIdentifier: myBundleID)
-let isAlreadyRunning = running.contains { $0.processIdentifier != ProcessInfo.processInfo.processIdentifier }
-if isAlreadyRunning {
-    let center = DistributedNotificationCenter.default()
-    center.post(name: NSNotification.Name("\(myBundleID).show"), object: nil)
-    // Small delay so the notification is delivered before we exit
+// Single-instance guard for `open -n`; normal `open` hits applicationShouldHandleReopen.
+let myBundleID = Bundle.main.bundleIdentifier ?? AGYLocator.bundleIdentifier
+let myPid = ProcessInfo.processInfo.processIdentifier
+if NSRunningApplication.runningApplications(withBundleIdentifier: myBundleID)
+    .contains(where: { $0.processIdentifier != myPid }) {
+    DistributedNotificationCenter.default().post(name: NSNotification.Name("\(myBundleID).show"), object: nil)
     Thread.sleep(forTimeInterval: 0.3)
     exit(0)
 }
