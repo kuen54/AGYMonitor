@@ -21,6 +21,7 @@ Combines:
 from __future__ import annotations
 
 from datetime import datetime, timezone
+from fractions import Fraction
 import importlib.util
 import itertools
 import json
@@ -32,7 +33,10 @@ import tempfile
 import time
 import unittest
 
-import sympy as sp
+try:
+    import sympy as sp
+except ImportError:
+    sp = None
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SCRIPT_PATH = REPO_ROOT / "Resources" / "analyze_usage.py"
@@ -54,6 +58,7 @@ au = _load_analyze_usage()
 # =============================================================================
 # 1. Exact Symbolic Proofs (SymPy) — Pricing, Token Conservation & Rounding
 # =============================================================================
+@unittest.skipUnless(sp is not None, "sympy not installed")
 class TestSymbolicPricingAndTokenConservation(unittest.TestCase):
 
     def test_symbolic_pricing_positivity_additivity_and_monotonicity(self) -> None:
@@ -137,6 +142,7 @@ class TestSymbolicPricingAndTokenConservation(unittest.TestCase):
 # =============================================================================
 # 2. Exact Symbolic Proofs (SymPy) — Telemetry, EMA Decay, Hysteresis & Quota Pace
 # =============================================================================
+@unittest.skipUnless(sp is not None, "sympy not installed")
 class TestSymbolicLiveTelemetryAndQuotaPace(unittest.TestCase):
 
     def test_symbolic_ema_wall_clock_decay_semigroup_and_floor(self) -> None:
@@ -216,6 +222,7 @@ class TestSymbolicLiveTelemetryAndQuotaPace(unittest.TestCase):
 # =============================================================================
 # 3. Exact Symbolic Proofs (SymPy) — Instruments, Hermite Splines & Anchor Math
 # =============================================================================
+@unittest.skipUnless(sp is not None, "sympy not installed")
 class TestSymbolicInstrumentGeometryAndLayout(unittest.TestCase):
 
     def test_symbolic_fritsch_carlson_monotone_hermite_theorem(self) -> None:
@@ -409,17 +416,17 @@ class TestFiniteDomainAndCrossLanguageProofs(unittest.TestCase):
         )
         matches = {}
         for m in pattern.finditer(replay_src):
-            rates = tuple(sp.nsimplify(m.group(i), rational=True) for i in range(2, 6))
+            rates = tuple(Fraction(m.group(i)) for i in range(2, 6))
             for case_name in re.findall(r"\.(\w+)", m.group(1)):
                 matches[case_name] = rates
         self.assertEqual(set(matches.keys()), set(au.MODEL_CLASSES))
         for cls in au.MODEL_CLASSES:
             s_in, s_cr, s_cw, s_out = matches[cls]
             py = au.FALLBACK_PRICING[cls]
-            self.assertEqual(s_in, sp.nsimplify(py["input"], rational=True), f"{cls} input drift")
-            self.assertEqual(s_cr, sp.nsimplify(py["cache_read"], rational=True), f"{cls} cache_read drift")
-            self.assertEqual(s_cw, sp.nsimplify(py["cache_write"], rational=True), f"{cls} cache_write drift")
-            self.assertEqual(s_out, sp.nsimplify(py["output"], rational=True), f"{cls} output drift")
+            self.assertEqual(s_in, Fraction(str(py["input"])), f"{cls} input drift")
+            self.assertEqual(s_cr, Fraction(str(py["cache_read"])), f"{cls} cache_read drift")
+            self.assertEqual(s_cw, Fraction(str(py["cache_write"])), f"{cls} cache_write drift")
+            self.assertEqual(s_out, Fraction(str(py["output"])), f"{cls} output drift")
 
     def test_exhaustive_gap_merge_algebra_and_dominant_model_ordering(self) -> None:
         """Prove _gap_merge satisfies sortedness, gap-disjointness, idempotency, permutation invariance
@@ -491,7 +498,7 @@ class TestFiniteDomainAndCrossLanguageProofs(unittest.TestCase):
     def test_symbolic_int64_overflow_witnesses_for_swift_traps(self) -> None:
         """Symbolically prove the exact Int64 overflow trap witnesses in Swift Core files
         (without invoking SIGTRAP inside `swift test`)."""
-        INT64_MAX = sp.Integer(2**63 - 1)
+        INT64_MAX = (1 << 63) - 1
         # 1. Core_Telemetry.swift:18 — UsageTelemetryLogic.cacheHitPercent(input: Int.max, cacheRead: 1)
         self.assertGreater(INT64_MAX + 1, INT64_MAX)
         # 2. Core_CraftState.swift:988 — SpecimenLogic.classifyArchetype(totalInputTokens: Int.max, totalCacheReadTokens: 1)
@@ -500,7 +507,7 @@ class TestFiniteDomainAndCrossLanguageProofs(unittest.TestCase):
         self.assertGreater(INT64_MAX + 1, INT64_MAX)
         # 4. Core_Replay.swift:2195 — ReplayLogic.formatClock(1e20) -> Int(floor(1e20)) > Int64.max
         self.assertTrue(math.isfinite(1e20))
-        self.assertGreater(sp.Integer(int(1e20)), INT64_MAX)
+        self.assertGreater(int(1e20), INT64_MAX)
 
 
 # =============================================================================
