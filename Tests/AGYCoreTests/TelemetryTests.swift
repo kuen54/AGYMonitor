@@ -399,5 +399,13 @@ struct TelemetryTests {
         )
         #expect(liveSwarm == .swarm(workers: 4))
         #expect(liveSwarm.badgeText == "SWARM×4")
+
+        // Real members.json shape: root coordinator carries `swarmWorkerCount > 0` without kind=="swarm" or swarm title
+        let membersBackedRoot = [
+            SessionInfo(pid: 41, sessionId: "coord-2", cwd: "/tmp/c", status: .busy, kind: "interactive", swarmWorkerCount: 5),
+        ]
+        let membersSwarm = ActiveTopologyDriver.derive(from: membersBackedRoot)
+        #expect(membersSwarm == .swarm(workers: 5))
+        #expect(membersSwarm.badgeText == "SWARM×5")
     }
 }

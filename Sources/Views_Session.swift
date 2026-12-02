@@ -483,12 +483,12 @@ private struct SessionRow: View {
         .pointingCursor("session-row-\(session.sessionId)") { hovering = $0 }
         .onTapGesture { sessionStore.jump(session) }
         .contextMenu {
-            Button("Copy /compact") {
+            Button(loc("contextMenuCopyCompact")) {
                 NSPasteboard.general.clearContents()
                 NSPasteboard.general.setString("/compact", forType: .string)
             }
             if surfaceBadge == .desktop {
-                Button("New Desktop Session") {
+                Button(loc("contextMenuNewDesktopSession")) {
                     sessionStore.createNewDesktopSession()
                 }
             }

@@ -100,12 +100,13 @@ public enum ActiveTopologyDriver: Equatable, Sendable {
             }
         }
 
-        let explicitSwarm = busy.filter(isSwarmKind)
+        let explicitSwarm = busy.filter { isSwarmKind($0) || $0.swarmWorkerCount > 0 }
         let explicitSwarmRootIds = Set(explicitSwarm.filter { ($0.parentSessionId ?? "").isEmpty }.map(\.sessionId))
         let explicitSwarmChildren = busy.filter { s in
             if let pid = CoreKit.nonEmpty(s.parentSessionId), explicitSwarmRootIds.contains(pid) { return true }
             return isSwarmKind(s) && isChild(s)
         }
+        let memberSwarmWorkers = busy.map(\.swarmWorkerCount).max() ?? 0
         let titleBackedSwarmRoots = busy.filter { s in
             resolvedTitle(s).contains("swarm") && (clampedActiveSubs > 0 || (busyChildrenByParent[s.sessionId] ?? 0) > 0)
         }
@@ -114,6 +115,7 @@ public enum ActiveTopologyDriver: Equatable, Sendable {
         if !explicitSwarm.isEmpty {
             let workerCount = max(
                 explicitSwarmChildren.isEmpty ? explicitSwarm.count : explicitSwarmChildren.count,
+                memberSwarmWorkers,
                 clampedActiveSubs,
                 liveSwarmTracks ?? 0
             )
