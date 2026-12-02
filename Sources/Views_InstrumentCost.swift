@@ -307,8 +307,11 @@ struct TopographicSignalPlot: View {
             guard r0 <= r1 else { continue }
             for iy in r0...r1 {
                 let h = stippleHash(ix, iy)
-                let gx = px + CGFloat((Double(h & 0xFF) / 255.0 - 0.5) * Double(step) * 0.92)
-                let gy = topPad + CGFloat(iy) * step + CGFloat((Double((h >> 8) & 0xFF) / 255.0 - 0.5) * Double(step) * 0.92)
+                let stepD = Double(step)
+                let jx: Double = Double(h & 0xFF) / 255.0 - 0.5
+                let jy: Double = Double((h >> 8) & 0xFF) / 255.0 - 0.5
+                let gx: CGFloat = px + CGFloat(jx * stepD * 0.92)
+                let gy: CGFloat = topPad + CGFloat(iy) * step + CGFloat(jy * stepD * 0.92)
                 let sz: CGFloat = ((h >> 26) & 1 == 0) ? 1.0 : 1.3
                 guard gx >= 0, gx + sz <= size.width, gy <= baseY - 1 else { continue }
                 let dist = gy - crestY

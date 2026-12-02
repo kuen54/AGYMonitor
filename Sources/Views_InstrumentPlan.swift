@@ -170,108 +170,141 @@ private struct OrbitalQuotaDial: View {
 
     private func protractorCanvas(remFrac: Double, angles: OrbitalGaugeAngles, statusColor: Color) -> some View {
         Canvas { context, size in
-            let cx = size.width * 0.5, cy = size.height * 0.556, center = CGPoint(x: cx, y: cy)
-            let radius: CGFloat = 44.5, innerR: CGFloat = 34.5, tickInnerR: CGFloat = 49.0, majorOuterR: CGFloat = 56.2, crossR: CGFloat = 58.0
+            drawProtractor(in: context, size: size, remFrac: remFrac, angles: angles, statusColor: statusColor)
+        }
+    }
 
-            var cross = Path()
-            cross.addSegment(CGPoint(x: cx - crossR, y: cy), CGPoint(x: cx - innerR + 2, y: cy))
-            cross.addSegment(CGPoint(x: cx + innerR - 2, y: cy), CGPoint(x: cx + crossR, y: cy))
-            cross.addSegment(CGPoint(x: cx, y: cy - crossR), CGPoint(x: cx, y: cy - innerR + 2))
-            cross.addSegment(CGPoint(x: cx, y: cy + innerR + 2.5), CGPoint(x: cx, y: cy + radius + 5))
-            context.stroke(cross, with: .color(theme.hairline.opacity(0.55)), lineWidth: 0.5)
+    private func drawProtractor(in context: GraphicsContext, size: CGSize, remFrac: Double, angles: OrbitalGaugeAngles, statusColor: Color) {
+        let cx = size.width * 0.5, cy = size.height * 0.556, center = CGPoint(x: cx, y: cy)
+        let radius: CGFloat = 44.5, innerR: CGFloat = 34.5, tickInnerR: CGFloat = 49.0, majorOuterR: CGFloat = 56.2, crossR: CGFloat = 58.0
 
-            if remFrac > 0.008 {
-                var wash = Path()
-                wash.addArc(center: center, radius: (innerR + radius) * 0.5, startAngle: .radians(angles.startAngle), endAngle: .radians(angles.remainingEndAngle), clockwise: false)
-                context.stroke(wash, with: .color(statusColor.opacity(theme.isDark ? 0.065 : 0.042)), style: StrokeStyle(lineWidth: radius - innerR - 1.5, lineCap: .butt))
+        var cross = Path()
+        cross.addSegment(CGPoint(x: cx - crossR, y: cy), CGPoint(x: cx - innerR + 2, y: cy))
+        cross.addSegment(CGPoint(x: cx + innerR - 2, y: cy), CGPoint(x: cx + crossR, y: cy))
+        cross.addSegment(CGPoint(x: cx, y: cy - crossR), CGPoint(x: cx, y: cy - innerR + 2))
+        cross.addSegment(CGPoint(x: cx, y: cy + innerR + 2.5), CGPoint(x: cx, y: cy + radius + 5))
+        context.stroke(cross, with: .color(theme.hairline.opacity(0.55)), lineWidth: 0.5)
 
-                let rMin = innerR - 0.6, rMax = radius - 1.8, angStep = (angles.endAngle - angles.startAngle) / 80.0, radStep = (rMax - rMin) / 5.0
-                var dots = Path()
-                for ia in 0..<80 {
-                    if (Double(ia) + 0.5) / 80.0 > remFrac + 0.004 { break }
-                    let baseA = angles.startAngle + (Double(ia) + 0.5) * angStep
-                    for ir in 0..<5 {
-                        let h = stippleHash(ia, ir, dialSeed)
-                        let ang = baseA + (Double(h & 0xFF) / 255.0 - 0.5) * angStep * 0.90
-                        let r = rMin + (CGFloat(ir) + 0.5) * radStep + CGFloat((Double((h >> 8) & 0xFF) / 255.0 - 0.5) * Double(radStep) * 0.88)
-                        guard ang >= angles.startAngle + 0.004, ang <= angles.remainingEndAngle - 0.004, r >= rMin, r <= rMax else { continue }
-                        let rn = Double(max(0, min(1, (r - rMin) / max(1, rMax - rMin))))
-                        if Double((h >> 16) & 0x3FF) / 1023.0 < 0.14 + 0.72 * pow(rn, 1.35) {
-                            dots.addRect(.centered(at: CGPoint(x: cx + CGFloat(cos(ang)) * r, y: cy + CGFloat(sin(ang)) * r), size: ((h >> 26) & 3 == 0) ? 1.15 : 0.95))
-                        }
-                    }
+        if remFrac > 0.008 {
+            drawProtractorWashAndStipple(in: context, center: center, innerR: innerR, radius: radius, remFrac: remFrac, angles: angles, statusColor: statusColor)
+        }
+        drawProtractorTicksAndLabels(in: context, center: center, tickInnerR: tickInnerR, majorOuterR: majorOuterR, remFrac: remFrac)
+        drawProtractorArcsAndPace(in: context, center: center, innerR: innerR, radius: radius, majorOuterR: majorOuterR, remFrac: remFrac, angles: angles, statusColor: statusColor)
+    }
+
+    private func drawProtractorWashAndStipple(
+        in context: GraphicsContext, center: CGPoint, innerR: CGFloat, radius: CGFloat,
+        remFrac: Double, angles: OrbitalGaugeAngles, statusColor: Color
+    ) {
+        var wash = Path()
+        wash.addArc(center: center, radius: (innerR + radius) * 0.5, startAngle: .radians(angles.startAngle), endAngle: .radians(angles.remainingEndAngle), clockwise: false)
+        context.stroke(wash, with: .color(statusColor.opacity(theme.isDark ? 0.065 : 0.042)), style: StrokeStyle(lineWidth: radius - innerR - 1.5, lineCap: .butt))
+
+        let rMin = innerR - 0.6, rMax = radius - 1.8
+        let angStep: Double = (angles.endAngle - angles.startAngle) / 80.0
+        let radStep: CGFloat = (rMax - rMin) / 5.0
+        let radStepD = Double(radStep)
+        var dots = Path()
+        for ia in 0..<80 {
+            if (Double(ia) + 0.5) / 80.0 > remFrac + 0.004 { break }
+            let baseA = angles.startAngle + (Double(ia) + 0.5) * angStep
+            for ir in 0..<5 {
+                let h = stippleHash(ia, ir, dialSeed)
+                let ja = Double(h & 0xFF) / 255.0 - 0.5
+                let jr = Double((h >> 8) & 0xFF) / 255.0 - 0.5
+                let ang = baseA + ja * angStep * 0.90
+                let r = rMin + (CGFloat(ir) + 0.5) * radStep + CGFloat(jr * radStepD * 0.88)
+                guard ang >= angles.startAngle + 0.004, ang <= angles.remainingEndAngle - 0.004, r >= rMin, r <= rMax else { continue }
+                let rn = Double(max(0, min(1, (r - rMin) / max(1, rMax - rMin))))
+                if Double((h >> 16) & 0x3FF) / 1023.0 < 0.14 + 0.72 * pow(rn, 1.35) {
+                    let pt = CGPoint(x: center.x + CGFloat(cos(ang)) * r, y: center.y + CGFloat(sin(ang)) * r)
+                    let dotSize: CGFloat = ((h >> 26) & 3 == 0) ? 1.15 : 0.95
+                    dots.addRect(.centered(at: pt, size: dotSize))
                 }
-                context.fillIfNonEmpty(dots, color: statusColor.opacity(theme.isDark ? 0.44 : 0.36))
             }
+        }
+        context.fillIfNonEmpty(dots, color: statusColor.opacity(theme.isDark ? 0.44 : 0.36))
+    }
 
-            var litMin = Path(), dimMin = Path(), litMaj = Path(), dimMaj = Path()
-            for i in 0...60 {
-                let f = Double(i) / 60.0, ang = InstrumentMath.orbitalAngleRad(fraction: f), isMaj = (i % 15 == 0)
-                let r1: CGFloat = isMaj ? majorOuterR : ((i % 5 == 0) ? 54.3 : 52.5), lit = f <= remFrac + 0.001
-                if isMaj { if lit { litMaj.addRadialSegment(center: center, angle: ang, r0: tickInnerR, r1: r1) } else { dimMaj.addRadialSegment(center: center, angle: ang, r0: tickInnerR, r1: r1) } }
-                else { if lit { litMin.addRadialSegment(center: center, angle: ang, r0: tickInnerR, r1: r1) } else { dimMin.addRadialSegment(center: center, angle: ang, r0: tickInnerR, r1: r1) } }
+    private func drawProtractorTicksAndLabels(in context: GraphicsContext, center: CGPoint, tickInnerR: CGFloat, majorOuterR: CGFloat, remFrac: Double) {
+        var litMin = Path(), dimMin = Path(), litMaj = Path(), dimMaj = Path()
+        for i in 0...60 {
+            let f = Double(i) / 60.0, ang = InstrumentMath.orbitalAngleRad(fraction: f), isMaj = (i % 15 == 0)
+            let r1: CGFloat = isMaj ? majorOuterR : ((i % 5 == 0) ? 54.3 : 52.5), lit = f <= remFrac + 0.001
+            if isMaj {
+                if lit { litMaj.addRadialSegment(center: center, angle: ang, r0: tickInnerR, r1: r1) }
+                else { dimMaj.addRadialSegment(center: center, angle: ang, r0: tickInnerR, r1: r1) }
+            } else {
+                if lit { litMin.addRadialSegment(center: center, angle: ang, r0: tickInnerR, r1: r1) }
+                else { dimMin.addRadialSegment(center: center, angle: ang, r0: tickInnerR, r1: r1) }
             }
-            let litCol = theme.inkPrimary.opacity(0.80), dimCol = theme.hairlineStrong.opacity(0.45)
-            context.strokeIfNonEmpty(dimMin, color: dimCol, lineWidth: 0.65)
-            context.strokeIfNonEmpty(litMin, color: litCol, lineWidth: 0.65)
-            context.strokeIfNonEmpty(dimMaj, color: dimCol, lineWidth: 1.0)
-            context.strokeIfNonEmpty(litMaj, color: litCol, lineWidth: 1.0)
+        }
+        let litCol = theme.inkPrimary.opacity(0.80), dimCol = theme.hairlineStrong.opacity(0.45)
+        context.strokeIfNonEmpty(dimMin, color: dimCol, lineWidth: 0.65)
+        context.strokeIfNonEmpty(litMin, color: litCol, lineWidth: 0.65)
+        context.strokeIfNonEmpty(dimMaj, color: dimCol, lineWidth: 1.0)
+        context.strokeIfNonEmpty(litMaj, color: litCol, lineWidth: 1.0)
 
-            let sAng = InstrumentMath.orbitalAngleRad(fraction: 0), eAng = InstrumentMath.orbitalAngleRad(fraction: 1), scaleInk = theme.inkMuted.opacity(0.90)
-            context.drawMono("0", size: 6.5, color: scaleInk, at: CGPoint(x: cx + CGFloat(cos(sAng)) * 61.8, y: cy + CGFloat(sin(sAng)) * 61.8 + 0.5), anchor: .trailing)
-            context.drawMono("50", size: 6.5, color: scaleInk, at: CGPoint(x: cx, y: cy - 61.5), anchor: .bottom)
-            context.drawMono("100", size: 6.5, color: scaleInk, at: CGPoint(x: cx + CGFloat(cos(eAng)) * 61.8, y: cy + CGFloat(sin(eAng)) * 61.8 + 0.5), anchor: .leading)
+        let sAng = InstrumentMath.orbitalAngleRad(fraction: 0), eAng = InstrumentMath.orbitalAngleRad(fraction: 1), scaleInk = theme.inkMuted.opacity(0.90)
+        context.drawMono("0", size: 6.5, color: scaleInk, at: CGPoint(x: center.x + CGFloat(cos(sAng)) * 61.8, y: center.y + CGFloat(sin(sAng)) * 61.8 + 0.5), anchor: .trailing)
+        context.drawMono("50", size: 6.5, color: scaleInk, at: CGPoint(x: center.x, y: center.y - 61.5), anchor: .bottom)
+        context.drawMono("100", size: 6.5, color: scaleInk, at: CGPoint(x: center.x + CGFloat(cos(eAng)) * 61.8, y: center.y + CGFloat(sin(eAng)) * 61.8 + 0.5), anchor: .leading)
+    }
 
-            var track = Path()
-            track.addArc(center: center, radius: radius, startAngle: .radians(angles.startAngle), endAngle: .radians(angles.endAngle), clockwise: false)
-            context.stroke(track, with: .color(theme.hairlineStrong.opacity(theme.isDark ? 0.30 : 0.26)), style: StrokeStyle(lineWidth: 2.8, lineCap: .butt))
+    private func drawProtractorArcsAndPace(
+        in context: GraphicsContext, center: CGPoint, innerR: CGFloat, radius: CGFloat, majorOuterR: CGFloat,
+        remFrac: Double, angles: OrbitalGaugeAngles, statusColor: Color
+    ) {
+        let cx = center.x, cy = center.y
+        var track = Path()
+        track.addArc(center: center, radius: radius, startAngle: .radians(angles.startAngle), endAngle: .radians(angles.endAngle), clockwise: false)
+        context.stroke(track, with: .color(theme.hairlineStrong.opacity(theme.isDark ? 0.30 : 0.26)), style: StrokeStyle(lineWidth: 2.8, lineCap: .butt))
 
-            if let pAng = angles.paceAngle, pAng > angles.remainingEndAngle + 0.02 {
-                let defCol = angles.isDeficit ? theme.signalAmber : theme.inkMuted, span = pAng - angles.remainingEndAngle, r0 = radius - 3.2, r1 = radius + 3.2
-                var tint = Path(), hatch = Path(), box = Path()
-                tint.addArc(center: center, radius: radius, startAngle: .radians(angles.remainingEndAngle), endAngle: .radians(pAng), clockwise: false)
-                context.stroke(tint, with: .color(defCol.opacity(theme.isDark ? 0.13 : 0.10)), style: StrokeStyle(lineWidth: 6.4, lineCap: .butt))
-                let count = max(2, Int(ceil(span / 0.065)))
-                for h in 0...count {
-                    let a0 = angles.remainingEndAngle + (Double(h) / Double(count)) * span, a1 = min(pAng, a0 + 0.052)
-                    hatch.addSegment(CGPoint(x: cx + CGFloat(cos(a0)) * r0, y: cy + CGFloat(sin(a0)) * r0), CGPoint(x: cx + CGFloat(cos(a1)) * r1, y: cy + CGFloat(sin(a1)) * r1))
-                }
-                context.stroke(hatch, with: .color(defCol.opacity(0.70)), lineWidth: 0.72)
-                box.addArc(center: center, radius: r1, startAngle: .radians(angles.remainingEndAngle), endAngle: .radians(pAng), clockwise: false)
-                box.addLine(to: CGPoint(x: cx + CGFloat(cos(pAng)) * r0, y: cy + CGFloat(sin(pAng)) * r0))
-                box.addArc(center: center, radius: r0, startAngle: .radians(pAng), endAngle: .radians(angles.remainingEndAngle), clockwise: true)
-                box.closeSubpath()
-                context.stroke(box, with: .color(defCol.opacity(0.42)), lineWidth: 0.55)
+        if let pAng = angles.paceAngle, pAng > angles.remainingEndAngle + 0.02 {
+            let defCol = angles.isDeficit ? theme.signalAmber : theme.inkMuted, span = pAng - angles.remainingEndAngle, r0 = radius - 3.2, r1 = radius + 3.2
+            var tint = Path(), hatch = Path(), box = Path()
+            tint.addArc(center: center, radius: radius, startAngle: .radians(angles.remainingEndAngle), endAngle: .radians(pAng), clockwise: false)
+            context.stroke(tint, with: .color(defCol.opacity(theme.isDark ? 0.13 : 0.10)), style: StrokeStyle(lineWidth: 6.4, lineCap: .butt))
+            let count = max(2, Int(ceil(span / 0.065)))
+            for h in 0...count {
+                let a0 = angles.remainingEndAngle + (Double(h) / Double(count)) * span, a1 = min(pAng, a0 + 0.052)
+                hatch.addSegment(CGPoint(x: cx + CGFloat(cos(a0)) * r0, y: cy + CGFloat(sin(a0)) * r0), CGPoint(x: cx + CGFloat(cos(a1)) * r1, y: cy + CGFloat(sin(a1)) * r1))
             }
+            context.stroke(hatch, with: .color(defCol.opacity(0.70)), lineWidth: 0.72)
+            box.addArc(center: center, radius: r1, startAngle: .radians(angles.remainingEndAngle), endAngle: .radians(pAng), clockwise: false)
+            box.addLine(to: CGPoint(x: cx + CGFloat(cos(pAng)) * r0, y: cy + CGFloat(sin(pAng)) * r0))
+            box.addArc(center: center, radius: r0, startAngle: .radians(pAng), endAngle: .radians(angles.remainingEndAngle), clockwise: true)
+            box.closeSubpath()
+            context.stroke(box, with: .color(defCol.opacity(0.42)), lineWidth: 0.55)
+        }
 
-            if remFrac > 0.004 {
-                var rem = Path()
-                rem.addArc(center: center, radius: radius, startAngle: .radians(angles.startAngle), endAngle: .radians(angles.remainingEndAngle), clockwise: false)
-                if theme.isDark {
-                    context.stroke(rem, with: .color(statusColor.opacity(0.14)), style: StrokeStyle(lineWidth: 7.6, lineCap: .butt))
-                    context.stroke(rem, with: .color(statusColor.opacity(0.28)), style: StrokeStyle(lineWidth: 4.5, lineCap: .butt))
-                }
-                context.stroke(rem, with: .color(statusColor), style: StrokeStyle(lineWidth: 2.8, lineCap: .butt))
-                context.strokeRadial(center: center, angle: angles.remainingEndAngle, r0: radius - 3.6, r1: radius + 3.6, color: statusColor, lineWidth: 0.9)
+        if remFrac > 0.004 {
+            var rem = Path()
+            rem.addArc(center: center, radius: radius, startAngle: .radians(angles.startAngle), endAngle: .radians(angles.remainingEndAngle), clockwise: false)
+            if theme.isDark {
+                context.stroke(rem, with: .color(statusColor.opacity(0.14)), style: StrokeStyle(lineWidth: 7.6, lineCap: .butt))
+                context.stroke(rem, with: .color(statusColor.opacity(0.28)), style: StrokeStyle(lineWidth: 4.5, lineCap: .butt))
             }
+            context.stroke(rem, with: .color(statusColor), style: StrokeStyle(lineWidth: 2.8, lineCap: .butt))
+            context.strokeRadial(center: center, angle: angles.remainingEndAngle, r0: radius - 3.6, r1: radius + 3.6, color: statusColor, lineWidth: 0.9)
+        }
 
-            var innerTrack = Path()
-            innerTrack.addArc(center: center, radius: innerR, startAngle: .radians(angles.startAngle), endAngle: .radians(angles.endAngle), clockwise: false)
-            context.strokeIfNonEmpty(innerTrack, color: theme.hairline.opacity(0.9), lineWidth: 0.8, dash: [2, 2.5])
+        var innerTrack = Path()
+        innerTrack.addArc(center: center, radius: innerR, startAngle: .radians(angles.startAngle), endAngle: .radians(angles.endAngle), clockwise: false)
+        context.strokeIfNonEmpty(innerTrack, color: theme.hairline.opacity(0.9), lineWidth: 0.8, dash: [2, 2.5])
 
-            if let pAng = angles.paceAngle {
-                let pCol = angles.isDeficit ? theme.signalAmber : theme.inkSecondary, rTip = majorOuterR + 1.2, ca = CGFloat(cos(pAng)), sa = CGFloat(sin(pAng))
-                var elapsed = Path(), ray = Path()
-                elapsed.addArc(center: center, radius: innerR, startAngle: .radians(angles.startAngle), endAngle: .radians(pAng), clockwise: false)
-                context.stroke(elapsed, with: .color(pCol.opacity(0.75)), lineWidth: 0.95)
-                ray.addRadialSegment(center: center, angle: pAng, r0: innerR - 2.5, r1: rTip - 2.8)
-                let ax = cx + ca * radius, ay = cy + sa * radius
-                ray.addSegment(CGPoint(x: ax + sa * 2.2, y: ay - ca * 2.2), CGPoint(x: ax - sa * 2.2, y: ay + ca * 2.2))
-                context.stroke(ray, with: .color(pCol), lineWidth: 0.95)
-                let tip = CGPoint(x: cx + ca * rTip, y: cy + sa * rTip)
-                context.strokeReticle(at: tip, radius: 3.2, arm: 1.5, color: pCol.opacity(0.92), lineWidth: 0.75)
-                context.fillRect(.centered(at: tip, size: 2.4), color: pCol)
-            }
+        if let pAng = angles.paceAngle {
+            let pCol = angles.isDeficit ? theme.signalAmber : theme.inkSecondary, rTip = majorOuterR + 1.2, ca = CGFloat(cos(pAng)), sa = CGFloat(sin(pAng))
+            var elapsed = Path(), ray = Path()
+            elapsed.addArc(center: center, radius: innerR, startAngle: .radians(angles.startAngle), endAngle: .radians(pAng), clockwise: false)
+            context.stroke(elapsed, with: .color(pCol.opacity(0.75)), lineWidth: 0.95)
+            ray.addRadialSegment(center: center, angle: pAng, r0: innerR - 2.5, r1: rTip - 2.8)
+            let ax = cx + ca * radius, ay = cy + sa * radius
+            ray.addSegment(CGPoint(x: ax + sa * 2.2, y: ay - ca * 2.2), CGPoint(x: ax - sa * 2.2, y: ay + ca * 2.2))
+            context.stroke(ray, with: .color(pCol), lineWidth: 0.95)
+            let tip = CGPoint(x: cx + ca * rTip, y: cy + sa * rTip)
+            context.strokeReticle(at: tip, radius: 3.2, arm: 1.5, color: pCol.opacity(0.92), lineWidth: 0.75)
+            context.fillRect(.centered(at: tip, size: 2.4), color: pCol)
         }
     }
 }

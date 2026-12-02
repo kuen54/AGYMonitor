@@ -504,7 +504,10 @@ public enum InstrumentMath {
             }
             guard smoothPeak > 0.01 else { return ContourFieldResult(levels: [], peaks: [], maxHours: maxRawHours, cutoffNormX: cutoffNormX) }
 
-            let thresholds = (0..<levelCount).map { idx in smoothPeak * (levelCount == 1 ? 0.5 : 0.12 + (0.78 * Double(idx)) / Double(levelCount - 1)) }
+            let thresholds: [Double] = (0..<levelCount).map { idx -> Double in
+                let frac: Double = levelCount == 1 ? 0.5 : (0.12 + (0.78 * Double(idx)) / Double(levelCount - 1))
+                return smoothPeak * frac
+            }
             let segsByLevel = marchingSquaresMultiLevel(
                 field: UnsafeBufferPointer(a), rowMax: UnsafeBufferPointer(rowMax),
                 rows: rows, cols: cols, thresholds: thresholds, innerCols: innerCols, innerRows: innerRows, clampMaxX: cutoffPos == nil

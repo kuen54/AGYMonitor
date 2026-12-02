@@ -399,8 +399,11 @@ struct PolarChronometerWeekChart: View {
                         for ia in 1...max(1, Int(trail / 0.028)) {
                             let lag = Double(ia) * 0.028
                             guard lag <= trail else { break }
-                            let h = stippleHash(ir, ia), dr = baseR + CGFloat((Double(h & 0xFF) / 255.0 - 0.5) * 3.2 * 0.72)
-                            let eff = lag + (Double((h >> 8) & 0xFF) / 255.0 - 0.5) * 0.028 * 0.72
+                            let h = stippleHash(ir, ia)
+                            let jr: Double = Double(h & 0xFF) / 255.0 - 0.5
+                            let ja: Double = Double((h >> 8) & 0xFF) / 255.0 - 0.5
+                            let dr: CGFloat = baseR + CGFloat(jr * 3.2 * 0.72)
+                            let eff: Double = lag + ja * 0.028 * 0.72
                             guard dr > hubR + 2, dr < bezelR - 1.2, eff > 0.008, eff < trail, Double((h >> 16) & 0x3FF) / 1023.0 < exp(-eff / 0.13) * 0.70 else { continue }
                             let ang = nowAng - eff, r = CGRect.centered(at: CGPoint(x: cx + CGFloat(cos(ang)) * dr, y: cy + CGFloat(sin(ang)) * dr), size: ((h >> 26) & 1 == 0) ? 0.85 : 1.1)
                             if eff < 0.095 { dense.addRect(r) } else { soft.addRect(r) }
@@ -807,8 +810,11 @@ struct TopographicYearContourChart: View {
                             let i0 = max(0, Int(ceil(x0 / 2.45))), i1 = Int(floor(x1 / 2.45))
                             guard i0 <= i1 else { continue }
                             for ix in i0...i1 {
-                                let h = stippleHash(ix, iy), gx = CGFloat(ix) * 2.45 + CGFloat((Double(h & 0xFF) / 255.0 - 0.5) * 2.45 * 0.86)
-                                let gy = py + CGFloat((Double((h >> 8) & 0xFF) / 255.0 - 0.5) * 2.45 * 0.86)
+                                let h = stippleHash(ix, iy)
+                                let jx: Double = Double(h & 0xFF) / 255.0 - 0.5
+                                let jy: Double = Double((h >> 8) & 0xFF) / 255.0 - 0.5
+                                let gx: CGFloat = CGFloat(ix) * 2.45 + CGFloat(jx * 2.45 * 0.86)
+                                let gy: CGFloat = py + CGFloat(jy * 2.45 * 0.86)
                                 guard gx >= x0 + 0.4, gx <= x1 - 0.4, gy >= padY, gy <= size.height - padY else { continue }
                                 let inC = Self.inSpans(gx, cXs), inS = inC || Self.inSpans(gx, sXs)
                                 if Double((h >> 16) & 0x3FF) / 1023.0 < (inC ? 0.72 : (inS ? 0.42 : 0.24)) {
