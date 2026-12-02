@@ -101,12 +101,42 @@ public enum UsageParser {
         return nil
     }
 
+    private static func parseWorkspaces(_ raw: Any?) -> [WorkspaceUsage] {
+        guard let raw = raw else { return [] }
+        let items: [[String: Any]]
+        if let typed = raw as? [[String: Any]] { items = typed }
+        else if let arr = raw as? [Any] { items = arr.compactMap { $0 as? [String: Any] } }
+        else { return [] }
+        guard !items.isEmpty else { return [] }
+        var out: [WorkspaceUsage] = []
+        out.reserveCapacity(min(items.count, 5))
+        for item in items {
+            guard let name = CoreKit.nonEmpty(item["name"] as? String) else { continue }
+            let cost = CoreKit.nonNeg(doubleVal(item["cost"]))
+            let tokens = max(0, intVal(item["tokens"]) ?? 0)
+            let sessions = max(0, intVal(item["sessions"]) ?? 0)
+            out.append(WorkspaceUsage(name: name, cost: cost, tokens: tokens, sessions: sessions))
+        }
+        out.sort {
+            if $0.cost != $1.cost { return $0.cost > $1.cost }
+            if $0.tokens != $1.tokens { return $0.tokens > $1.tokens }
+            if $0.sessions != $1.sessions { return $0.sessions > $1.sessions }
+            return $0.name < $1.name
+        }
+        return out.count > 5 ? Array(out.prefix(5)) : out
+    }
+
     public static func parsePeriod(_ json: [String: Any]) -> PeriodUsage? {
         let grandTotal = doubleVal(json["grand_total_cost"])
+        let cliffs = max(0, intVal(json["cache_cliffs"]) ?? 0)
+        let cliffCost = CoreKit.nonNeg(doubleVal(json["cache_cliff_cost"]))
+        let workspaces = parseWorkspaces(json["workspaces"])
         if let p = parseModelsAny(json["totals_by_model"]) {
-            return PeriodUsage(cost: grandTotal, models: p.models, totalMessages: p.totalMessages, totalTokens: p.totalTokens)
+            return PeriodUsage(cost: grandTotal, models: p.models, totalMessages: p.totalMessages, totalTokens: p.totalTokens,
+                               cacheCliffs: cliffs, cacheCliffCost: cliffCost, workspaces: workspaces)
         }
-        return PeriodUsage(cost: grandTotal, models: [], totalMessages: 0, totalTokens: 0)
+        return PeriodUsage(cost: grandTotal, models: [], totalMessages: 0, totalTokens: 0,
+                           cacheCliffs: cliffs, cacheCliffCost: cliffCost, workspaces: workspaces)
     }
 
     public static func parseDailyBreakdown(_ json: [String: Any], yearMonth: String) -> [DailyUsage]? {
@@ -131,20 +161,59 @@ public enum UsageParser {
     }
 
     @inline(__always) private static func buildDayEntry(_ dateStr: String, dayNum: Int, dayData: [String: Any]) -> DailyUsage {
-        let parsed = parseModelsAny(dayData["models"])
-        return DailyUsage(dateString: dateStr, day: dayNum, cost: doubleVal(dayData["total_cost"]), totalTokens: parsed?.totalTokens ?? 0, models: parsed?.models ?? [])
+        var rawModels: Any? = nil
+        var cost = 0.0
+        var cliffs = 0
+        var cliffCost = 0.0
+        var rawWorkspaces: Any? = nil
+        for (fk, fv) in dayData {
+            switch fk.utf8.count {
+            case 6 where fk == "models": rawModels = fv
+            case 10 where fk == "total_cost": cost = doubleVal(fv)
+            case 10 where fk == "workspaces": rawWorkspaces = fv
+            case 12 where fk == "cache_cliffs": cliffs = max(0, intVal(fv) ?? 0)
+            case 16 where fk == "cache_cliff_cost": cliffCost = CoreKit.nonNeg(doubleVal(fv))
+            default: break
+            }
+        }
+        let parsed = parseModelsAny(rawModels)
+        let workspaces = rawWorkspaces != nil ? parseWorkspaces(rawWorkspaces) : []
+        return DailyUsage(dateString: dateStr, day: dayNum, cost: cost, totalTokens: parsed?.totalTokens ?? 0,
+                          models: parsed?.models ?? [], cacheCliffs: cliffs, cacheCliffCost: cliffCost, workspaces: workspaces)
     }
 
     public static func mergeDailyUsages(_ days: [DailyUsage]) -> PeriodUsage {
         guard !days.isEmpty else { return PeriodUsage(cost: 0, models: [], totalMessages: 0, totalTokens: 0) }
-        var totalCost = 0.0, unattrTok = 0, slots = ModelSlots()
+        var totalCost = 0.0, unattrTok = 0, totalCliffs = 0, totalCliffCost = 0.0, slots = ModelSlots()
+        var wsAccum: [String: (cost: Double, tokens: Int, sessions: Int)] = [:]
         for day in days {
             totalCost += day.cost
+            totalCliffs &+= max(0, day.cacheCliffs)
+            totalCliffCost += CoreKit.nonNeg(day.cacheCliffCost)
             if day.models.isEmpty { unattrTok &+= day.totalTokens }
             else { for m in day.models { slots.add(classIndex(resolveClass(m.id)), inp: m.inputTokens, out: m.outputTokens, cr: m.cacheRead, cw: m.cacheWrite, msgs: m.messages, cost: m.cost) } }
+            if !day.workspaces.isEmpty {
+                for ws in day.workspaces where !ws.name.isEmpty {
+                    let cur = wsAccum[ws.name] ?? (0.0, 0, 0)
+                    wsAccum[ws.name] = (cur.cost + CoreKit.nonNeg(ws.cost), cur.tokens &+ max(0, ws.tokens), cur.sessions &+ max(0, ws.sessions))
+                }
+            }
+        }
+        let mergedWorkspaces: [WorkspaceUsage]
+        if wsAccum.isEmpty {
+            mergedWorkspaces = []
+        } else {
+            let sorted = wsAccum.map { WorkspaceUsage(name: $0.key, cost: $0.value.cost, tokens: $0.value.tokens, sessions: $0.value.sessions) }.sorted {
+                if $0.cost != $1.cost { return $0.cost > $1.cost }
+                if $0.tokens != $1.tokens { return $0.tokens > $1.tokens }
+                if $0.sessions != $1.sessions { return $0.sessions > $1.sessions }
+                return $0.name < $1.name
+            }
+            mergedWorkspaces = sorted.count > 5 ? Array(sorted.prefix(5)) : sorted
         }
         let e = slots.emit()
-        return PeriodUsage(cost: totalCost, models: e.models, totalMessages: e.totalMessages, totalTokens: e.totalTokens &+ unattrTok)
+        return PeriodUsage(cost: totalCost, models: e.models, totalMessages: e.totalMessages, totalTokens: e.totalTokens &+ unattrTok,
+                           cacheCliffs: totalCliffs, cacheCliffCost: totalCliffCost, workspaces: mergedWorkspaces)
     }
 
     // MARK: Active time ("time" section / --time-year output, CE-13j guarded)

@@ -63,7 +63,7 @@ class TestSymbolicPricingAndTokenConservation(unittest.TestCase):
 
     def test_symbolic_pricing_positivity_additivity_and_monotonicity(self) -> None:
         """Prove symbolically that cost(u) >= 0, cost(0)=0, ∂cost/∂t > 0, and cost(u1+u2)=cost(u1)+cost(u2)
-        for ALL 7 FALLBACK_PRICING tiers, ALL 24 FALLBACK_FAMILY_PRICING entries, and ALL 5 floors."""
+        for ALL 7 FALLBACK_PRICING tiers, ALL 25 FALLBACK_FAMILY_PRICING entries, and ALL 5 floors."""
         inp1, out1, cw1, cr1 = sp.symbols("inp1 out1 cw1 cr1", nonnegative=True)
         inp2, out2, cw2, cr2 = sp.symbols("inp2 out2 cw2 cr2", nonnegative=True)
         k = sp.Symbol("k", positive=True)
@@ -75,7 +75,7 @@ class TestSymbolicPricingAndTokenConservation(unittest.TestCase):
             + [(f"FLOOR:{name}", p) for name, p in au.STANDARD_LIST_PRICE_FLOORS.items()]
         )
         self.assertEqual(len(au.FALLBACK_PRICING), 7)
-        self.assertEqual(len(au.FALLBACK_FAMILY_PRICING), 24)
+        self.assertEqual(len(au.FALLBACK_FAMILY_PRICING), 25)
         self.assertEqual(len(au.STANDARD_LIST_PRICE_FLOORS), 5)
 
         for label, p in all_tables:

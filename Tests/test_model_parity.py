@@ -211,6 +211,23 @@ class TestCrossLanguageParity(unittest.TestCase):
         for sym in required_core_calls:
             self.assertIn(sym, app_sources, msg=f"Split-brain check failed: {sym} not wired into app layer")
 
+    def test_opus_5_5_calibrated_fallback_and_scan_cache_v2(self) -> None:
+        self.assertEqual(au.SCAN_CACHE_FORMAT_VERSION, 2)
+        patterns = [pat for pat, _ in au.FALLBACK_FAMILY_PRICING]
+        self.assertIn("claude-opus-5-5*", patterns)
+        self.assertIn("claude-opus-*", patterns)
+        self.assertLess(patterns.index("claude-opus-5-5*"), patterns.index("claude-opus-*"))
+
+        opus55 = au.lookup_fallback_pricing("claude-opus-5-5-thinking")
+        self.assertAlmostEqual(opus55["input"], 4.00)
+        self.assertAlmostEqual(opus55["output"], 20.00)
+        self.assertAlmostEqual(opus55["cache_write"], 5.00)
+        self.assertAlmostEqual(opus55["cache_read"], 0.20)
+
+        opus4 = au.lookup_fallback_pricing("claude-opus-4-6")
+        self.assertAlmostEqual(opus4["input"], 5.00)
+        self.assertAlmostEqual(opus4["output"], 25.00)
+
 
 if __name__ == "__main__":
     unittest.main()

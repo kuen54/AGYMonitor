@@ -58,17 +58,51 @@ public struct ModelUsage: Identifiable, Codable, Equatable, Sendable {
     }
 }
 
+public struct WorkspaceUsage: Identifiable, Codable, Equatable, Sendable {
+    public var id: String { name }
+    public let name: String
+    public let cost: Double
+    public let tokens: Int
+    public let sessions: Int
+
+    public init(name: String, cost: Double, tokens: Int, sessions: Int) {
+        (self.name, self.cost, self.tokens, self.sessions) = (name, cost, tokens, sessions)
+    }
+}
+
 public struct PeriodUsage: Codable, Equatable, Sendable {
     public let cost: Double
     public let models: [ModelUsage]
     public let totalMessages, totalTokens: Int
+    public let cacheCliffs: Int
+    public let cacheCliffCost: Double
+    public let workspaces: [WorkspaceUsage]
     public var totalInput: Int { models.reduce(0) { $0 + $1.inputTokens } }
     public var totalOutput: Int { models.reduce(0) { $0 + $1.outputTokens } }
     public var totalCacheRead: Int { models.reduce(0) { $0 + $1.cacheRead } }
     public var totalCacheWrite: Int { models.reduce(0) { $0 + $1.cacheWrite } }
 
-    public init(cost: Double, models: [ModelUsage], totalMessages: Int, totalTokens: Int) {
+    public init(
+        cost: Double, models: [ModelUsage], totalMessages: Int, totalTokens: Int,
+        cacheCliffs: Int = 0, cacheCliffCost: Double = 0.0, workspaces: [WorkspaceUsage] = []
+    ) {
         (self.cost, self.models, self.totalMessages, self.totalTokens) = (cost, models, totalMessages, totalTokens)
+        (self.cacheCliffs, self.cacheCliffCost, self.workspaces) = (cacheCliffs, cacheCliffCost, workspaces)
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case cost, models, totalMessages, totalTokens, cacheCliffs, cacheCliffCost, workspaces
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        cost = try c.decode(Double.self, forKey: .cost)
+        models = try c.decode([ModelUsage].self, forKey: .models)
+        totalMessages = try c.decode(Int.self, forKey: .totalMessages)
+        totalTokens = try c.decode(Int.self, forKey: .totalTokens)
+        cacheCliffs = try c.decodeIfPresent(Int.self, forKey: .cacheCliffs) ?? 0
+        cacheCliffCost = try c.decodeIfPresent(Double.self, forKey: .cacheCliffCost) ?? 0.0
+        workspaces = try c.decodeIfPresent([WorkspaceUsage].self, forKey: .workspaces) ?? []
     }
 }
 
@@ -79,9 +113,32 @@ public struct DailyUsage: Codable, Identifiable, Equatable, Sendable {
     public let cost: Double
     public let totalTokens: Int
     public let models: [ModelUsage]
+    public let cacheCliffs: Int
+    public let cacheCliffCost: Double
+    public let workspaces: [WorkspaceUsage]
 
-    public init(dateString: String, day: Int, cost: Double, totalTokens: Int, models: [ModelUsage]) {
+    public init(
+        dateString: String, day: Int, cost: Double, totalTokens: Int, models: [ModelUsage],
+        cacheCliffs: Int = 0, cacheCliffCost: Double = 0.0, workspaces: [WorkspaceUsage] = []
+    ) {
         (self.dateString, self.day, self.cost, self.totalTokens, self.models) = (dateString, day, cost, totalTokens, models)
+        (self.cacheCliffs, self.cacheCliffCost, self.workspaces) = (cacheCliffs, cacheCliffCost, workspaces)
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case dateString, day, cost, totalTokens, models, cacheCliffs, cacheCliffCost, workspaces
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        dateString = try c.decode(String.self, forKey: .dateString)
+        day = try c.decode(Int.self, forKey: .day)
+        cost = try c.decode(Double.self, forKey: .cost)
+        totalTokens = try c.decode(Int.self, forKey: .totalTokens)
+        models = try c.decode([ModelUsage].self, forKey: .models)
+        cacheCliffs = try c.decodeIfPresent(Int.self, forKey: .cacheCliffs) ?? 0
+        cacheCliffCost = try c.decodeIfPresent(Double.self, forKey: .cacheCliffCost) ?? 0.0
+        workspaces = try c.decodeIfPresent([WorkspaceUsage].self, forKey: .workspaces) ?? []
     }
 }
 
