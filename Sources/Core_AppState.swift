@@ -1,224 +1,94 @@
 import Foundation
 
-// MARK: - App Presentation & Surface Lifecycle State Machine — pure core
-//
-// Single source of truth for the app's active presentation surface (menu bar vs
-// MacBook notch), popover/notch visibility, status-item visibility, menu-bar logo
-// activity, and global hotkey lifecycle. Prevents cross-surface races such as a
-// delayed `popoverDidClose` clearing `isPanelVisible` after switching to Notch mode.
-//
-// Foundation-only (part of AGYCore); no AppKit/SwiftUI/Combine.
-
-public enum AppDisplaySurface: String, Equatable, CaseIterable, Sendable {
-    case menubar
-    case notch
-}
+// App presentation surface (menu bar vs notch), visibility & global hotkey reducer.
+public enum AppDisplaySurface: String, Equatable, CaseIterable, Sendable { case menubar, notch }
 
 public struct AppPresentationState: Equatable, Sendable {
     public var surface: AppDisplaySurface
-    public var popoverOpen: Bool
-    public var notchOpen: Bool
-    public var isNotchControllerRunning: Bool
-    public var hotkeyEnabled: Bool
-    public var isHotkeyRegistered: Bool
-
-    public init(
-        surface: AppDisplaySurface = .menubar,
-        popoverOpen: Bool = false,
-        notchOpen: Bool = false,
-        isNotchControllerRunning: Bool = false,
-        hotkeyEnabled: Bool = true,
-        isHotkeyRegistered: Bool = false
-    ) {
-        self.surface = surface
-        self.popoverOpen = popoverOpen
-        self.notchOpen = notchOpen
-        self.isNotchControllerRunning = isNotchControllerRunning
-        self.hotkeyEnabled = hotkeyEnabled
-        self.isHotkeyRegistered = isHotkeyRegistered
-    }
-
-    /// True iff the currently active presentation surface has an open panel on screen.
-    public var isPanelVisible: Bool {
-        switch surface {
-        case .menubar: return popoverOpen
-        case .notch:   return notchOpen
-        }
-    }
-
-    /// Status bar icon & menu-bar logo animation are active only in menu-bar mode.
+    public var popoverOpen, notchOpen, isNotchControllerRunning, hotkeyEnabled, isHotkeyRegistered: Bool
+    public var isPanelVisible: Bool { surface == .menubar ? popoverOpen : notchOpen }
     public var isStatusItemVisible: Bool { surface == .menubar }
     public var isMenuBarLogoActive: Bool { surface == .menubar }
+
+    public init(
+        surface: AppDisplaySurface = .menubar, popoverOpen: Bool = false, notchOpen: Bool = false,
+        isNotchControllerRunning: Bool = false, hotkeyEnabled: Bool = true, isHotkeyRegistered: Bool = false
+    ) {
+        (self.surface, self.popoverOpen, self.notchOpen, self.isNotchControllerRunning, self.hotkeyEnabled, self.isHotkeyRegistered) =
+            (surface, popoverOpen, notchOpen, isNotchControllerRunning, hotkeyEnabled, isHotkeyRegistered)
+    }
 }
 
 public enum AppPresentationEvent: Equatable, Sendable {
-    case displaySurfaceChanged(AppDisplaySurface)
-    case popoverShown
-    case popoverClosed
-    case notchOpenChanged(Bool)
-    case hotkeyPreferenceChanged(Bool)
-    case hotkeyRegistrationFailed
-    case reopenRequested
-    case globalHotkeyTriggered
-    case statusItemLeftClicked
-    case statusItemRightClicked
-    case appWillTerminate
+    case displaySurfaceChanged(AppDisplaySurface), popoverShown, popoverClosed, notchOpenChanged(Bool)
+    case hotkeyPreferenceChanged(Bool), hotkeyRegistrationFailed, reopenRequested, globalHotkeyTriggered
+    case statusItemLeftClicked, statusItemRightClicked, appWillTerminate
 }
 
 public enum AppPresentationEffect: Equatable, Sendable {
-    case startNotchController
-    case stopNotchController
-    /// Toggles `NSStatusItem` & `MenuBarAnchorState` visibility only; never closes the
-    /// floating menu-bar panel (`.closePopover` is the sole authority for panel dismissal).
-    case setStatusItemVisible(Bool)
-    case setMenuBarLogoActive(Bool)
-    /// Opens the floating menu-bar panel (animation is owned by `MenuBarPanelMachine`).
-    case openPopover
-    /// Dismisses the floating menu-bar panel cleanly without duplicating visibility toggles.
-    case closePopover
-    case showStatusContextMenu
-    case revealNotch
-    case toggleNotch
-    case syncPanelVisibility(Bool)
-    case registerHotkey
-    case unregisterHotkey
+    case startNotchController, stopNotchController, setStatusItemVisible(Bool), setMenuBarLogoActive(Bool)
+    case openPopover, closePopover, showStatusContextMenu, revealNotch, toggleNotch
+    case syncPanelVisibility(Bool), registerHotkey, unregisterHotkey
 }
 
 public enum AppPresentationMachine {
-
     @discardableResult
-    public static func reduce(
-        _ state: inout AppPresentationState,
-        event: AppPresentationEvent
-    ) -> [AppPresentationEffect] {
+    public static func reduce(_ state: inout AppPresentationState, event: AppPresentationEvent) -> [AppPresentationEffect] {
         let prevVisible = state.isPanelVisible
+        var effects: [AppPresentationEffect] = []
 
         switch event {
-        case .displaySurfaceChanged(let nextSurface):
-            var effects: [AppPresentationEffect] = []
-            state.surface = nextSurface
-
-            switch nextSurface {
-            case .menubar:
+        case .displaySurfaceChanged(let next):
+            state.surface = next
+            if next == .menubar {
                 if state.isNotchControllerRunning {
-                    state.isNotchControllerRunning = false
-                    state.notchOpen = false
+                    (state.isNotchControllerRunning, state.notchOpen) = (false, false)
                     effects.append(.stopNotchController)
                 }
-                effects.append(.setMenuBarLogoActive(true))
-                effects.append(.setStatusItemVisible(true))
-
-            case .notch:
+                effects += [.setMenuBarLogoActive(true), .setStatusItemVisible(true)]
+            } else {
                 if state.popoverOpen {
                     state.popoverOpen = false
                     effects.append(.closePopover)
                 }
-                effects.append(.setMenuBarLogoActive(false))
-                effects.append(.setStatusItemVisible(false))
+                effects += [.setMenuBarLogoActive(false), .setStatusItemVisible(false)]
                 if !state.isNotchControllerRunning {
                     state.isNotchControllerRunning = true
                     effects.append(.startNotchController)
                 }
             }
-
-            if state.isPanelVisible != prevVisible {
-                effects.append(.syncPanelVisibility(state.isPanelVisible))
-            }
-            return effects
-
-        case .popoverShown:
-            state.popoverOpen = true
-            if state.isPanelVisible != prevVisible {
-                return [.syncPanelVisibility(state.isPanelVisible)]
-            }
-            return []
-
-        case .popoverClosed:
-            state.popoverOpen = false
-            // Crucially, if we already switched to `.notch` and the notch is open,
-            // `state.isPanelVisible` remains `true` so a delayed popover close never
-            // stomps the notch's active session-monitor / animation visibility.
-            if state.isPanelVisible != prevVisible {
-                return [.syncPanelVisibility(state.isPanelVisible)]
-            }
-            return []
-
-        case .notchOpenChanged(let open):
-            // Ignore late teardown notifications if notch controller is no longer active.
-            let effectiveOpen = state.isNotchControllerRunning ? open : false
-            state.notchOpen = effectiveOpen
-            if state.isPanelVisible != prevVisible {
-                return [.syncPanelVisibility(state.isPanelVisible)]
-            }
-            return []
-
+        case .popoverShown: state.popoverOpen = true
+        case .popoverClosed: state.popoverOpen = false
+        case .notchOpenChanged(let open): state.notchOpen = state.isNotchControllerRunning ? open : false
         case .hotkeyPreferenceChanged(let enabled):
             state.hotkeyEnabled = enabled
-            if enabled && !state.isHotkeyRegistered {
-                state.isHotkeyRegistered = true
-                return [.registerHotkey]
-            } else if !enabled && state.isHotkeyRegistered {
-                state.isHotkeyRegistered = false
-                return [.unregisterHotkey]
+            if enabled != state.isHotkeyRegistered {
+                state.isHotkeyRegistered = enabled
+                effects.append(enabled ? .registerHotkey : .unregisterHotkey)
             }
-            return []
-
-        case .hotkeyRegistrationFailed:
-            state.isHotkeyRegistered = false
-            return []
-
+        case .hotkeyRegistrationFailed: state.isHotkeyRegistered = false
         case .reopenRequested:
-            switch state.surface {
-            case .notch:
-                return [.revealNotch]
-            case .menubar:
-                var effects: [AppPresentationEffect] = [
-                    .setStatusItemVisible(true),
-                    .setMenuBarLogoActive(true),
-                ]
-                if !state.popoverOpen {
-                    effects.append(.openPopover)
-                }
-                return effects
-            }
-
+            if state.surface == .notch { return [.revealNotch] }
+            effects = [.setStatusItemVisible(true), .setMenuBarLogoActive(true)] + (state.popoverOpen ? [] : [.openPopover])
         case .globalHotkeyTriggered:
-            switch state.surface {
-            case .notch:
-                return [.toggleNotch]
-            case .menubar:
-                return state.popoverOpen ? [.closePopover] : [.openPopover]
-            }
-
+            return state.surface == .notch ? [.toggleNotch] : [state.popoverOpen ? .closePopover : .openPopover]
         case .statusItemLeftClicked:
-            guard state.surface == .menubar else { return [] }
-            return state.popoverOpen ? [.closePopover] : [.openPopover]
-
+            return state.surface == .menubar ? [state.popoverOpen ? .closePopover : .openPopover] : []
         case .statusItemRightClicked:
-            guard state.surface == .menubar else { return [] }
-            var effects: [AppPresentationEffect] = []
-            if state.popoverOpen {
-                effects.append(.closePopover)
-            }
-            effects.append(.showStatusContextMenu)
-            return effects
-
+            return state.surface == .menubar ? (state.popoverOpen ? [.closePopover] : []) + [.showStatusContextMenu] : []
         case .appWillTerminate:
-            var effects: [AppPresentationEffect] = []
             if state.isHotkeyRegistered {
                 state.isHotkeyRegistered = false
                 effects.append(.unregisterHotkey)
             }
             if state.isNotchControllerRunning {
-                state.isNotchControllerRunning = false
-                state.notchOpen = false
+                (state.isNotchControllerRunning, state.notchOpen) = (false, false)
                 effects.append(.stopNotchController)
             }
             state.popoverOpen = false
-            if prevVisible {
-                effects.append(.syncPanelVisibility(false))
-            }
-            return effects
         }
+
+        if state.isPanelVisible != prevVisible { effects.append(.syncPanelVisibility(state.isPanelVisible)) }
+        return effects
     }
 }
