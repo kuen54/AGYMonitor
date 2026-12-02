@@ -66,6 +66,7 @@ final class NotchViewModel: ObservableObject {
     @Published var closedNotchSize: CGSize = .zero
     @Published var isSynthetic = false
     @Published var activeWing: NotchWingKind? = nil
+    @Published var waitingToolName: String? = nil
     @Published var screenVisibleHeight: CGFloat? = nil
 
     var geometry = NotchGeometryState()
@@ -96,13 +97,22 @@ struct CompactNotchView: View {
     private var loc: Localizer { Localizer(language: store.language) }
     private var darkTheme: AGYTheme { AGYTheme(preset: store.themePreset, colorScheme: .dark, isNotch: true) }
 
+    private var rightMode: NotchCompactRightMode {
+        NotchLiveTelemetryWingResolver.resolve(
+            activeWing: vm.activeWing,
+            waitingToolName: vm.waitingToolName,
+            liveTPS: sessionStore.liveTPS
+        )
+    }
+
     var body: some View {
+        let mode = rightMode
         HStack(spacing: 0) {
             HStack(spacing: 6) {
                 SessionAwareLogo(sessionStore: sessionStore, size: 14.5, color: darkTheme.accent, dotSize: 5,
                                  isActive: vm.isPanelShown && !vm.isOpen)
-                if let wing = vm.activeWing {
-                    monoText(wing.workspace, 10, weight: .semibold, color: darkTheme.inkPrimary)
+                if let ws = mode.leftWorkspace {
+                    monoText(ws, 10, weight: .semibold, color: darkTheme.inkPrimary)
                         .lineLimit(1).frame(maxWidth: 108, alignment: .leading)
                 }
             }
@@ -111,7 +121,7 @@ struct CompactNotchView: View {
 
             Color.clear.frame(width: max(8, notchWidth))
 
-            rightBlock
+            rightBlock(mode: mode)
                 .padding(.leading, 10).padding(.trailing, 14)
                 .background(GeometryReader { Color.clear.preference(key: NotchWingWidthsKey.self, value: [false: $0.size.width]) })
         }
@@ -119,31 +129,42 @@ struct CompactNotchView: View {
     }
 
     @ViewBuilder
-    private var rightBlock: some View {
-        if let wing = vm.activeWing {
-            let prefix: String = {
-                switch wing {
-                case .waiting(_, _, _, let needsConfirm): return "▲ \(needsConfirm ? loc("badgeConfirm") : loc("badgeInput"))"
-                case .done: return "● \(loc("badgeDone"))"
-                }
-            }()
-            let surf = wing.surface.map { " · \($0.uppercased())" } ?? ""
+    private func rightBlock(mode: NotchCompactRightMode) -> some View {
+        switch mode {
+        case .waiting(let sessionId, _, let surface, let needsConfirm, let toolTag):
+            let prefix = toolTag.map { "▲ WAIT · \($0)" } ?? "▲ \(needsConfirm ? loc("badgeConfirm") : loc("badgeInput"))"
+            let surf = surface.map { " · \($0.uppercased())" } ?? ""
             monoText(prefix + surf + " ↗", 9, weight: .bold, color: .black)
                 .lineLimit(1).padding(.horizontal, 6).padding(.vertical, 2)
-                .background(wing.isWaiting ? darkTheme.signalAmber : darkTheme.signalGreen)
+                .background(darkTheme.signalAmber)
                 .fixedSize().contentShape(Rectangle())
-                .onTapGesture { vm.onTapWing?(wing.sessionId) }
-        } else if sessionStore.liveTPS.shouldShowInNotch {
+                .onTapGesture { vm.onTapWing?(sessionId) }
+        case .streaming(let currentTPS):
             let tps = sessionStore.liveTPS
             HStack(spacing: 5) {
                 TPSSparklineCanvas(samples: tps.sparkline, peak: tps.peakTPS, accent: darkTheme.accent, lineWidth: 1.25)
                     .equatable().frame(width: 24, height: 11)
-                monoText(LiveTPSTracker.formatCompactTPS(tps.currentTPS), 10.5, weight: .semibold,
+                monoText(LiveTPSTracker.formatCompactTPS(currentTPS), 10.5, weight: .semibold,
                          color: sessionStore.anyWaiting ? darkTheme.signalAmber : darkTheme.inkPrimary, tabular: true)
                     .lineLimit(1).frame(minWidth: 44, alignment: .trailing).fixedSize()
             }
             .fixedSize()
-        } else {
+        case .thinking(let count):
+            HStack(spacing: 4) {
+                Circle().fill(darkTheme.accent).frame(width: 4.5, height: 4.5)
+                monoText(count > 1 ? "THINK ×\(count)" : "THINK", 9.5, weight: .semibold,
+                         color: sessionStore.anyWaiting ? darkTheme.signalAmber : darkTheme.accent, tracking: 0.6, tabular: true)
+                    .lineLimit(1).fixedSize()
+            }
+            .fixedSize()
+        case .done(let sessionId, _, let surface):
+            let surf = surface.map { " · \($0.uppercased())" } ?? ""
+            monoText("● \(loc("badgeDone"))" + surf + " ↗", 9, weight: .bold, color: .black)
+                .lineLimit(1).padding(.horizontal, 6).padding(.vertical, 2)
+                .background(darkTheme.signalGreen)
+                .fixedSize().contentShape(Rectangle())
+                .onTapGesture { vm.onTapWing?(sessionId) }
+        case .fallbackValue:
             monoText(store.menuBarValue, 11.5, weight: .semibold,
                      color: sessionStore.anyWaiting ? darkTheme.signalAmber : darkTheme.inkPrimary, tabular: true)
                 .lineLimit(1).fixedSize()

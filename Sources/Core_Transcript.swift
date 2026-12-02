@@ -4,14 +4,15 @@ import Foundation
 
 public enum TranscriptStepType: String, Codable, Equatable, Sendable {
     case userInput = "USER_INPUT", plannerResponse = "PLANNER_RESPONSE"
-    case systemMessage = "SYSTEM_MESSAGE", generic = "GENERIC", unknown = "UNKNOWN"
+    case systemMessage = "SYSTEM_MESSAGE", generic = "GENERIC"
+    case checkpoint = "CHECKPOINT", errorMessage = "ERROR_MESSAGE", unknown = "UNKNOWN"
     public init(rawStepType: String?) {
         self = rawStepType.flatMap { TranscriptStepType(rawValue: $0.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()) } ?? .unknown
     }
 }
 
 public enum TranscriptStepStatus: String, Codable, Equatable, Sendable {
-    case running = "RUNNING", done = "DONE", error = "ERROR", unknown = "UNKNOWN"
+    case running = "RUNNING", done = "DONE", error = "ERROR", invalid = "INVALID", unknown = "UNKNOWN"
     public init(rawStatus: String?) {
         self = rawStatus.flatMap { TranscriptStepStatus(rawValue: $0.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()) } ?? .unknown
     }
@@ -39,28 +40,36 @@ public struct TranscriptStep: Equatable, Sendable {
     }
 }
 
+public typealias TranscriptTailState = TranscriptSummary
+
 public struct TranscriptSummary: Equatable, Sendable {
     public let title: String?, instruction: String?, lastStepType: TranscriptStepType?, lastStepStatus: TranscriptStepStatus?
     public let lastStepAt: Date?, lastModel: String?, pendingToolNames: [String], isWaitingForQuestion: Bool
     public var latestModel: String?, latestContextUsedTokens: Int?, latestCacheHitRatio: Double?, recentOutputSamples: [OutputTokenSample]
+    public let lastStepIndex: Int?, lastPlannerTimestamp: Date?, checkpointCount: Int
+    public var lastStepHadError: Bool {
+        lastStepType == .errorMessage || lastStepStatus == .error || lastStepStatus == .invalid
+    }
     public static let empty = TranscriptSummary(title: nil, instruction: nil)
 
     public init(
         title: String?, instruction: String?, lastStepType: TranscriptStepType? = nil, lastStepStatus: TranscriptStepStatus? = nil,
         lastStepAt: Date? = nil, lastModel: String? = nil, pendingToolNames: [String] = [], isWaitingForQuestion: Bool = false,
-        latestModel: String? = nil, latestContextUsedTokens: Int? = nil, latestCacheHitRatio: Double? = nil, recentOutputSamples: [OutputTokenSample] = []
+        latestModel: String? = nil, latestContextUsedTokens: Int? = nil, latestCacheHitRatio: Double? = nil, recentOutputSamples: [OutputTokenSample] = [],
+        lastStepIndex: Int? = nil, lastPlannerTimestamp: Date? = nil, checkpointCount: Int = 0
     ) {
         self.title = title; self.instruction = instruction; self.lastStepType = lastStepType; self.lastStepStatus = lastStepStatus
         self.lastStepAt = lastStepAt; self.lastModel = lastModel ?? latestModel; self.pendingToolNames = pendingToolNames
         self.isWaitingForQuestion = isWaitingForQuestion; self.latestModel = latestModel ?? lastModel
         self.latestContextUsedTokens = latestContextUsedTokens; self.latestCacheHitRatio = latestCacheHitRatio
         self.recentOutputSamples = recentOutputSamples
+        self.lastStepIndex = lastStepIndex; self.lastPlannerTimestamp = lastPlannerTimestamp; self.checkpointCount = max(0, checkpointCount)
     }
 
     public func inferredStatus(notFullyIdle: Bool? = nil, now: Date? = nil, busyRecencySeconds: TimeInterval = 180) -> (status: SessionStatus, waitingFor: String?) {
         if isWaitingForQuestion { return (.waiting, "input needed") }
         if lastStepStatus == .running || notFullyIdle == true { return (.busy, nil) }
-        if notFullyIdle == false { return (.idle, nil) }
+        if notFullyIdle == false || lastStepHadError { return (.idle, nil) }
         let isRecent = (now != nil && lastStepAt != nil) ? (now!.timeIntervalSince(lastStepAt!) <= busyRecencySeconds) : true
         return (isRecent && (!pendingToolNames.isEmpty || (lastStepType == .userInput && lastStepStatus == .done))) ? (.busy, nil) : (.idle, nil)
     }
@@ -127,7 +136,8 @@ public enum TranscriptParse {
 
         var titleRange: StrRange? = nil, instruction: String? = nil
         var hasLast = false, lastIdx = 0, lastType: TranscriptStepType = .unknown, lastStatus: TranscriptStepStatus = .unknown
-        var lastEpoch: Double? = nil, lastStepModel: StrRange? = nil, lastSeenModel: StrRange? = nil, latestPlannerModel: StrRange? = nil
+        var lastEpoch: Double? = nil, lastPlannerEpoch: Double? = nil, checkpointCount = 0
+        var lastStepModel: StrRange? = nil, lastSeenModel: StrRange? = nil, latestPlannerModel: StrRange? = nil
         var latestCtx: Int? = nil, latestCacheRatio: Double? = nil
         var samples: [Int: OutputTokenSample] = [:]
         var activeToolCount = 0, activeToolRange: (start: Int, end: Int)? = nil, completedTools = 0
@@ -136,6 +146,7 @@ public enum TranscriptParse {
         @inline(__always) func recordPending(_ idx: Int, endTs: Double) {
             let d = endTs - pStart
             samples[idx] = OutputTokenSample(stepIndex: idx, timestamp: endTs, outputTokens: pTok, durationSeconds: d >= 1.0 ? d : nil)
+            if lastPlannerEpoch == nil || endTs > lastPlannerEpoch! { lastPlannerEpoch = endTs }
         }
 
         var lineStart = 0
@@ -182,6 +193,7 @@ public enum TranscriptParse {
                     activeToolCount = 0; activeToolRange = nil; completedTools = 0
                 case .plannerResponse:
                     if hasModel { latestPlannerModel = rec.modelRange }
+                    if let ts = rec.createdAtEpoch, lastPlannerEpoch == nil || ts > lastPlannerEpoch! { lastPlannerEpoch = ts }
                     let used = saturatingTotal(rec.inp, rec.out, rec.cr, rec.cw)
                     if used > 0 {
                         latestCtx = used
@@ -192,11 +204,16 @@ public enum TranscriptParse {
                         samples[rec.stepIndex] = OutputTokenSample(stepIndex: rec.stepIndex, timestamp: ts, outputTokens: rec.out)
                         pIdx = rec.stepIndex; pStart = ts; pTok = rec.out; pExpTools = rec.toolCount; pSeenGen = 0; pEndTs = nil
                     }
-                    activeToolCount = rec.status == .error ? 0 : rec.toolCount
-                    activeToolRange = rec.status == .error ? nil : rec.toolCallsRange
+                    activeToolCount = (rec.status == .error || rec.status == .invalid) ? 0 : rec.toolCount
+                    activeToolRange = (rec.status == .error || rec.status == .invalid) ? nil : rec.toolCallsRange
                     completedTools = 0
                 case .generic:
-                    if rec.status == .done || rec.status == .error { completedTools &+= 1 }
+                    if rec.status == .done || rec.status == .error || rec.status == .invalid { completedTools &+= 1 }
+                case .checkpoint:
+                    checkpointCount &+= 1
+                    activeToolCount = 0; activeToolRange = nil; completedTools = 0
+                case .errorMessage:
+                    activeToolCount = 0; activeToolRange = nil; completedTools = 0
                 case .systemMessage, .unknown: break
                 }
             } else if rec.rawTypeKind == 3 {
@@ -222,7 +239,10 @@ public enum TranscriptParse {
             lastStepAt: hasLast ? lastEpoch.map(Date.init(timeIntervalSince1970:)) : nil, lastModel: lastModel,
             pendingToolNames: pendingTools, isWaitingForQuestion: !pendingTools.isEmpty && pendingTools.contains { questionToolNames.contains($0) },
             latestModel: latestPlannerModel.flatMap { decodeTrimmedString(buf, $0) } ?? lastModel,
-            latestContextUsedTokens: latestCtx, latestCacheHitRatio: latestCacheRatio, recentOutputSamples: Array(sorted.suffix(12))
+            latestContextUsedTokens: latestCtx, latestCacheHitRatio: latestCacheRatio, recentOutputSamples: Array(sorted.suffix(12)),
+            lastStepIndex: hasLast ? lastIdx : nil,
+            lastPlannerTimestamp: lastPlannerEpoch.map(Date.init(timeIntervalSince1970:)),
+            checkpointCount: checkpointCount
         )
     }
 
@@ -450,6 +470,8 @@ public enum TranscriptParse {
                             else if eqASCII(buf, v.start, v.end, "GENERIC", upper: true) { rec.stepType = .generic }
                             else if eqASCII(buf, v.start, v.end, "USER_INPUT", upper: true) { rec.stepType = .userInput }
                             else if eqASCII(buf, v.start, v.end, "SYSTEM_MESSAGE", upper: true) { rec.stepType = .systemMessage }
+                            else if eqASCII(buf, v.start, v.end, "CHECKPOINT", upper: true) { rec.stepType = .checkpoint }
+                            else if eqASCII(buf, v.start, v.end, "ERROR_MESSAGE", upper: true) { rec.stepType = .errorMessage }
                             else if eqASCII(buf, v.start, v.end, "ai-title") { rec.rawTypeKind = 1 }
                             else if eqASCII(buf, v.start, v.end, "last-prompt") { rec.rawTypeKind = 2 }
                             else if eqASCII(buf, v.start, v.end, "user") { rec.rawTypeKind = 3 }
@@ -468,6 +490,7 @@ public enum TranscriptParse {
                             if eqASCII(buf, v.start, v.end, "DONE", upper: true) { rec.status = .done }
                             else if eqASCII(buf, v.start, v.end, "RUNNING", upper: true) { rec.status = .running }
                             else if eqASCII(buf, v.start, v.end, "ERROR", upper: true) { rec.status = .error }
+                            else if eqASCII(buf, v.start, v.end, "INVALID", upper: true) { rec.status = .invalid }
                             else { rec.status = .unknown }
                         } else if let s = decodeJSONString(buf, v) { rec.status = TranscriptStepStatus(rawStatus: s) } else { return nil }
                     }

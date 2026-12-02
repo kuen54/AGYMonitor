@@ -142,4 +142,48 @@ struct TranscriptTests {
         #expect(abs(subMtimeSample.timestamp - (t10 + 0.4)) < 1e-6)
         #expect(subMtimeSample.durationSeconds == nil)
     }
+
+    @Test("Parses CHECKPOINT, ERROR_MESSAGE, and INVALID status, exposing lastStepHadError and lastPlannerTimestamp")
+    func checkpointErrorMessageAndInvalidParsing() throws {
+        let errLine = #"{"step_index":12,"source":"SYSTEM","type":"ERROR_MESSAGE","status":"DONE","created_at":"2026-12-01T10:05:00Z","error":"transport error"}"#
+        let errStep = try #require(TranscriptParse.parseStep(errLine))
+        #expect(errStep.type == .errorMessage)
+        #expect(errStep.status == .done)
+
+        let cpLine = #"{"step_index":10,"source":"SYSTEM","type":"CHECKPOINT","status":"DONE","created_at":"2026-12-01T10:02:00Z","input_tokens":10000,"cache_read_tokens":50000,"output_tokens":500}"#
+        let cpStep = try #require(TranscriptParse.parseStep(cpLine))
+        #expect(cpStep.type == .checkpoint)
+
+        let invalidLine = #"{"step_index":13,"source":"MODEL","type":"GENERIC","status":"INVALID","created_at":"2026-12-01T10:06:00Z","error":"bad args"}"#
+        let invalidStep = try #require(TranscriptParse.parseStep(invalidLine))
+        #expect(invalidStep.status == .invalid)
+
+        let faultedTranscript = """
+        {"step_index":9,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-01T10:00:00Z","model":"gemini-4-carbon-high","input_tokens":5000,"cache_read_tokens":45000,"output_tokens":400}
+        \(cpLine)
+        \(errLine)
+        """
+        let faultSum: TranscriptTailState = TranscriptParse.scan(text: faultedTranscript)
+        #expect(faultSum.lastStepType == .errorMessage)
+        #expect(faultSum.lastStepStatus == .done)
+        #expect(faultSum.lastStepHadError == true)
+        #expect(faultSum.checkpointCount == 1)
+        #expect(faultSum.lastStepIndex == 12)
+        let expectedPlannerTs = try #require(AppDate.parseISO8601("2026-12-01T10:00:00Z"))
+        #expect(faultSum.lastPlannerTimestamp == expectedPlannerTs)
+        #expect(faultSum.inferredStatus().status == .idle)
+
+        // Trailing INVALID generic step also marks lastStepHadError == true
+        let invalidSum = TranscriptParse.scan(text: faultedTranscript + "\n" + invalidLine)
+        #expect(invalidSum.lastStepHadError == true)
+        #expect(invalidSum.lastStepStatus == .invalid)
+
+        // Subsequent clean PLANNER_RESPONSE clears lastStepHadError and advances lastPlannerTimestamp
+        let recoveredTranscript = faultedTranscript + "\n" + """
+        {"step_index":14,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-01T10:08:00Z","model":"gemini-4-carbon-high","input_tokens":2000,"cache_read_tokens":20000,"output_tokens":300}
+        """
+        let recSum = TranscriptParse.scan(text: recoveredTranscript)
+        #expect(recSum.lastStepHadError == false)
+        #expect(recSum.lastPlannerTimestamp == AppDate.parseISO8601("2026-12-01T10:08:00Z"))
+    }
 }

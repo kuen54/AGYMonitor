@@ -939,4 +939,98 @@ struct MonitorStateTests {
         #expect(abs(grown.maxY - frame.maxY) < 0.001)
         #expect(abs(grown.height - 620.0) < 0.001)
     }
+
+    @Test("resolveLiveSessionDetail prioritizes SQLite status=9 waiting tool gate and suppresses false doneUnseen on ERROR_MESSAGE faults")
+    func waitingGateAndFaultResolutionInvariants() {
+        let now: TimeInterval = 1_795_200_000
+        let cmdGate = LiveWaitingToolGate(stepIndex: 42, toolName: "run_command", waitingSince: Date(timeIntervalSince1970: now - 30))
+        let askGate = LiveWaitingToolGate(stepIndex: 43, toolName: "ask_question", waitingSince: Date(timeIntervalSince1970: now - 5))
+
+        // 1. status=9 tool gate overrides CASCADE_RUN_STATUS_RUNNING + notFullyIdle=true + swarmWorkerBusy=true
+        let dbWait = ConversationDBTelemetry(completedSamples: [], activeWaitingToolGate: cmdGate, latestStepIndex: 42)
+        let resCmd = SessionLogic.resolveLiveSessionDetail(
+            swarmWorkerBusy: true,
+            rawStatus: "CASCADE_RUN_STATUS_RUNNING",
+            notFullyIdle: true,
+            transcriptSummary: nil,
+            transcriptFileMtime: now - 10,
+            dbTelemetry: dbWait,
+            now: now
+        )
+        #expect(resCmd.status == .waiting)
+        #expect(resCmd.waitingFor == "tool confirmation")
+        #expect(resCmd.waitingToolName == "run_command")
+        #expect(resCmd.hasError == false)
+
+        let dbAsk = ConversationDBTelemetry(completedSamples: [], activeWaitingToolGate: askGate, latestStepIndex: 43)
+        let resAsk = SessionLogic.resolveLiveSessionDetail(
+            swarmWorkerBusy: false,
+            rawStatus: "CASCADE_RUN_STATUS_RUNNING",
+            notFullyIdle: true,
+            transcriptSummary: nil,
+            transcriptFileMtime: now - 5,
+            dbTelemetry: dbAsk,
+            now: now
+        )
+        #expect(resAsk.status == .waiting)
+        #expect(resAsk.waitingFor == "input needed")
+        #expect(resAsk.waitingToolName == "ask_question")
+
+        // 2. Trailing ERROR_MESSAGE (step_type=17, status=3) produces hasError=true and NEVER triggers DoneUnseenState
+        let fault = LiveStepFault(stepIndex: 50, stepType: 17, status: 3, shortReason: "STREAM ERROR")
+        let dbFault = ConversationDBTelemetry(completedSamples: [], trailingFault: fault, latestStepIndex: 50)
+        let resFault = SessionLogic.resolveLiveSessionDetail(
+            swarmWorkerBusy: false,
+            rawStatus: "CASCADE_RUN_STATUS_IDLE",
+            notFullyIdle: false,
+            transcriptSummary: nil,
+            transcriptFileMtime: now - 2,
+            dbTelemetry: dbFault,
+            now: now
+        )
+        #expect(resFault.status == .idle)
+        #expect(resFault.hasError == true)
+        #expect(resFault.faultReason == "STREAM ERROR")
+
+        var doneState = DoneUnseenState()
+        doneState.step(sessions: [SessionInfo(pid: 10, sessionId: "cid-1", cwd: "/tmp", status: .busy)], now: now - 10)
+        doneState.step(sessions: [
+            SessionInfo(pid: 10, sessionId: "cid-1", cwd: "/tmp", status: resFault.status,
+                        hasError: resFault.hasError, faultReason: resFault.faultReason)
+        ], now: now)
+        #expect(doneState.anyUnseen == false)
+        #expect(doneState.ids.isEmpty)
+
+        // 3. DB strictly newer & clean overrides stale transcript error fallback
+        let staleTxErr = TranscriptSummary(
+            title: nil, instruction: nil, lastStepType: .errorMessage, lastStepStatus: .done,
+            lastStepAt: Date(timeIntervalSince1970: now - 60), lastStepIndex: 50
+        )
+        let dbNewClean = ConversationDBTelemetry(completedSamples: [], trailingFault: nil, latestStepIndex: 52)
+        let resClean = SessionLogic.resolveLiveSessionDetail(
+            swarmWorkerBusy: false,
+            rawStatus: "CASCADE_RUN_STATUS_IDLE",
+            notFullyIdle: false,
+            transcriptSummary: staleTxErr,
+            transcriptFileMtime: now - 60,
+            dbTelemetry: dbNewClean,
+            now: now
+        )
+        #expect(resClean.status == .idle)
+        #expect(resClean.hasError == false)
+
+        // 4. Transcript fallback triggers hasError when DB is nil
+        let resTxFallback = SessionLogic.resolveLiveSessionDetail(
+            swarmWorkerBusy: false,
+            rawStatus: "CASCADE_RUN_STATUS_IDLE",
+            notFullyIdle: false,
+            transcriptSummary: staleTxErr,
+            transcriptFileMtime: now - 5,
+            dbTelemetry: nil,
+            now: now
+        )
+        #expect(resTxFallback.status == .idle)
+        #expect(resTxFallback.hasError == true)
+        #expect(resTxFallback.faultReason == "STEP ERROR")
+    }
 }

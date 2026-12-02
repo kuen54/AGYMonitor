@@ -18,10 +18,19 @@ public struct SessionInfo: Codable, Equatable, Identifiable, Sendable {
     public let version, kind, entrypoint, surface, title: String?
     public let isInternal: Bool
     public let parentSessionId: String?
+    public let waitingToolName: String?
+    public let hasError: Bool
+    public let faultReason: String?
+    public let swarmWorkerCount: Int
     public var id: String { sessionId }
     public var shortId: String { String(sessionId.prefix(8)) }
     public var waitReason: SessionWaitReason? {
         guard status == .waiting else { return nil }
+        if let tool = waitingToolName, !tool.isEmpty {
+            let low = tool.lowercased()
+            if low == "ask_question" || low == "ask_user" || low == "ask_followup_question" { return .needsInput }
+            return .needsConfirmation
+        }
         switch waitingFor {
         case "permission prompt", "tool confirmation", "approval needed": return .needsConfirmation
         default: return .needsInput
@@ -31,16 +40,21 @@ public struct SessionInfo: Codable, Equatable, Identifiable, Sendable {
     enum CodingKeys: String, CodingKey {
         case pid, sessionId, cwd, status, waitingFor, startedAt, updatedAt, statusUpdatedAt
         case version, kind, entrypoint, surface, title, isInternal, parentSessionId
+        case waitingToolName, hasError, faultReason, swarmWorkerCount
     }
     public init(
         pid: Int, sessionId: String, cwd: String, status: SessionStatus, waitingFor: String? = nil,
         startedAt: Double? = nil, updatedAt: Double? = nil, statusUpdatedAt: Double? = nil,
         version: String? = nil, kind: String? = nil, entrypoint: String? = nil,
-        surface: String? = nil, title: String? = nil, isInternal: Bool = false, parentSessionId: String? = nil
+        surface: String? = nil, title: String? = nil, isInternal: Bool = false, parentSessionId: String? = nil,
+        waitingToolName: String? = nil, hasError: Bool = false, faultReason: String? = nil, swarmWorkerCount: Int = 0
     ) {
         (self.pid, self.sessionId, self.cwd, self.status, self.waitingFor) = (pid, sessionId, cwd, status, waitingFor)
         (self.startedAt, self.updatedAt, self.statusUpdatedAt, self.version, self.kind) = (startedAt, updatedAt, statusUpdatedAt, version, kind)
         (self.entrypoint, self.surface, self.title, self.isInternal, self.parentSessionId) = (entrypoint, surface, title, isInternal, parentSessionId)
+        let wt = waitingToolName.flatMap(CoreKit.nonEmpty)
+        let fr = faultReason.flatMap(CoreKit.nonEmpty)
+        (self.waitingToolName, self.hasError, self.faultReason, self.swarmWorkerCount) = (wt, hasError, fr, max(0, swarmWorkerCount))
     }
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -54,6 +68,10 @@ public struct SessionInfo: Codable, Equatable, Identifiable, Sendable {
         (self.pid, self.sessionId, self.cwd, self.status, self.waitingFor) = (pid, sid, opt(.cwd) ?? "", opt(.status) ?? .unknown, opt(.waitingFor))
         (self.startedAt, self.updatedAt, self.statusUpdatedAt, self.version, self.kind) = (opt(.startedAt), opt(.updatedAt), opt(.statusUpdatedAt), opt(.version), opt(.kind))
         (self.entrypoint, self.surface, self.title, self.isInternal, self.parentSessionId) = (opt(.entrypoint), opt(.surface), opt(.title), opt(.isInternal) ?? false, opt(.parentSessionId))
+        self.waitingToolName = (opt(.waitingToolName) as String?).flatMap(CoreKit.nonEmpty)
+        self.hasError = opt(.hasError) ?? false
+        self.faultReason = (opt(.faultReason) as String?).flatMap(CoreKit.nonEmpty)
+        self.swarmWorkerCount = max(0, opt(.swarmWorkerCount) ?? 0)
     }
 }
 
@@ -116,11 +134,28 @@ public struct AGYConversationMeta: Equatable, Sendable {
 
 public struct AGYSwarmMember: Equatable, Sendable {
     public let name, conversationId, role, phase: String
-    public let wakeMode, appliedModel: String?
+    public let wakeMode, appliedModel, desiredModel: String?
     public let killed: Bool
+    public let waitSince: Date?
+    public let waitSinceSeq, lastReadSeq: Int?
     public var isActivelyWorking: Bool { !killed && phase.uppercased() == "RUNNING" && wakeMode?.lowercased() == "working" }
-    public init(name: String, conversationId: String, role: String, phase: String, wakeMode: String? = nil, killed: Bool = false, appliedModel: String? = nil) {
-        (self.name, self.conversationId, self.role, self.phase, self.wakeMode, self.killed, self.appliedModel) = (name, conversationId, role, phase, wakeMode, killed, appliedModel)
+    public init(
+        name: String, conversationId: String, role: String, phase: String,
+        wakeMode: String? = nil, killed: Bool = false, appliedModel: String? = nil,
+        desiredModel: String? = nil, waitSince: Date? = nil, waitSinceSeq: Int? = nil, lastReadSeq: Int? = nil
+    ) {
+        (self.name, self.conversationId, self.role, self.phase) = (name, conversationId, role, phase)
+        (self.wakeMode, self.killed, self.appliedModel, self.desiredModel) = (wakeMode, killed, appliedModel, desiredModel)
+        (self.waitSince, self.waitSinceSeq, self.lastReadSeq) = (waitSince, waitSinceSeq, lastReadSeq)
+    }
+}
+
+public struct AGYDaemonHubInfo: Equatable, Sendable {
+    public let pid: Int
+    public let httpPort: Int
+    public let csrfToken: String
+    public init(pid: Int, httpPort: Int, csrfToken: String) {
+        (self.pid, self.httpPort, self.csrfToken) = (pid, httpPort, csrfToken)
     }
 }
 
@@ -359,15 +394,56 @@ public enum SessionLogic {
         return notFullyIdle ? (.busy, nil) : (.idle, nil)
     }
 
+    private static func parseStrictInt(_ raw: Any?) -> Int? {
+        guard let num = raw as? NSNumber, CFGetTypeID(num) != CFBooleanGetTypeID() else { return nil }
+        let d = num.doubleValue
+        guard d.isFinite, d.rounded(.towardZero) == d, d >= Double(Int.min), d <= Double(Int.max) else { return nil }
+        return num.intValue
+    }
+
+    private static func parseOptionalWaitSince(_ raw: Any?) -> (date: Date?, seq: Int?) {
+        if let s = raw as? String {
+            return (AppDate.parseISO8601(s), nil)
+        }
+        if let num = raw as? NSNumber, CFGetTypeID(num) != CFBooleanGetTypeID() {
+            let d = num.doubleValue
+            guard d.isFinite, d >= 0 else { return (nil, nil) }
+            if d >= validEpochFloor {
+                let sec = d > 10_000_000_000 ? d / 1000.0 : d
+                return (Date(timeIntervalSince1970: sec), nil)
+            }
+            if d.rounded(.towardZero) == d, d <= Double(Int.max) {
+                return (nil, num.intValue)
+            }
+        }
+        return (nil, nil)
+    }
+
     public static func parseSwarmMembersJSON(_ data: Data) -> (title: String?, members: [AGYSwarmMember])? {
         guard let root = CoreKit.jsonDict(data), let dict = root["members"] as? [String: Any] else { return nil }
         let members: [AGYSwarmMember] = dict.keys.sorted().compactMap { name in
             guard let m = dict[name] as? [String: Any], let cid = m["conversation_id"] as? String else { return nil }
-            return AGYSwarmMember(name: name, conversationId: cid, role: (m["role"] as? String) ?? "worker", phase: (m["phase"] as? String) ?? "UNKNOWN", wakeMode: m["wake_mode"] as? String, killed: (m["killed"] as? Bool) ?? false, appliedModel: m["applied_model"] as? String)
+            let desired = (CoreKit.str(m, "desired_model", "desiredModel")).flatMap(CoreKit.nonEmpty)
+            let waitParsed = parseOptionalWaitSince(m["wait_since"] ?? m["waitSince"])
+            let lastRead = parseStrictInt(m["last_read_seq"] ?? m["lastReadSeq"])
+            return AGYSwarmMember(
+                name: name, conversationId: cid, role: (m["role"] as? String) ?? "worker",
+                phase: (m["phase"] as? String) ?? "UNKNOWN", wakeMode: m["wake_mode"] as? String,
+                killed: (m["killed"] as? Bool) ?? false, appliedModel: m["applied_model"] as? String,
+                desiredModel: desired, waitSince: waitParsed.date, waitSinceSeq: waitParsed.seq, lastReadSeq: lastRead
+            )
         }
         return (TranscriptParse.cleaned(root["title"] as? String), members)
     }
     public static func anySwarmWorkerBusy(_ members: [AGYSwarmMember]) -> Bool { members.contains(where: \.isActivelyWorking) }
+
+    public static func parseDaemonHubJSON(_ data: Data) -> AGYDaemonHubInfo? {
+        guard let dict = CoreKit.jsonDict(data),
+              let pid = parseStrictInt(dict["pid"]), pid > 0,
+              let port = parseStrictInt(dict["httpPort"]), (1...65535).contains(port),
+              let token = CoreKit.nonEmpty(dict["csrfToken"] as? String) else { return nil }
+        return AGYDaemonHubInfo(pid: pid, httpPort: port, csrfToken: token)
+    }
 
     public static func parseSubagentRecordJSON(_ data: Data) -> SubagentRecord? {
         guard let root = CoreKit.jsonDict(data), let cid = CoreKit.nonEmptyStr(root, "conversationId", "conversation_id") else { return nil }
@@ -406,7 +482,7 @@ public enum SessionLogic {
         }
         if transcriptSummary?.lastStepStatus == .running { return bestAge.map { $0 >= -5 && $0 <= 180 } ?? hasLiveRoot }
         if isAliveDescriptor {
-            if transcriptSummary?.lastStepStatus != .error && (isRecent(transcriptFileMtime, now: now, maxAge: 35) || isRecent(dbActivityMtime, now: now, maxAge: 35)) { return true }
+            if transcriptSummary?.lastStepHadError != true && (isRecent(transcriptFileMtime, now: now, maxAge: 35) || isRecent(dbActivityMtime, now: now, maxAge: 35)) { return true }
             if let sum = transcriptSummary, !sum.pendingToolNames.isEmpty, isRecent(sum.lastStepAt?.timeIntervalSince1970, now: now, maxAge: 180) { return true }
             if isRecent(transcriptSummary?.recentOutputSamples.last?.timestamp, now: now, maxAge: 35) { return true }
         }
@@ -474,7 +550,7 @@ public enum SessionLogic {
     ) -> Bool {
         guard now.isFinite else { return false }
         if hasLiveGeneratingDBStep && isRecent(dbActivityMtime ?? transcriptFileMtime, now: now, maxAge: 600) { return true }
-        if transcriptSummary?.lastStepStatus != .error && (isRecent(dbActivityMtime, now: now, maxAge: 300) || isRecent(transcriptFileMtime, now: now, maxAge: 300)) { return true }
+        if transcriptSummary?.lastStepHadError != true && (isRecent(dbActivityMtime, now: now, maxAge: 300) || isRecent(transcriptFileMtime, now: now, maxAge: 300)) { return true }
         return isRecent(transcriptSummary?.recentOutputSamples.last?.timestamp, now: now, maxAge: 90)
     }
 
@@ -630,7 +706,9 @@ public enum SessionLogic {
 
     public static func justFinished(previous: [String: SessionStatus], current: [SessionInfo]) -> [String] {
         current.compactMap { s in
-            guard let prev = previous[s.sessionId], (prev == .busy || prev == .waiting), (s.status == .idle || s.status == .shell) else { return nil }
+            guard !s.hasError,
+                  let prev = previous[s.sessionId], (prev == .busy || prev == .waiting),
+                  (s.status == .idle || s.status == .shell) else { return nil }
             return s.sessionId
         }
     }
@@ -639,7 +717,8 @@ public enum SessionLogic {
         guard !seenAll else { return (cur, [:]) }
         var next = doneUnseen
         for id in justFinished(previous: prev, current: current) { next[id] = now }
-        for id in Array(next.keys) where cur[id] == nil || cur[id] == .busy || cur[id] == .waiting { next.removeValue(forKey: id) }
+        let errored = Set(current.lazy.filter(\.hasError).map(\.sessionId))
+        for id in Array(next.keys) where cur[id] == nil || cur[id] == .busy || cur[id] == .waiting || errored.contains(id) { next.removeValue(forKey: id) }
         return (cur, next)
     }
     public static func matchWeztermPaneId(devTTY: String, jsonString: String) -> String? {
