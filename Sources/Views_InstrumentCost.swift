@@ -1,13 +1,37 @@
 import SwiftUI
 import AppKit
 
-// Cost Tab Specimen Artifact Visualizations:
-// Inspired by archival technical prints (Emil Widlund / Polar) & precision optical HUDs (Fred):
-// 0. CostInstrumentView — unified specimen header, de-slabbed hairline scope strip & editorial colophon
-// 1. TopographicRidgeChart — Hero generative stipple + horizontal scanline + multi-isoline relief field
-// 2. BoreholeModelSection — Wide authentic lithology geological core + single cobalt bracket & drafting leaders
+// Cost Tab Instrument & Shared Cost/Tokens Specimen Primitives:
+// - InstrumentUsageShell, TopographicSignalPlot, BoreholeModelSection
 
-// MARK: - 0. Unified Cost Specimen View
+struct InstrumentUsageShell<Content: View>: View {
+    let metric: DisplayTab
+    let usage: PeriodUsage
+    let bundle: CurrentMonthBundle?
+    let dailyOverride: [DailyUsage]?
+    let selectedScope: Binding<UsagePeriodScope>?
+    let year: Int
+    let month: Int
+    @ViewBuilder let content: (_ daily: [DailyUsage]?, _ activeScope: UsagePeriodScope) -> Content
+    @Environment(\.localizer) private var loc
+
+    var body: some View {
+        let isCost = (metric == .cost), daily = bundle?.dailyBreakdown ?? dailyOverride, activeScope = selectedScope?.wrappedValue ?? .month
+        VStack(spacing: 0) {
+            UsageHeroHeader(isInstrument: true, metric: metric, scope: activeScope, usage: usage, dailyBreakdown: daily)
+            if let bundle, let binding = selectedScope {
+                HairlineRule(showCrosshairs: false)
+                UsageScopeStrip(isInstrument: true, metric: metric, bundle: bundle, selection: binding, year: year, month: month)
+            }
+            content(daily, activeScope)
+            HairlineRule(showCrosshairs: false)
+            SpecimenColophon(
+                note: isCost ? "* \(loc("costApiEquivNote"))" : "* Token counts combine uncached input, completion, and prompt-cache reads",
+                figure: isCost ? "FIG. 01" : "FIG. 02"
+            )
+        }
+    }
+}
 
 struct CostInstrumentView: View {
     let usage: PeriodUsage
@@ -18,287 +42,47 @@ struct CostInstrumentView: View {
     let month: Int
     @Binding var focusedModelId: String?
 
-    @Environment(\.localizer) private var loc
-    @Environment(\.agyTheme) private var theme
-    @Environment(\.telemetryStaticRender) private var isStaticRender
-    @Environment(\.telemetryReduceMotion) private var reduceMotion
-    @Environment(\.craftHapticsEnabled) private var hapticsEnabled
-    @Namespace private var scopeNamespace
-    @State private var hoveredScope: UsagePeriodScope? = nil
-
-    private var scopeAnimation: Animation? {
-        guard !isStaticRender else { return nil }
-        return reduceMotion ? TelemetryMotion.reduced : TelemetryMotion.tabIndicator
-    }
-
-    private var activeScope: UsagePeriodScope {
-        selectedScope?.wrappedValue ?? .month
-    }
-
-    private var dailyBreakdown: [DailyUsage]? {
-        bundle?.dailyBreakdown ?? dailyOverride
-    }
-
-    private var scopeTitle: String {
-        switch activeScope {
-        case .today: return loc("periodTodayShort")
-        case .week:  return loc("periodWeekShort")
-        case .month: return loc("periodMonthShort")
-        }
-    }
-
-    private var todayDelta: Double? {
-        guard activeScope == .today, let daily = dailyBreakdown else { return nil }
-        let todayDay = AppDate.gregorian.component(.day, from: Date())
-        return UsageTelemetryLogic.costDeltaPercent(todayCost: usage.cost, daily: daily, todayDay: todayDay)
-    }
-
     var body: some View {
-        VStack(spacing: 0) {
-            specimenHeader
-
-            if let bundle = bundle, let binding = selectedScope {
-                HairlineRule(showCrosshairs: false)
-                hairlineScopeStrip(bundle: bundle, binding: binding)
-            }
-
-            if let daily = dailyBreakdown, !daily.isEmpty {
+        InstrumentUsageShell(metric: .cost, usage: usage, bundle: bundle, dailyOverride: dailyOverride, selectedScope: selectedScope, year: year, month: month) { daily, _ in
+            if let daily, !daily.isEmpty {
                 HairlineRule(showCrosshairs: true)
-                TopographicRidgeChart(
-                    data: daily,
-                    year: year,
-                    month: month,
-                    focusedModelId: focusedModelId
-                )
+                TopographicSignalPlot(kind: .costRelief, data: daily, year: year, month: month, focusedModelId: focusedModelId)
             }
-
             HairlineRule(showCrosshairs: true)
-
-            BoreholeModelSection(
-                usage: usage,
-                focusedModelId: $focusedModelId
-            )
-
-            HairlineRule(showCrosshairs: false)
-            specimenColophon
+            BoreholeModelSection(usage: usage, focusedModelId: $focusedModelId)
         }
-    }
-
-    // MARK: Specimen Header
-
-    private var specimenHeader: some View {
-        let parts = splitCurrencyParts(usage.cost)
-        return VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 5) {
-                Text("01.")
-                    .font(.system(size: 8.5, weight: .semibold, design: .monospaced))
-                    .foregroundColor(theme.accent)
-                Text("\(loc("apiEquivTag")) // \(scopeTitle.uppercased())")
-                    .font(.system(size: 8.5, weight: .regular, design: .monospaced))
-                    .tracking(1.0)
-                    .foregroundColor(theme.inkMuted)
-
-                Spacer(minLength: 4)
-
-                if let delta = todayDelta {
-                    let signed = formatSignedPercent(delta)
-                    Text(String(format: loc("vs7dAvgFmt"), signed).uppercased())
-                        .font(.system(size: 8.5, weight: .medium, design: .monospaced))
-                        .foregroundColor(delta > 0 ? theme.accent : theme.accentSecondary)
-                }
-            }
-
-            HStack(alignment: .firstTextBaseline) {
-                PrecisionHeroNumber(
-                    prefix: parts.prefix,
-                    whole: parts.whole,
-                    fraction: parts.frac,
-                    size: 40,
-                    weight: .ultraLight
-                )
-
-                Spacer(minLength: 8)
-
-                VStack(alignment: .trailing, spacing: 2.5) {
-                    Text("\(formatNumber(usage.totalMessages)) MSG")
-                        .font(.system(size: 9, weight: .regular, design: .monospaced))
-                        .foregroundColor(theme.inkMuted)
-                    Text("\(formatTokensShort(usage.totalTokens).uppercased()) TOK")
-                        .font(.system(size: 9.5, weight: .medium, design: .monospaced))
-                        .foregroundColor(theme.inkSecondary)
-                }
-            }
-        }
-        .padding(.horizontal, 14)
-        .padding(.top, 12)
-        .padding(.bottom, 10)
-    }
-
-    // MARK: De-Slabbed Hairline Period Index Strip (Zero Duplicate Hero Number)
-
-    private func hairlineScopeStrip(
-        bundle: CurrentMonthBundle,
-        binding: Binding<UsagePeriodScope>
-    ) -> some View {
-        let monthTotal = max(0, bundle.month.cost)
-        let scopes: [(scope: UsagePeriodScope, title: String, cost: Double)] = [
-            (.today, loc("periodTodayShort"), bundle.today.cost),
-            (.week,  loc("periodWeekShort"),  bundle.week.cost),
-            (.month, loc("periodMonthShort"), bundle.month.cost),
-        ]
-
-        return HStack(spacing: 0) {
-            ForEach(Array(scopes.enumerated()), id: \.element.scope) { idx, item in
-                let isSelected = (item.scope == binding.wrappedValue)
-                let isHovered = (item.scope == hoveredScope)
-
-                VStack(alignment: .leading, spacing: 2) {
-                    HStack(spacing: 4) {
-                        if isSelected {
-                            Rectangle()
-                                .fill(theme.accent)
-                                .frame(width: 4, height: 4)
-                        }
-                        Text(item.title.uppercased())
-                            .font(.system(size: 8, weight: isSelected ? .semibold : .regular, design: .monospaced))
-                            .tracking(0.7)
-                            .foregroundColor(isSelected ? theme.inkPrimary : theme.inkMuted)
-                    }
-
-                    if isSelected {
-                        Text(activeScopeSublabel(scope: item.scope, cost: item.cost, monthTotal: monthTotal))
-                            .font(.system(size: 9.5, weight: .medium, design: .monospaced))
-                            .monospacedDigit()
-                            .foregroundColor(theme.accent)
-                    } else {
-                        Text(formatCost(item.cost))
-                            .font(.system(size: 11, weight: .regular, design: .monospaced))
-                            .monospacedDigit()
-                            .foregroundColor(isHovered ? theme.inkPrimary : theme.inkSecondary)
-                    }
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.horizontal, 14)
-                .padding(.vertical, 7)
-                .background(
-                    ZStack(alignment: .top) {
-                        if isSelected {
-                            Rectangle()
-                                .fill(theme.surfaceRaised.opacity(theme.isDark ? 0.35 : 0.55))
-                                .matchedGeometryEffect(id: "costScopePlate", in: scopeNamespace)
-                            Rectangle()
-                                .fill(theme.accent)
-                                .frame(height: 1.5)
-                                .matchedGeometryEffect(id: "costScopeRule", in: scopeNamespace)
-                        } else if isHovered {
-                            Rectangle()
-                                .fill(theme.surfaceRaised.opacity(0.35))
-                        }
-                    }
-                )
-                .contentShape(Rectangle())
-                .onHover { inside in
-                    hoveredScope = inside ? item.scope : (hoveredScope == item.scope ? nil : hoveredScope)
-                }
-                .onTapGesture {
-                    guard binding.wrappedValue != item.scope else { return }
-                    CraftEngine.shared.perform(.costStrataShift, enabled: hapticsEnabled)
-                    withAnimation(scopeAnimation) {
-                        binding.wrappedValue = item.scope
-                    }
-                }
-
-                if idx < scopes.count - 1 {
-                    Rectangle().fill(theme.hairline.opacity(0.8)).frame(width: 1)
-                }
-            }
-        }
-        .fixedSize(horizontal: false, vertical: true)
-        .animation(scopeAnimation, value: binding.wrappedValue)
-    }
-
-    private func activeScopeSublabel(scope: UsagePeriodScope, cost: Double, monthTotal: Double) -> String {
-        switch scope {
-        case .today:
-            if monthTotal > 0.01 {
-                let pct = safeRoundedInt((cost / monthTotal) * 100.0, min: 0, max: 100)
-                return String(format: "%02d%% OF MO", pct)
-            }
-            return "ACTIVE"
-        case .week:
-            if monthTotal > 0.01 {
-                let pct = safeRoundedInt((cost / monthTotal) * 100.0, min: 0, max: 100)
-                return String(format: "%02d%% OF MO", pct)
-            }
-            return "7D WINDOW"
-        case .month:
-            return String(format: "%04d.%02d", year, month)
-        }
-    }
-
-    // MARK: Editorial Specimen Colophon
-
-    private var specimenColophon: some View {
-        HStack(spacing: 6) {
-            Text("* \(loc("costApiEquivNote"))")
-                .font(.system(size: 8.5, weight: .regular, design: .serif))
-                .italic()
-                .foregroundColor(theme.inkMuted)
-                .lineLimit(1)
-            Spacer(minLength: 4)
-            Text("FIG. 01")
-                .font(.system(size: 7.5, weight: .regular, design: .monospaced))
-                .tracking(0.8)
-                .foregroundColor(theme.inkMuted.opacity(0.75))
-        }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 6)
     }
 }
 
-// MARK: - 1. Hero Topographic Relief Field (Stipple + Scanline + Multi-Isoline)
+// MARK: - Unified Topographic Relief / Halftone Spectrogram Plot
 
-/// Bounded LRU cache for Hermite topographic ridge curves so 60Hz hover and
-/// repeated borehole model focus never recompute spline geometry.
-private enum TopographicRidgeCache {
+enum SignalPlotKind: Hashable {
+    case costRelief, tokenSpectrogram
+    var isCost: Bool { self == .costRelief }
+    var plotHeight: CGFloat { isCost ? 158 : 118 }
+    var topPad: CGFloat { isCost ? 22 : 20 }
+    var layerCount: Int { isCost ? 8 : 5 }
+    var samplesPerDay: Int { isCost ? 8 : 6 }
+}
+
+private enum SignalRidgeCache {
     struct Key: Hashable {
-        let cents: [Int]
+        let scaled: [Int]
         let layerCount: Int
         let samplesPerDay: Int
     }
-
-    private static let lock = NSLock()
-    private static var lru = BoundedLRUState<Key, TopographicRidgeResult>(maxEntries: 12)
-
-    static func ridge(dailyValues: [Double], layerCount: Int, samplesPerDay: Int) -> TopographicRidgeResult {
-        let key = Key(
-            cents: dailyValues.map { safeRoundedInt($0 * 1000.0) },
-            layerCount: layerCount,
-            samplesPerDay: samplesPerDay
-        )
-
-        lock.lock()
-        if let hit = lru.get(key) {
-            lock.unlock()
-            return hit
+    private static let lru = ThreadSafeLRU<Key, TopographicRidgeResult>(maxEntries: 16)
+    static func ridge(values: [Double], scaleFactor: Double, layerCount: Int, samplesPerDay: Int) -> TopographicRidgeResult {
+        lru.getOrBuild(Key(scaled: values.map { safeRoundedInt($0 * scaleFactor) }, layerCount: layerCount, samplesPerDay: samplesPerDay)) {
+            InstrumentMath.buildTopographicRidges(dailyValues: values, layerCount: layerCount, samplesPerDay: samplesPerDay)
         }
-        lock.unlock()
-
-        let built = InstrumentMath.buildTopographicRidges(
-            dailyValues: dailyValues,
-            layerCount: layerCount,
-            samplesPerDay: samplesPerDay
-        )
-
-        lock.lock()
-        lru.set(built, for: key)
-        lock.unlock()
-
-        return built
     }
 }
 
-struct TopographicRidgeChart: View {
+private let bayer4x4Matrix: [Double] = [0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5].map { $0 / 16.0 }
+
+struct TopographicSignalPlot: View {
+    let kind: SignalPlotKind
     let data: [DailyUsage]
     let year: Int
     let month: Int
@@ -306,34 +90,19 @@ struct TopographicRidgeChart: View {
 
     @Environment(\.localizer) private var loc
     @Environment(\.agyTheme) private var theme
-    @Environment(\.telemetryStaticRender) private var isStaticRender
     @Environment(\.telemetryPanelVisible) private var isPanelVisible
     @Environment(\.craftHapticsEnabled) private var hapticsEnabled
     @State private var inspection = ChartInspectionState<String, Int>(scope: "")
 
-    private var inspectionScope: String { "\(year)-\(month)" }
-    private var hoveredDay: Int? {
-        inspection.scope == inspectionScope ? inspection.target : nil
-    }
+    private var inspectionScope: String { "\(year)-\(month)-\(kind.isCost ? 0 : 1)" }
+    private var hoveredDay: Int? { inspection.scope == inspectionScope ? inspection.target : nil }
 
-    private let plotHeight: CGFloat = 158
-    private let daysInMonth: Int
-    private let dayLookup: [Int: DailyUsage]
-    private let dailyCentsKey: [Int]
-    private let maxValue: Double
-    private let avgValue: Double
-    private let ridge: TopographicRidgeResult
-    private let focusedRidge: TopographicRidgeResult?
-    private let labelDays: [Int]
-    private let todayNumberIfViewingCurrentMonth: Int?
+    private let daysInMonth: Int, dailyKey: [Int], activeValues: [Double], dayTopCode: [String?], dayCacheHit: [Int?]
+    private let maxValue: Double, avgValue: Double, ridge: TopographicRidgeResult, focusedRidge: TopographicRidgeResult?
+    private let labelDays: [Int], todayDay: Int?
 
-    private struct TerrainArtworkKey: Hashable {
-        let cents: [Int]
-        let avgMilli: Int
-        let theme: AGYTheme.CacheKey
-    }
-
-    init(data: [DailyUsage], year: Int, month: Int, focusedModelId: String? = nil) {
+    init(kind: SignalPlotKind, data: [DailyUsage], year: Int, month: Int, focusedModelId: String? = nil) {
+        self.kind = kind
         self.data = data
         self.year = year
         self.month = month
@@ -341,847 +110,366 @@ struct TopographicRidgeChart: View {
 
         let totalDays = AppDate.daysInMonth(year: year, month: month) ?? 30
         self.daysInMonth = totalDays
+        let lookup = Dictionary(data.map { ($0.day, $0) }, uniquingKeysWith: { _, l in l }), scale: Double = kind.isCost ? 1000.0 : 1.0
+        var totalVals = [Double](repeating: 0, count: totalDays), focusedVals = [Double](repeating: 0, count: totalDays)
+        var topCodes = [String?](repeating: nil, count: totalDays), hits = [Int?](repeating: nil, count: totalDays)
+        let fidLower = focusedModelId?.lowercased(), targetClass = fidLower.flatMap { ModelClass.parse($0) }
 
-        let lookup = Dictionary(data.map { ($0.day, $0) }, uniquingKeysWith: { _, latest in latest })
-        self.dayLookup = lookup
-
-        let values = (1...totalDays).map { lookup[$0]?.cost ?? 0 }
-        self.dailyCentsKey = values.map { safeRoundedInt($0 * 1000.0) }
-        self.maxValue = values.max() ?? 0
-        self.avgValue = UsageTelemetryLogic.dailyAverage(daily: data, modeIsCost: true)
-
-        self.ridge = TopographicRidgeCache.ridge(
-            dailyValues: values,
-            layerCount: 8,
-            samplesPerDay: 8
-        )
-
-        self.focusedRidge = focusedModelId.map { fid in
-            let fidLower = fid.lowercased()
-            let targetClass = ModelClass.parse(fidLower)
-            let fVals = (1...totalDays).map { day -> Double in
-                guard let dayModels = lookup[day]?.models else { return 0 }
-                if let exact = dayModels.first(where: { $0.id == fid || $0.id.lowercased() == fidLower }) {
-                    return exact.cost
+        for day in 1...totalDays {
+            let idx = day - 1
+            guard let u = lookup[day] else { continue }
+            totalVals[idx] = kind.isCost ? u.cost : Double(u.totalTokens)
+            if let fid = focusedModelId {
+                if kind.isCost {
+                    if let exact = u.models.first(where: { $0.id == fid || $0.id.lowercased() == fidLower }) { focusedVals[idx] = exact.cost }
+                    else if let cls = targetClass { focusedVals[idx] = u.models.filter { $0.modelClass == cls }.reduce(0) { $0 + $1.cost } }
+                    topCodes[idx] = u.models.max(by: { $0.cost < $1.cost })?.shortCode
+                } else if let m = u.models.first(where: { $0.id == fid }) {
+                    focusedVals[idx] = Double(m.totalTokens)
+                    hits[idx] = UsageTelemetryLogic.cacheHitPercent(input: m.inputTokens, cacheRead: m.cacheRead).map { Int($0.rounded()) }
+                    topCodes[idx] = m.shortCode
                 }
-                if let cls = targetClass {
-                    return dayModels.filter { $0.modelClass == cls }.reduce(0.0) { $0 + $1.cost }
+            } else {
+                focusedVals[idx] = totalVals[idx]
+                if kind.isCost { topCodes[idx] = u.models.max(by: { $0.cost < $1.cost })?.shortCode }
+                else {
+                    hits[idx] = UsageTelemetryLogic.cacheHitPercent(input: u.models.reduce(0) { $0 + $1.inputTokens },
+                                                                    cacheRead: u.models.reduce(0) { $0 + $1.cacheRead }).map { Int($0.rounded()) }
+                    topCodes[idx] = u.models.max(by: { $0.totalTokens < $1.totalTokens })?.shortCode
                 }
-                return 0
             }
-            return TopographicRidgeCache.ridge(
-                dailyValues: fVals,
-                layerCount: 4,
-                samplesPerDay: 6
-            )
         }
-
+        self.dailyKey = totalVals.map { safeRoundedInt($0 * scale) }
+        self.activeValues = kind.isCost ? totalVals : focusedVals
+        self.dayTopCode = topCodes
+        self.dayCacheHit = hits
+        self.maxValue = totalVals.max() ?? 0
+        self.avgValue = UsageTelemetryLogic.dailyAverage(daily: data, modeIsCost: kind.isCost)
+        self.ridge = SignalRidgeCache.ridge(values: totalVals, scaleFactor: scale, layerCount: kind.layerCount, samplesPerDay: kind.samplesPerDay)
+        self.focusedRidge = focusedModelId.map { _ in SignalRidgeCache.ridge(values: focusedVals, scaleFactor: scale, layerCount: 4, samplesPerDay: 6) }
         var labels: Set<Int> = [1, totalDays]
-        if totalDays >= 8 {
-            for d in stride(from: 5, through: totalDays - 3, by: 5) { labels.insert(d) }
-        }
+        if totalDays >= 8 { for d in stride(from: 5, through: totalDays - 3, by: 5) { labels.insert(d) } }
         self.labelDays = labels.sorted()
-
-        let nowComps = AppDate.gregorian.dateComponents([.year, .month, .day], from: Date())
-        self.todayNumberIfViewingCurrentMonth = (nowComps.year == year && nowComps.month == month) ? nowComps.day : nil
+        let now = AppDate.gregorian.dateComponents([.year, .month, .day], from: Date())
+        self.todayDay = (now.year == year && now.month == month) ? now.day : nil
     }
 
     var body: some View {
+        let artKey = TelemetryArtKey("signalPlot", ints: [kind.isCost ? 0 : 1, safeRoundedInt(avgValue * (kind.isCost ? 1000.0 : 1.0), min: 0)] + dailyKey, theme: theme.cacheKey)
         VStack(alignment: .leading, spacing: 6) {
             headerRow
-
             GeometryReader { geo in
                 ZStack {
-                    // Pre-rendered 2x Retina cached base terrain (stipple cloud, clipped scanlines, 8 isolines).
-                    // Decoupled from hover AND borehole focus so hovering models/days NEVER redraws 10k dots.
-                    CachedTelemetryArtwork(
-                        key: TerrainArtworkKey(
-                            cents: dailyCentsKey,
-                            avgMilli: safeRoundedInt(avgValue * 1000.0),
-                            theme: theme.cacheKey
-                        ),
-                        width: geo.size.width,
-                        height: geo.size.height
-                    ) {
-                        StaticTopographicTerrainCanvas(
-                            ridge: ridge,
-                            avgValue: avgValue,
-                            theme: theme
-                        )
-                    }
-                    .opacity(focusedModelId != nil ? 0.24 : 1.0)
-                    .allowsHitTesting(false)
+                    CachedTelemetryArtwork(key: artKey, width: geo.size.width, height: geo.size.height) { staticPlotCanvas }
+                        .opacity(focusedModelId != nil ? 0.24 : 1.0).allowsHitTesting(false)
+                    if let fRidge = focusedRidge { focusedSubCanvas(fRidge).allowsHitTesting(false) }
+                    overlayCanvas.padding(.horizontal, -9).allowsHitTesting(false)
 
-                    // Tiny 4-spline sub-terrain overlay mounted ONLY while a Borehole stratum is focused
-                    if let fRidge = focusedRidge {
-                        FocusedTopographicSubTerrainCanvas(
-                            ridge: ridge,
-                            focusedRidge: fRidge,
-                            theme: theme
-                        )
-                        .allowsHitTesting(false)
-                    }
-
-                    // Lightweight overlay: sky survey crosses, peak HUD, and 60Hz hover crosshair
-                    TopographicOverlayCanvas(
-                        ridge: ridge,
-                        daysInMonth: daysInMonth,
-                        hoveredDay: hoveredDay,
-                        hoveredCost: hoveredDay.map { dayLookup[$0]?.cost ?? 0 } ?? 0,
-                        isRecessed: focusedModelId != nil,
-                        theme: theme
-                    )
-                    .padding(.horizontal, -9)
-                    .allowsHitTesting(false)
-
-                    // Single continuous O(1) hover tracking rect (replaces 31 per-day tracking views)
-                    Color.clear
-                        .contentShape(Rectangle())
+                    Color.clear.contentShape(Rectangle())
                         .onContinuousHover(coordinateSpace: .local) { phase in
-                            switch phase {
-                            case .active(let pt):
-                                let w = max(1.0, Double(geo.size.width))
-                                let nextDay = InstrumentMath.nearestDay(
-                                    normalizedX: Double(pt.x) / w,
-                                    daysInMonth: daysInMonth
-                                )
+                            if case .active(let pt) = phase {
+                                let nextDay = InstrumentMath.nearestDay(normalizedX: Double(pt.x) / max(1.0, Double(geo.size.width)), daysInMonth: max(1, daysInMonth))
                                 inspection.syncScope(inspectionScope)
                                 if inspection.target != nextDay {
                                     inspection.setTarget(nextDay)
-                                    let activeRidge = focusedRidge ?? ridge
-                                    let isPeak = activeRidge.peakValue > 0 && activeRidge.peakIndex == (nextDay - 1)
-                                    CraftEngine.shared.perform(
-                                        isPeak ? .costRidgePeak : .costRidgeDay,
-                                        enabled: hapticsEnabled
-                                    )
+                                    let idx = nextDay - 1, activeRidge = focusedRidge ?? ridge
+                                    let isPeak = activeRidge.peakValue > 0 && activeRidge.peakIndex == idx
+                                    if kind.isCost { CraftEngine.shared.perform(isPeak ? .costRidgePeak : .costRidgeDay, enabled: hapticsEnabled) }
+                                    else if idx >= 0 && idx < activeValues.count && activeValues[idx] > 0 {
+                                        CraftEngine.shared.perform(isPeak ? .tokenMatrixPeak : .tokenMatrixCell, enabled: hapticsEnabled)
+                                    }
                                 }
-                            case .ended:
-                                if inspection.target != nil {
-                                    inspection.reset()
-                                }
-                            }
+                            } else if inspection.target != nil { inspection.reset() }
                         }
                 }
             }
-            .frame(height: plotHeight)
-
-            calibratedDayAxis
+            .frame(height: kind.plotHeight)
+            CalibratedDayAxis(daysInMonth: daysInMonth, labelDays: labelDays, todayDay: todayDay)
         }
-        .padding(.horizontal, 14)
-        .padding(.top, 11)
-        .padding(.bottom, 9)
-        .onChange(of: inspectionScope) { nextScope in
-            inspection.syncScope(nextScope)
-        }
-        .onChange(of: isPanelVisible) { visible in
-            if !visible { inspection.reset() }
-        }
+        .padding(.horizontal, 14).padding(.top, 11).padding(.bottom, 9)
+        .syncInspection($inspection, scope: inspectionScope, panelVisible: isPanelVisible)
     }
 
     private var headerRow: some View {
-        let monthStr = String(format: "%04d.%02d", year, month)
-        let avgText = formatCost(avgValue)
-        let maxText = formatCost(maxValue)
-
-        return HStack(spacing: 5) {
-            Text("01.1")
-                .font(.system(size: 8, weight: .semibold, design: .monospaced))
-                .foregroundColor(theme.accent.opacity(0.9))
-            Text("\(loc("topoRidgeTitle")) // \(monthStr)")
-                .font(.system(size: 8, weight: .regular, design: .monospaced))
-                .tracking(0.8)
-                .foregroundColor(theme.inkSecondary)
-
-            Spacer(minLength: 4)
-
-            if let day = hoveredDay, let u = dayLookup[day] {
-                let topStr = u.models.max(by: { $0.cost < $1.cost }).map { " · \($0.shortCode)" } ?? ""
-                Text(String(format: "D%02d · %@%@", day, formatCostTabular(u.cost), topStr))
-                    .font(.system(size: 8, weight: .semibold, design: .monospaced))
-                    .monospacedDigit()
-                    .foregroundColor(theme.accent)
+        let avgText = kind.isCost ? formatCost(avgValue) : formatTokensShort(safeRoundedInt(avgValue, min: 0)).uppercased()
+        let maxText = kind.isCost ? formatCost(maxValue) : formatTokensShort(safeRoundedInt(maxValue, min: 0)).uppercased()
+        return PlateHeaderRow(index: kind.isCost ? "01.1" : "02.2",
+                              title: "\(loc(kind.isCost ? "topoRidgeTitle" : "densityMatrixTitle")) // \(String(format: "%04d.%02d", year, month))") {
+            if let day = hoveredDay, day >= 1, day <= daysInMonth {
+                let idx = day - 1, val = activeValues[idx]
+                let formatted = kind.isCost ? formatCostTabular(val) : formatTokensShort(safeRoundedInt(val, min: 0)).uppercased()
+                let suffix = (!kind.isCost ? dayCacheHit[idx].map { " · HIT \($0)%" } : nil) ?? dayTopCode[idx].map { " · \($0)" } ?? ""
+                monoText(String(format: "D%02d · %@%@", day, formatted, suffix), 8, weight: .semibold, color: theme.accent, tabular: true)
             } else if let fid = focusedModelId {
-                let code = (ModelClass(rawValue: fid.lowercased()) ?? ModelClass.classify(fid)).shortCode
-                Text("\(code) · ISOLATED")
-                    .font(.system(size: 8, weight: .semibold, design: .monospaced))
-                    .foregroundColor(theme.accent)
+                monoText("\((ModelClass(rawValue: fid.lowercased()) ?? ModelClass.classify(fid)).shortCode) · ISOLATED", 8, weight: .semibold, color: theme.accent)
             } else {
                 HStack(spacing: 3) {
-                    Text("\(String(format: loc("avgFmt"), avgText))/D")
-                        .foregroundColor((theme.isMultiColorSpectrum ? theme.accentQuaternary : theme.accentSecondary).opacity(theme.isDark ? 0.90 : 0.86))
-                    Text("· \(String(format: loc("maxFmt"), maxText))")
-                        .foregroundColor(theme.inkMuted)
+                    monoText("\(String(format: loc("avgFmt"), avgText))/D", 8,
+                             color: (theme.isMultiColorSpectrum ? theme.accentQuaternary : theme.accentSecondary).opacity(theme.isDark ? 0.90 : 0.86), tabular: true)
+                    monoText("· \(String(format: loc("maxFmt"), maxText))", 8, color: theme.inkMuted, tabular: true)
                 }
-                .font(.system(size: 8, weight: .regular, design: .monospaced))
-                .monospacedDigit()
             }
         }
     }
 
-    private var calibratedDayAxis: some View {
-        let labelSet = Set(labelDays)
-        let todayDay = todayNumberIfViewingCurrentMonth
-        return VStack(spacing: 3) {
-            Canvas { context, size in
-                guard daysInMonth >= 1 else { return }
-                var minorTicks = Path()
-                var majorTicks = Path()
-                var todayTick = Path()
-
-                for day in 1...daysInMonth {
-                    let nx = InstrumentMath.normalizedDayX(day: day, daysInMonth: daysInMonth)
-                    let cx = CGFloat(nx) * size.width
-                    let isMajor = labelSet.contains(day)
-                    let isToday = (day == todayDay)
-                    let tickH: CGFloat = isMajor ? 4.0 : 2.0
-                    let tickX = min(max(0, cx - 0.4), max(0, size.width - 0.8))
-                    let rect = CGRect(x: tickX, y: 0, width: 0.8, height: tickH)
-                    if isToday {
-                        todayTick.addRect(rect)
-                    } else if isMajor {
-                        majorTicks.addRect(rect)
-                    } else {
-                        minorTicks.addRect(rect)
-                    }
-                }
-
-                context.fill(minorTicks, with: .color(theme.hairline))
-                context.fill(majorTicks, with: .color(theme.hairlineStrong))
-                if !todayTick.isEmpty {
-                    context.fill(todayTick, with: .color(theme.accent))
-                }
-            }
-            .frame(height: 4)
-
-            Canvas { context, size in
-                for day in labelDays {
-                    let label = Text(String(format: "%02d", day))
-                        .font(.system(size: 7.5, weight: .regular, design: .monospaced))
-                        .foregroundColor(day == todayDay ? theme.accent : theme.inkMuted)
-                    let x: CGFloat
-                    let anchor: UnitPoint
-                    if daysInMonth <= 1 {
-                        x = CGFloat(InstrumentMath.normalizedDayX(day: day, daysInMonth: daysInMonth)) * size.width
-                        anchor = .center
-                    } else if day == 1 {
-                        x = 0
-                        anchor = .leading
-                    } else if day == daysInMonth {
-                        x = size.width
-                        anchor = .trailing
-                    } else {
-                        x = CGFloat(InstrumentMath.normalizedDayX(day: day, daysInMonth: daysInMonth)) * size.width
-                        anchor = .center
-                    }
-                    context.draw(label, at: CGPoint(x: x, y: 4.5), anchor: anchor)
-                }
-
-                if let today = todayDay, today >= 1, today <= daysInMonth {
-                    let todayLabel = Text(String(format: "%02d", today))
-                        .font(.system(size: 7.5, weight: .regular, design: .monospaced))
-                        .foregroundColor(theme.accent)
-                    let labelW = context.resolve(todayLabel).measure(in: size).width
-                    let cx = CGFloat(InstrumentMath.normalizedDayX(day: today, daysInMonth: daysInMonth)) * size.width
-                    let rawCenterX: CGFloat
-                    if daysInMonth <= 1 {
-                        rawCenterX = cx
-                    } else if today == 1 {
-                        rawCenterX = labelW * 0.5
-                    } else if today == daysInMonth {
-                        rawCenterX = size.width - labelW * 0.5
-                    } else {
-                        rawCenterX = cx
-                    }
-                    let maxCenter = max(1.5, size.width - 1.5)
-                    let dotCenterX = min(max(1.5, rawCenterX), maxCenter)
-                    context.fill(
-                        Path(CGRect(x: dotCenterX - 1.5, y: 10.5 - 1.5, width: 3, height: 3)),
-                        with: .color(theme.accent)
-                    )
-                }
-            }
-            .frame(height: 12)
-        }
-    }
-}
-
-fileprivate func sampleRidgeCrestNormY(outerPoints: [Point2D], at nx: Double) -> Double {
-    guard outerPoints.count >= 2 else { return 0 }
-    if nx <= outerPoints[0].x { return outerPoints[0].y }
-    if nx >= outerPoints[outerPoints.count - 1].x { return outerPoints[outerPoints.count - 1].y }
-    var lo = 0
-    var hi = outerPoints.count - 1
-    while hi - lo > 1 {
-        let mid = (lo + hi) >> 1
-        if outerPoints[mid].x <= nx { lo = mid } else { hi = mid }
-    }
-    let p0 = outerPoints[lo]
-    let p1 = outerPoints[hi]
-    let dx = p1.x - p0.x
-    guard dx > 1e-9 else { return p0.y }
-    let t = (nx - p0.x) / dx
-    return p0.y + (p1.y - p0.y) * t
-}
-
-/// Static hover- & focus-independent topographic terrain (AVG rule, clipped scanlines,
-/// stipple cloud, 8 isolines, baseline). Pre-rendered once into TelemetryArtworkCache.
-private struct StaticTopographicTerrainCanvas: View, Equatable {
-    let ridge: TopographicRidgeResult
-    let avgValue: Double
-    let theme: AGYTheme
-
-    var body: some View {
+    private var staticPlotCanvas: some View {
         Canvas { context, size in
-            let topPad: CGFloat = 22
-            let baseY = size.height - 1
-            let usableH = max(20, baseY - topPad)
-
-            func toPt(_ p: Point2D) -> CGPoint {
-                CGPoint(x: CGFloat(p.x) * size.width, y: baseY - CGFloat(p.y) * usableH)
-            }
-
+            let topPad = kind.topPad, baseY = size.height - 1, usableH = max(20, baseY - topPad)
             let outerPoints = ridge.layers.first?.points ?? []
+            func toPt(_ p: Point2D) -> CGPoint { CGPoint(x: CGFloat(p.x) * size.width, y: baseY - CGFloat(p.y) * usableH) }
 
-            // 1. Dashed monthly average elevation rule + collision-free edge marginalia
+            if !kind.isCost {
+                var matrix = Path()
+                matrix.addDotGrid(in: CGRect(x: 0, y: topPad, width: size.width, height: max(0, baseY - topPad - 2)), spacing: 4.8, dotSize: 0.85)
+                context.fill(matrix, with: .color(theme.hairline.opacity(0.46)))
+            }
             if ridge.maxValue > 0 && avgValue > 0 {
-                let avgRuleColor = theme.isMultiColorSpectrum ? theme.accentQuaternary : theme.accentSecondary
-                let ratio = min(1.0, avgValue / ridge.maxValue)
-                let ay = baseY - CGFloat(ratio) * usableH
-                var dash = Path()
-                dash.move(to: CGPoint(x: 0, y: ay))
-                dash.addLine(to: CGPoint(x: size.width, y: ay))
-                context.stroke(
-                    dash,
-                    with: .color(avgRuleColor.opacity(theme.isDark ? 0.56 : 0.50)),
-                    style: StrokeStyle(lineWidth: 0.75, dash: [2.5, 3.5])
-                )
-                let leftEdgePeak = max(
-                    sampleRidgeCrestNormY(outerPoints: outerPoints, at: 0.0),
-                    sampleRidgeCrestNormY(outerPoints: outerPoints, at: 0.04)
-                )
-                let rightEdgePeak = max(
-                    sampleRidgeCrestNormY(outerPoints: outerPoints, at: 1.0),
-                    sampleRidgeCrestNormY(outerPoints: outerPoints, at: 0.96)
-                )
-                let leftClear = leftEdgePeak <= rightEdgePeak
-                let avgTag = Text("AVG")
-                    .font(.system(size: 6.5, weight: .medium, design: .monospaced))
-                    .foregroundColor(avgRuleColor.opacity(theme.isDark ? 0.90 : 0.84))
-                context.draw(
-                    avgTag,
-                    at: CGPoint(x: leftClear ? 2 : size.width - 2, y: ay - 5),
-                    anchor: leftClear ? .leading : .trailing
-                )
+                let avgCol = theme.isMultiColorSpectrum ? theme.accentQuaternary : theme.accentSecondary
+                let ay = baseY - CGFloat(min(1.0, avgValue / ridge.maxValue)) * usableH
+                context.strokeLine(CGPoint(x: 0, y: ay), CGPoint(x: size.width, y: ay), color: avgCol.opacity(theme.isDark ? 0.55 : 0.48), lineWidth: 0.75, dash: [2.5, 3.5])
+                let leftClear = max(sampleRidgeCrestNormY(outerPoints: outerPoints, at: 0), sampleRidgeCrestNormY(outerPoints: outerPoints, at: 0.04))
+                    <= max(sampleRidgeCrestNormY(outerPoints: outerPoints, at: 1), sampleRidgeCrestNormY(outerPoints: outerPoints, at: 0.96))
+                context.drawMono("AVG", size: 6.5, weight: .medium, color: avgCol.opacity(theme.isDark ? 0.90 : 0.84),
+                                 at: CGPoint(x: leftClear ? 2 : size.width - 2, y: max(6, ay - 5)), anchor: leftClear ? .leading : .trailing)
             }
-
-            // 2. Generative Topographic Body: Scanline Hatch + Stipple Particle Field + 8 Isolines
             if outerPoints.count >= 2 {
+                let mapped = outerPoints.map(toPt)
                 var silhouette = Path()
-                let firstPt = toPt(outerPoints[0])
-                silhouette.move(to: CGPoint(x: firstPt.x, y: baseY))
-                for pt in outerPoints { silhouette.addLine(to: toPt(pt)) }
-                silhouette.addLine(to: CGPoint(x: toPt(outerPoints[outerPoints.count - 1]).x, y: baseY))
-                silhouette.closeSubpath()
-
-                // 2a. Tonal depth wash: 4-color Google spectrum (Blue -> Red -> Yellow -> Green) or 2-color duotone
+                silhouette.addAreaUnderCurve(mapped, baseY: baseY)
                 let washStops: [Gradient.Stop] = theme.isMultiColorSpectrum
-                    ? [
-                        .init(color: theme.accent.opacity(theme.isDark ? 0.16 : 0.095), location: 0.0),
-                        .init(color: theme.accentSecondary.opacity(theme.isDark ? 0.12 : 0.075), location: 0.36),
-                        .init(color: theme.accentTertiary.opacity(theme.isDark ? 0.11 : 0.07), location: 0.68),
-                        .init(color: theme.accentQuaternary.opacity(theme.isDark ? 0.08 : 0.05), location: 1.0),
-                    ]
-                    : [
-                        .init(color: theme.accent.opacity(theme.isDark ? 0.15 : 0.09), location: 0.0),
-                        .init(color: theme.accentSecondary.opacity(theme.isDark ? 0.10 : 0.065), location: 0.56),
-                        .init(color: theme.accentSecondary.opacity(0.012), location: 1.0),
-                    ]
-                context.fill(
-                    silhouette,
-                    with: .linearGradient(
-                        Gradient(stops: washStops),
-                        startPoint: CGPoint(x: 0, y: topPad),
-                        endPoint: CGPoint(x: 0, y: baseY)
-                    )
-                )
+                    ? [.init(color: theme.accent.opacity(theme.isDark ? 0.16 : 0.095), location: 0), .init(color: theme.accentSecondary.opacity(theme.isDark ? 0.12 : 0.075), location: 0.36),
+                       .init(color: theme.accentTertiary.opacity(theme.isDark ? 0.11 : 0.07), location: 0.68), .init(color: theme.accentQuaternary.opacity(theme.isDark ? 0.08 : 0.05), location: 1)]
+                    : [.init(color: theme.accent.opacity(theme.isDark ? 0.15 : 0.09), location: 0), .init(color: theme.accentSecondary.opacity(theme.isDark ? 0.10 : 0.065), location: 0.56),
+                       .init(color: theme.accentSecondary.opacity(0.012), location: 1)]
+                context.fill(silhouette, with: .linearGradient(Gradient(stops: washStops), startPoint: CGPoint(x: 0, y: topPad), endPoint: CGPoint(x: 0, y: baseY)))
 
-                // 2b. Horizontal plotter scanline relief clipped to silhouette (4 elevation bands)
-                context.drawLayer { layer in
-                    layer.clip(to: silhouette)
-                    let scanStep: CGFloat = 3.6
-                    let segLen: CGFloat = 5.5
-                    let gapLen: CGFloat = 3.2
-                    var bands = [Path(), Path(), Path(), Path()]
-                    var sy = topPad + 1
-                    var rowIdx = 0
-                    while sy < baseY - 2 {
-                        let elevFrac = Double(max(0, min(1, (baseY - sy) / usableH)))
-                        let bandIdx = min(3, max(0, Int(elevFrac * 4.0)))
-                        let phaseOffset = CGFloat((rowIdx * 3) % 7) * 1.1
-                        var x = -phaseOffset
-                        while x < size.width {
-                            let x0 = max(0, x)
-                            let x1 = min(size.width, x + segLen)
-                            if x1 > x0 {
-                                bands[bandIdx].move(to: CGPoint(x: x0, y: sy))
-                                bands[bandIdx].addLine(to: CGPoint(x: x1, y: sy))
-                            }
-                            x += segLen + gapLen
-                        }
-                        sy += scanStep
-                        rowIdx += 1
-                    }
-                    let bandColors: [Color] = theme.isMultiColorSpectrum
-                        ? [
-                            theme.accentQuaternary.opacity(theme.isDark ? 0.22 : 0.16), // Green valleys
-                            theme.accentTertiary.opacity(theme.isDark ? 0.24 : 0.18),   // Yellow lower-mid
-                            theme.accentSecondary.opacity(theme.isDark ? 0.22 : 0.16),  // Red upper-mid
-                            theme.accent.opacity(theme.isDark ? 0.26 : 0.18),           // Blue summit
-                        ]
-                        : [
-                            theme.accentSecondary.opacity(theme.isDark ? 0.14 : 0.11),
-                            theme.accentSecondary.opacity(theme.isDark ? 0.19 : 0.15),
-                            theme.inkPrimary.opacity(0.098),
-                            theme.accent.opacity(theme.isDark ? 0.22 : 0.16),
-                        ]
-                    for idx in 0..<4 where !bands[idx].isEmpty {
-                        layer.stroke(
-                            bands[idx],
-                            with: .color(bandColors[idx]),
-                            lineWidth: 0.65
-                        )
-                    }
-                }
+                if kind.isCost { drawCostStipple(in: context, size: size, silhouette: silhouette, outerPoints: outerPoints, topPad: topPad, baseY: baseY, usableH: usableH) }
+                else { drawTokenStipple(in: context, size: size, outerPoints: outerPoints, topPad: topPad, baseY: baseY, usableH: usableH) }
 
-                // 2c. Deterministic organic stipple particle cloud along ridge crest (batched Paths)
-                let stepX: CGFloat = 2.3
-                let stepY: CGFloat = 2.3
-                let cols = Int(ceil(size.width / stepX))
-                let rows = Int((baseY - topPad + 4) / stepY)
-                var peakDots = Path()
-                var denseDots = Path()
-                var midLowDots = Path()
-                var valleyDots = Path()
-
-                for ix in 0...cols {
-                    let px = CGFloat(ix) * stepX
-                    let nx = Double(px / max(1, size.width))
-                    let crestNorm = sampleRidgeCrestNormY(outerPoints: outerPoints, at: nx)
-                    guard crestNorm > 0.025 else { continue }
-                    let crestY = baseY - CGFloat(crestNorm) * usableH
-
-                    let minRow = max(0, Int((crestY - topPad - 3) / stepY))
-                    let maxRow = min(rows, Int((baseY - topPad) / stepY))
-                    for iy in minRow...maxRow {
-                        let basePy = topPad + CGFloat(iy) * stepY
-                        let h = Self.deterministicHash(ix, iy)
-                        let jx = (Double(h & 0xFF) / 255.0 - 0.5) * Double(stepX) * 0.92
-                        let jy = (Double((h >> 8) & 0xFF) / 255.0 - 0.5) * Double(stepY) * 0.92
-                        let gx = px + CGFloat(jx)
-                        let gy = basePy + CGFloat(jy)
-                        let dotSize: CGFloat = ((h >> 26) & 1 == 0) ? 1.0 : 1.3
-                        guard gx >= 0, gx + dotSize <= size.width, gy <= baseY - 1 else { continue }
-
-                        let distBelow = gy - crestY
-                        let prob: Double
-                        if distBelow < 0 {
-                            let above = Double(-distBelow)
-                            prob = crestNorm > 0.35 ? max(0, (1.0 - above / 3.4) * 0.34 * crestNorm) : 0
-                        } else {
-                            let d = Double(distBelow)
-                            let band = exp(-d / (17.0 + 20.0 * crestNorm))
-                            prob = min(0.90, band * (0.40 + 0.56 * crestNorm))
-                        }
-
-                        let roll = Double((h >> 16) & 0x3FF) / 1023.0
-                        if roll < prob {
-                            let rect = CGRect(x: gx, y: gy, width: dotSize, height: dotSize)
-                            if theme.isMultiColorSpectrum {
-                                let elev = Double(max(0, min(1, (baseY - gy) / usableH)))
-                                if elev >= 0.72 {
-                                    peakDots.addRect(rect)      // Blue summit
-                                } else if elev >= 0.48 {
-                                    denseDots.addRect(rect)     // Red upper ridge
-                                } else if elev >= 0.24 {
-                                    midLowDots.addRect(rect)    // Yellow slope
-                                } else {
-                                    valleyDots.addRect(rect)    // Green valley
-                                }
-                            } else {
-                                if distBelow >= -2 && distBelow < 10 && crestNorm >= 0.70 {
-                                    peakDots.addRect(rect)
-                                } else if distBelow >= 0 && distBelow < 13 {
-                                    denseDots.addRect(rect)
-                                } else {
-                                    valleyDots.addRect(rect)
-                                }
-                            }
-                        }
-                    }
-                }
-
-                if !valleyDots.isEmpty {
-                    let c = theme.isMultiColorSpectrum ? theme.accentQuaternary : theme.accentSecondary
-                    context.fill(
-                        valleyDots,
-                        with: .color(c.opacity(theme.isDark ? 0.56 : 0.48))
-                    )
-                }
-                if !midLowDots.isEmpty {
-                    context.fill(
-                        midLowDots,
-                        with: .color(theme.accentTertiary.opacity(theme.isDark ? 0.64 : 0.56))
-                    )
-                }
-                if !denseDots.isEmpty {
-                    let c = theme.isMultiColorSpectrum ? theme.accentSecondary : theme.inkPrimary
-                    context.fill(
-                        denseDots,
-                        with: .color(c.opacity(theme.isDark ? 0.68 : 0.60))
-                    )
-                }
-                if !peakDots.isEmpty {
-                    context.fill(
-                        peakDots,
-                        with: .color(theme.accent.opacity(theme.isDark ? 0.88 : 0.80))
-                    )
-                }
-
-                // 2d. 7 silky internal elevation isolines (Green -> Yellow -> Red -> Blue on Google; Color 2 -> Color 1 on duotone)
-                for layer in ridge.layers.dropFirst().reversed() {
-                    guard layer.points.count >= 2 else { continue }
+                let isoLayers = kind.isCost ? Array(ridge.layers.dropFirst().reversed()) : Array(ridge.layers.dropFirst().prefix(3).reversed())
+                for layer in isoLayers where layer.points.count >= 2 {
                     var iso = Path()
-                    iso.move(to: toPt(layer.points[0]))
-                    for pt in layer.points.dropFirst() { iso.addLine(to: toPt(pt)) }
-                    let isoColor: Color
-                    if theme.isMultiColorSpectrum {
-                        let base = theme.elevationColor(normalized: layer.factor)
-                        let alpha = (theme.isDark ? 0.44 : 0.40) + 0.30 * layer.factor
-                        isoColor = base.opacity(alpha)
-                    } else if layer.factor < 0.72 {
-                        let norm = max(0, min(1, layer.factor / 0.72))
-                        let alpha = 0.28 + 0.26 * norm
-                        isoColor = theme.accentSecondary.opacity(alpha)
-                    } else {
-                        let alpha = (theme.isDark ? 0.34 : 0.28) + 0.24 * layer.factor
-                        isoColor = theme.accent.opacity(alpha)
-                    }
-                    context.stroke(iso, with: .color(isoColor), lineWidth: 0.70)
+                    iso.addPolyline(layer.points.map(toPt))
+                    let col: Color = theme.isMultiColorSpectrum
+                        ? theme.elevationColor(normalized: layer.factor).opacity(kind.isCost ? ((theme.isDark ? 0.44 : 0.40) + 0.30 * layer.factor) : (theme.isDark ? 0.62 : 0.56))
+                        : (layer.factor < 0.72 ? theme.accentSecondary.opacity(0.29 + 0.25 * max(0, min(1, layer.factor / 0.72)))
+                           : theme.accent.opacity(kind.isCost ? ((theme.isDark ? 0.34 : 0.28) + 0.24 * layer.factor) : (theme.isDark ? 0.50 : 0.42)))
+                    context.stroke(iso, with: .color(col), lineWidth: kind.isCost ? 0.70 : 0.68)
                 }
 
-                // 2e. Primary ridge silhouette line (+ Color 1 peak crest glow & vertical shift)
-                var crestPath = Path()
-                crestPath.move(to: firstPt)
-                for pt in outerPoints.dropFirst() { crestPath.addLine(to: toPt(pt)) }
-
-                context.stroke(
-                    crestPath,
-                    with: .linearGradient(
-                        Gradient(stops: [
-                            .init(color: theme.accent.opacity(theme.isDark ? 0.28 : 0.14), location: 0.0),
-                            .init(color: theme.accent.opacity(0.0), location: 0.65),
-                        ]),
-                        startPoint: CGPoint(x: 0, y: topPad),
-                        endPoint: CGPoint(x: 0, y: baseY)
-                    ),
-                    lineWidth: theme.isDark ? 4.5 : 3.0
-                )
-                if theme.isDark {
-                    context.stroke(crestPath, with: .color(theme.inkPrimary.opacity(0.22)), lineWidth: 2.0)
-                }
+                var crest = Path()
+                crest.addPolyline(mapped)
+                context.stroke(crest, with: .linearGradient(Gradient(stops: [.init(color: theme.accent.opacity(theme.isDark ? 0.26 : 0.13), location: 0), .init(color: theme.accent.opacity(0), location: 0.64)]),
+                                                            startPoint: CGPoint(x: 0, y: topPad), endPoint: CGPoint(x: 0, y: baseY)),
+                               lineWidth: theme.isDark ? (kind.isCost ? 4.5 : 3.8) : (kind.isCost ? 3.0 : 2.6))
+                if theme.isDark { context.stroke(crest, with: .color(theme.inkPrimary.opacity(0.21)), lineWidth: kind.isCost ? 2.0 : 1.8) }
                 let crestStops: [Gradient.Stop] = theme.isMultiColorSpectrum
-                    ? [
-                        .init(color: theme.accent, location: 0.0),
-                        .init(color: theme.accentSecondary, location: 0.40),
-                        .init(color: theme.accentTertiary, location: 0.72),
-                        .init(color: theme.accentQuaternary, location: 1.0),
-                    ]
-                    : [
-                        .init(color: theme.accent, location: 0.0),
-                        .init(color: theme.inkPrimary.opacity(0.90), location: 0.58),
-                        .init(color: theme.accentSecondary.opacity(0.82), location: 1.0),
-                    ]
-                context.stroke(
-                    crestPath,
-                    with: .linearGradient(
-                        Gradient(stops: crestStops),
-                        startPoint: CGPoint(x: 0, y: topPad),
-                        endPoint: CGPoint(x: 0, y: baseY)
-                    ),
-                    lineWidth: 1.15
-                )
+                    ? [.init(color: theme.accent, location: 0), .init(color: theme.accentSecondary, location: 0.40),
+                       .init(color: theme.accentTertiary, location: 0.72), .init(color: theme.accentQuaternary, location: 1)]
+                    : [.init(color: theme.accent, location: 0), .init(color: theme.inkPrimary.opacity(0.88), location: 0.57),
+                       .init(color: theme.accentSecondary.opacity(0.81), location: 1)]
+                context.stroke(crest, with: .linearGradient(Gradient(stops: crestStops), startPoint: CGPoint(x: 0, y: topPad), endPoint: CGPoint(x: 0, y: baseY)),
+                               lineWidth: kind.isCost ? 1.15 : 1.05)
             }
-
-            // 3. Crisp calibrated baseline
-            context.fill(
-                Path(CGRect(x: 0, y: baseY, width: size.width, height: 0.85)),
-                with: .color(theme.hairlineStrong)
-            )
+            context.fillRect(CGRect(x: 0, y: baseY, width: size.width, height: 0.85), color: theme.hairlineStrong)
         }
     }
 
-    private static func deterministicHash(_ x: Int, _ y: Int) -> UInt32 {
-        var h = UInt32(truncatingIfNeeded: x &* 374761393 &+ y &* 668265263)
-        h = (h ^ (h >> 13)) &* 1274126177
-        return h ^ (h >> 16)
-    }
-}
-
-/// Lightweight 4-spline isolated model sub-terrain overlay mounted only during Borehole focus.
-private struct FocusedTopographicSubTerrainCanvas: View {
-    let ridge: TopographicRidgeResult
-    let focusedRidge: TopographicRidgeResult
-    let theme: AGYTheme
-
-    var body: some View {
-        Canvas { context, size in
-            let topPad: CGFloat = 22
-            let baseY = size.height - 1
-            let usableH = max(20, baseY - topPad)
-
-            guard ridge.maxValue > 0,
-                  focusedRidge.maxValue > 0,
-                  let fOuter = focusedRidge.layers.first,
-                  fOuter.points.count >= 2 else { return }
-
-            let scale = min(1.0, focusedRidge.maxValue / ridge.maxValue)
-            func toFocusedPt(_ p: Point2D) -> CGPoint {
-                CGPoint(x: CGFloat(p.x) * size.width, y: baseY - CGFloat(p.y * scale) * usableH)
+    private func drawCostStipple(in context: GraphicsContext, size: CGSize, silhouette: Path, outerPoints: [Point2D], topPad: CGFloat, baseY: CGFloat, usableH: CGFloat) {
+        context.drawLayer { layer in
+            layer.clip(to: silhouette)
+            var bands = [Path(), Path(), Path(), Path()], sy = topPad + 1, rowIdx = 0
+            while sy < baseY - 2 {
+                let bi = min(3, max(0, Int(Double(max(0, min(1, (baseY - sy) / usableH))) * 4.0)))
+                var x = -CGFloat((rowIdx * 3) % 7) * 1.1
+                while x < size.width {
+                    let x0 = max(0, x), x1 = min(size.width, x + 5.5)
+                    if x1 > x0 { bands[bi].addSegment(CGPoint(x: x0, y: sy), CGPoint(x: x1, y: sy)) }
+                    x += 8.7
+                }
+                sy += 3.6
+                rowIdx += 1
             }
-
-            var fArea = Path()
-            let fp0 = toFocusedPt(fOuter.points[0])
-            fArea.move(to: CGPoint(x: fp0.x, y: baseY))
-            for pt in fOuter.points { fArea.addLine(to: toFocusedPt(pt)) }
-            fArea.addLine(to: CGPoint(x: toFocusedPt(fOuter.points[fOuter.points.count - 1]).x, y: baseY))
-            fArea.closeSubpath()
-
-            context.fill(
-                fArea,
-                with: .linearGradient(
-                    Gradient(colors: [
-                        theme.accent.opacity(theme.isDark ? 0.30 : 0.22),
-                        theme.accent.opacity(0.03),
-                    ]),
-                    startPoint: CGPoint(x: 0, y: topPad),
-                    endPoint: CGPoint(x: 0, y: baseY)
-                )
-            )
-
-            for sub in focusedRidge.layers.dropFirst() {
-                guard sub.points.count >= 2 else { continue }
-                var subPath = Path()
-                subPath.move(to: toFocusedPt(sub.points[0]))
-                for pt in sub.points.dropFirst() { subPath.addLine(to: toFocusedPt(pt)) }
-                context.stroke(subPath, with: .color(theme.accent.opacity(0.35 * sub.factor)), lineWidth: 0.7)
-            }
-
-            var fCrest = Path()
-            fCrest.move(to: fp0)
-            for pt in fOuter.points.dropFirst() { fCrest.addLine(to: toFocusedPt(pt)) }
-            if theme.isDark {
-                context.stroke(fCrest, with: .color(theme.accent.opacity(0.32)), lineWidth: 3.8)
-            }
-            context.stroke(fCrest, with: .color(theme.accent), lineWidth: 1.4)
+            let colors: [Color] = theme.isMultiColorSpectrum
+                ? [theme.accentQuaternary.opacity(theme.isDark ? 0.22 : 0.16), theme.accentTertiary.opacity(theme.isDark ? 0.24 : 0.18),
+                   theme.accentSecondary.opacity(theme.isDark ? 0.22 : 0.16), theme.accent.opacity(theme.isDark ? 0.26 : 0.18)]
+                : [theme.accentSecondary.opacity(theme.isDark ? 0.14 : 0.11), theme.accentSecondary.opacity(theme.isDark ? 0.19 : 0.15),
+                   theme.inkPrimary.opacity(0.098), theme.accent.opacity(theme.isDark ? 0.22 : 0.16)]
+            for i in 0..<4 { layer.strokeIfNonEmpty(bands[i], color: colors[i], lineWidth: 0.65) }
         }
-    }
-}
-
-/// Lightweight overlay for sky survey calibration crosses, idle Peak Target Lock HUD,
-/// and 60Hz interactive hover crosshair.
-private struct TopographicOverlayCanvas: View {
-    let ridge: TopographicRidgeResult
-    let daysInMonth: Int
-    let hoveredDay: Int?
-    let hoveredCost: Double
-    let isRecessed: Bool
-    let theme: AGYTheme
-
-    var body: some View {
-        Canvas { context, size in
-            let bleedX: CGFloat = 9
-            let plotW = max(1, size.width - 2 * bleedX)
-            let plotMinX = bleedX
-            let plotMaxX = bleedX + plotW
-            let topPad: CGFloat = 22
-            let baseY = size.height - 1
-            let usableH = max(20, baseY - topPad)
-            let outerPoints = ridge.layers.first?.points ?? []
-
-            func toPt(_ p: Point2D) -> CGPoint {
-                CGPoint(x: bleedX + CGFloat(p.x) * plotW, y: baseY - CGFloat(p.y) * usableH)
-            }
-
-            // Pre-compute peak HUD exclusion rect so sky calibration `+` never collides with callout text
-            let peakLabelRect: CGRect? = {
-                guard hoveredDay == nil, !isRecessed,
-                      let pIdx = ridge.peakIndex, pIdx < ridge.dayAnchors.count else { return nil }
-                let anchor = ridge.dayAnchors[pIdx]
-                let peakPt = toPt(anchor)
-                let labelRight = anchor.x < 0.62
-                let elbowX = peakPt.x + (labelRight ? 18 : -18)
-                let elbowY = max(11, peakPt.y - 6)
-                let textX = labelRight
-                    ? min(plotMaxX - 2, max(plotMinX + 2, elbowX + 10))
-                    : max(plotMinX + 2, min(plotMaxX - 2, elbowX - 10))
-                let boxW: CGFloat = 94
-                let rawMinX = labelRight ? (textX - 6) : (textX - boxW)
-                let clampedMinX = max(plotMinX + 2, min(plotMaxX - 2, rawMinX))
-                let clampedMaxX = min(plotMaxX - 2, max(clampedMinX, rawMinX + boxW + 8))
-                return CGRect(x: clampedMinX, y: elbowY - 12, width: clampedMaxX - clampedMinX, height: 32)
-            }()
-
-            // 1. Batched coordinate-anchored survey `+` calibration crosses in clear sky above the ridge
-            var skyCrosses = Path()
-            let gridDays = daysInMonth >= 7 ? Array(stride(from: 5, through: daysInMonth - 2, by: 5)) : []
-            let gridElevs: [Double] = [0.34, 0.67, 0.96]
-            for d in gridDays {
-                let nx = InstrumentMath.normalizedDayX(day: d, daysInMonth: daysInMonth)
-                let crestY = baseY - CGFloat(sampleRidgeCrestNormY(outerPoints: outerPoints, at: nx)) * usableH
-                let mx = bleedX + CGFloat(nx) * plotW
-                for elev in gridElevs {
-                    let my = baseY - CGFloat(elev) * usableH
-                    guard my < crestY - 13 else { continue }
-                    if let excl = peakLabelRect, excl.contains(CGPoint(x: mx, y: my)) { continue }
-                    skyCrosses.move(to: CGPoint(x: mx - 2.2, y: my))
-                    skyCrosses.addLine(to: CGPoint(x: mx + 2.2, y: my))
-                    skyCrosses.move(to: CGPoint(x: mx, y: my - 2.2))
-                    skyCrosses.addLine(to: CGPoint(x: mx, y: my + 2.2))
-                }
-            }
-            if !skyCrosses.isEmpty {
-                context.stroke(skyCrosses, with: .color(theme.accentSecondary.opacity(theme.isDark ? 0.44 : 0.36)), lineWidth: 0.75)
-            }
-
-            // 2. Peak Target Lock HUD (1% Cobalt Accent + Fred micro-coordinates)
-            if hoveredDay == nil,
-               !isRecessed,
-               let pIdx = ridge.peakIndex,
-               pIdx < ridge.dayAnchors.count {
-                let anchor = ridge.dayAnchors[pIdx]
-                let peakPt = toPt(anchor)
-
-                if theme.isDark {
-                    context.fill(
-                        Path(ellipseIn: CGRect(x: peakPt.x - 8, y: peakPt.y - 8, width: 16, height: 16)),
-                        with: .color(theme.accent.opacity(0.18))
-                    )
-                }
-
-                var stem = Path()
-                stem.move(to: CGPoint(x: peakPt.x, y: peakPt.y + 6.5))
-                stem.addLine(to: CGPoint(x: peakPt.x, y: baseY))
-                context.stroke(
-                    stem,
-                    with: .color(theme.accent.opacity(0.32)),
-                    style: StrokeStyle(lineWidth: 0.75, dash: [2, 2.5])
-                )
-
-                drawHUDReticle(in: &context, center: peakPt, radius: 6.5, color: theme.accent.opacity(0.9))
-                context.fill(
-                    Path(CGRect(x: peakPt.x - 1.75, y: peakPt.y - 1.75, width: 3.5, height: 3.5)),
-                    with: .color(theme.accent)
-                )
-
-                let labelRight = anchor.x < 0.62
-                let elbowX = peakPt.x + (labelRight ? 18 : -18)
-                let elbowY = max(11, peakPt.y - 6)
-                var leader = Path()
-                leader.move(to: CGPoint(x: peakPt.x + (labelRight ? 7.5 : -7.5), y: peakPt.y))
-                leader.addLine(to: CGPoint(x: elbowX, y: elbowY))
-                leader.addLine(to: CGPoint(x: elbowX + (labelRight ? 7 : -7), y: elbowY))
-                context.stroke(leader, with: .color(theme.accent.opacity(0.75)), lineWidth: 0.75)
-
-                let textX = labelRight
-                    ? min(plotMaxX - 2, max(plotMinX + 2, elbowX + 10))
-                    : max(plotMinX + 2, min(plotMaxX - 2, elbowX - 10))
-                let align: UnitPoint = labelRight ? .leading : .trailing
-
-                let line1 = Text(String(format: "PK.%02d  %@", pIdx + 1, formatCost(ridge.peakValue)))
-                    .font(.system(size: 8, weight: .semibold, design: .monospaced))
-                    .foregroundColor(theme.accent)
-                let line2 = Text(String(format: "X%.2f  Y%.2f", anchor.x, anchor.y))
-                    .font(.system(size: 6.8, weight: .regular, design: .monospaced))
-                    .foregroundColor(theme.inkMuted)
-
-                context.draw(line1, at: CGPoint(x: textX, y: elbowY - 1), anchor: align)
-                context.draw(line2, at: CGPoint(x: textX, y: elbowY + 8.5), anchor: align)
-            }
-
-            // 3. Interactive Hover Crosshair + Magnetic Vertex Reticle Lock
-            if let day = hoveredDay, day >= 1, day <= ridge.dayAnchors.count {
-                let anchor = ridge.dayAnchors[day - 1]
-                let pt = toPt(anchor)
-
-                var vline = Path()
-                vline.move(to: CGPoint(x: pt.x, y: 0))
-                vline.addLine(to: CGPoint(x: pt.x, y: baseY))
-                context.stroke(vline, with: .color(theme.accent.opacity(0.55)), lineWidth: 0.75)
-
-                var hline = Path()
-                hline.move(to: CGPoint(x: plotMinX, y: pt.y))
-                hline.addLine(to: CGPoint(x: plotMaxX, y: pt.y))
-                context.stroke(
-                    hline,
-                    with: .color(theme.accent.opacity(0.36)),
-                    style: StrokeStyle(lineWidth: 0.75, dash: [2, 2.5])
-                )
-
-                var stem = Path()
-                stem.move(to: CGPoint(x: pt.x, y: pt.y))
-                stem.addLine(to: CGPoint(x: pt.x, y: baseY))
-                context.stroke(stem, with: .color(theme.accent), lineWidth: 1.25)
-
-                drawHUDReticle(in: &context, center: pt, radius: 6.5, color: theme.accent)
-                context.fill(
-                    Path(CGRect(x: pt.x - 2, y: pt.y - 2, width: 4, height: 4)),
-                    with: .color(theme.accent)
-                )
-
-                let hudLine1 = Text(String(format: "D%02d  %@", day, formatCostTabular(hoveredCost)))
-                    .font(.system(size: 8, weight: .semibold, design: .monospaced))
-                    .foregroundColor(theme.accent)
-                let hudLine2 = Text(String(format: "X%.2f  Y%.2f", anchor.x, anchor.y))
-                    .font(.system(size: 6.8, weight: .regular, design: .monospaced))
-                    .foregroundColor(theme.inkSecondary)
-
-                let resolved1 = context.resolve(hudLine1)
-                let resolved2 = context.resolve(hudLine2)
-                let hudW = max(resolved1.measure(in: size).width, resolved2.measure(in: size).width)
-
-                let labelRight = anchor.x < 0.62
-                let rawTagX = pt.x + (labelRight ? 11 : -11)
-                let tagX: CGFloat
-                if labelRight {
-                    let maxStart = max(plotMinX + 2, plotMaxX - 2 - hudW)
-                    tagX = min(maxStart, max(plotMinX + 2, rawTagX))
+        let step: CGFloat = 2.3, cols = Int(ceil(size.width / step)), rows = Int((baseY - topPad + 4) / step)
+        var peak = Path(), dense = Path(), midLow = Path(), valley = Path()
+        for ix in 0...cols {
+            let px = CGFloat(ix) * step, crestNorm = sampleRidgeCrestNormY(outerPoints: outerPoints, at: Double(px / max(1, size.width)))
+            guard crestNorm > 0.025 else { continue }
+            let crestY = baseY - CGFloat(crestNorm) * usableH
+            let r0 = max(0, Int((crestY - topPad - 3) / step)), r1 = min(rows, Int((baseY - topPad) / step))
+            guard r0 <= r1 else { continue }
+            for iy in r0...r1 {
+                let h = stippleHash(ix, iy)
+                let gx = px + CGFloat((Double(h & 0xFF) / 255.0 - 0.5) * Double(step) * 0.92)
+                let gy = topPad + CGFloat(iy) * step + CGFloat((Double((h >> 8) & 0xFF) / 255.0 - 0.5) * Double(step) * 0.92)
+                let sz: CGFloat = ((h >> 26) & 1 == 0) ? 1.0 : 1.3
+                guard gx >= 0, gx + sz <= size.width, gy <= baseY - 1 else { continue }
+                let dist = gy - crestY
+                let prob = dist < 0 ? (crestNorm > 0.35 ? max(0, (1.0 - Double(-dist) / 3.4) * 0.34 * crestNorm) : 0)
+                    : min(0.90, exp(-Double(dist) / (17.0 + 20.0 * crestNorm)) * (0.40 + 0.56 * crestNorm))
+                guard Double((h >> 16) & 0x3FF) / 1023.0 < prob else { continue }
+                let r = CGRect(x: gx, y: gy, width: sz, height: sz)
+                if theme.isMultiColorSpectrum {
+                    let elev = Double(max(0, min(1, (baseY - gy) / usableH)))
+                    if elev >= 0.72 { peak.addRect(r) } else if elev >= 0.48 { dense.addRect(r) } else if elev >= 0.24 { midLow.addRect(r) } else { valley.addRect(r) }
                 } else {
-                    let minEnd = min(plotMaxX - 2, plotMinX + 2 + hudW)
-                    tagX = max(minEnd, min(plotMaxX - 2, rawTagX))
+                    if dist >= -2 && dist < 10 && crestNorm >= 0.70 { peak.addRect(r) } else if dist >= 0 && dist < 13 { dense.addRect(r) } else { valley.addRect(r) }
                 }
-                let tagY = max(12, min(baseY - 18, pt.y - 7))
-                let align: UnitPoint = labelRight ? .leading : .trailing
-
-                context.draw(resolved1, at: CGPoint(x: tagX, y: tagY), anchor: align)
-                context.draw(resolved2, at: CGPoint(x: tagX, y: tagY + 9), anchor: align)
             }
+        }
+        context.fillIfNonEmpty(valley, color: (theme.isMultiColorSpectrum ? theme.accentQuaternary : theme.accentSecondary).opacity(theme.isDark ? 0.56 : 0.48))
+        context.fillIfNonEmpty(midLow, color: theme.accentTertiary.opacity(theme.isDark ? 0.64 : 0.56))
+        context.fillIfNonEmpty(dense, color: (theme.isMultiColorSpectrum ? theme.accentSecondary : theme.inkPrimary).opacity(theme.isDark ? 0.68 : 0.60))
+        context.fillIfNonEmpty(peak, color: theme.accent.opacity(theme.isDark ? 0.88 : 0.80))
+    }
+
+    private func drawTokenStipple(in context: GraphicsContext, size: CGSize, outerPoints: [Point2D], topPad: CGFloat, baseY: CGFloat, usableH: CGFloat) {
+        let cell: CGFloat = 2.5, cols = max(1, Int((size.width / cell).rounded())), stepX = size.width / CGFloat(cols), rows = Int((baseY - topPad + 2) / cell)
+        var low = Path(), midLow = Path(), mid = Path(), peak = Path()
+        for ix in 0..<cols {
+            let px = (CGFloat(ix) + 0.5) * stepX, crestNorm = sampleRidgeCrestNormY(outerPoints: outerPoints, at: Double(px / max(1, size.width)))
+            guard crestNorm > 0.02 else { continue }
+            let crestY = baseY - CGFloat(crestNorm) * usableH, localSpan = max(1.0, baseY - crestY)
+            let r0 = max(0, Int((crestY - topPad - 1.5) / cell)), r1 = min(rows, Int((baseY - topPad - 1.0) / cell))
+            guard r0 <= r1 else { continue }
+            for iy in r0...r1 {
+                let py = topPad + CGFloat(iy) * cell
+                guard py >= crestY - 0.6, py <= baseY - 1.0 else { continue }
+                let elev = Double((baseY - py) / usableH), relH = min(1.0, max(0.0, Double((baseY - py) / localSpan))), h = stippleHash(ix, iy, 53)
+                let th = 0.64 * bayer4x4Matrix[((iy & 3) << 2) | (ix & 3)] + 0.36 * (Double(h & 0x3FF) / 1023.0)
+                let boost = exp(-max(0.0, Double(py - crestY)) / (14.0 + 16.0 * crestNorm))
+                guard th < min(0.92, 0.14 + 0.34 * relH + 0.44 * boost * (0.45 + 0.55 * crestNorm)) else { continue }
+                let dx = px + (CGFloat((h >> 10) & 0x3F) / 63.0 - 0.5) * 0.52, dy = py + (CGFloat((h >> 16) & 0x3F) / 63.0 - 0.5) * 0.52
+                guard dx >= 0.6, dx <= size.width - 0.6, dy <= baseY - 1.0 else { continue }
+                if elev >= 0.78 {
+                    if (iy & 1) == 0 && ((h >> 22) & 3) == 0 { peak.addRect(CGRect(x: max(0, min(size.width - 2.5, dx - 1.2)), y: dy - 0.42, width: 2.5, height: 0.85)) }
+                    else { peak.addRect(.centered(at: CGPoint(x: dx, y: dy), size: ((h >> 24) & 1 == 0) ? 1.15 : 1.35)) }
+                } else if theme.isMultiColorSpectrum {
+                    let r = CGRect.centered(at: CGPoint(x: dx, y: dy), size: relH > 0.55 ? 1.15 : 0.95)
+                    if elev >= 0.52 { mid.addRect(r) } else if elev >= 0.26 { midLow.addRect(r) } else { low.addRect(r) }
+                } else if elev < 0.48 { low.addRect(.centered(at: CGPoint(x: dx, y: dy), size: relH > 0.52 ? 1.1 : (relH > 0.25 ? 0.95 : 0.85))) }
+                else if relH > 0.72 && (iy & 1) == 0 && ((h >> 22) & 3) == 0 { mid.addRect(CGRect(x: max(0, min(size.width - 2.2, dx - 1.1)), y: dy - 0.38, width: 2.2, height: 0.75)) }
+                else { mid.addRect(.centered(at: CGPoint(x: dx, y: dy), size: relH > 0.58 ? 1.18 : 1.02)) }
+            }
+        }
+        context.fillIfNonEmpty(low, color: (theme.isMultiColorSpectrum ? theme.accentQuaternary : theme.accentSecondary).opacity(theme.isDark ? 0.60 : 0.52))
+        context.fillIfNonEmpty(midLow, color: theme.accentTertiary.opacity(theme.isDark ? 0.68 : 0.58))
+        context.fillIfNonEmpty(mid, color: (theme.isMultiColorSpectrum ? theme.accentSecondary : theme.inkPrimary).opacity(theme.isDark ? 0.68 : 0.60))
+        if !peak.isEmpty {
+            if theme.isDark { context.stroke(peak, with: .color(theme.accent.opacity(0.24)), lineWidth: 2.2) }
+            context.fill(peak, with: .color(theme.accent.opacity(theme.isDark ? 0.96 : 0.92)))
         }
     }
 
-    private func drawHUDReticle(in context: inout GraphicsContext, center: CGPoint, radius: CGFloat, color: Color) {
-        let len: CGFloat = 3.2
-        let minX = center.x - radius, maxX = center.x + radius
-        let minY = center.y - radius, maxY = center.y + radius
-        var p = Path()
-        p.move(to: CGPoint(x: minX, y: minY + len)); p.addLine(to: CGPoint(x: minX, y: minY)); p.addLine(to: CGPoint(x: minX + len, y: minY))
-        p.move(to: CGPoint(x: maxX - len, y: minY)); p.addLine(to: CGPoint(x: maxX, y: minY)); p.addLine(to: CGPoint(x: maxX, y: minY + len))
-        p.move(to: CGPoint(x: minX, y: maxY - len)); p.addLine(to: CGPoint(x: minX, y: maxY)); p.addLine(to: CGPoint(x: minX + len, y: maxY))
-        p.move(to: CGPoint(x: maxX - len, y: maxY)); p.addLine(to: CGPoint(x: maxX, y: maxY)); p.addLine(to: CGPoint(x: maxX, y: maxY - len))
-        context.stroke(p, with: .color(color), lineWidth: 0.85)
+    private func focusedSubCanvas(_ fRidge: TopographicRidgeResult) -> some View {
+        Canvas { context, size in
+            let topPad = kind.topPad, baseY = size.height - 1, usableH = max(20, baseY - topPad)
+            guard ridge.maxValue > 0, (kind.isCost ? fRidge.maxValue > 0 : true), let fOuter = fRidge.layers.first, fOuter.points.count >= 2 else { return }
+            let scale = min(1.0, fRidge.maxValue / ridge.maxValue)
+            func toPt(_ p: Point2D) -> CGPoint { CGPoint(x: CGFloat(p.x) * size.width, y: baseY - CGFloat(p.y * scale) * usableH) }
+            let mapped = fOuter.points.map(toPt)
+            var area = Path()
+            area.addAreaUnderCurve(mapped, baseY: baseY)
+            context.fill(area, with: .linearGradient(Gradient(colors: [theme.accent.opacity(theme.isDark ? 0.28 : 0.20), theme.accent.opacity(0.028)]),
+                                                     startPoint: CGPoint(x: 0, y: topPad), endPoint: CGPoint(x: 0, y: baseY)))
+            if !kind.isCost {
+                var dots = Path()
+                let step: CGFloat = 3.2, cols = max(1, Int((size.width / step).rounded())), stepX = size.width / CGFloat(cols), rows = Int((baseY - topPad) / step)
+                for ix in 0..<cols {
+                    let px = (CGFloat(ix) + 0.5) * stepX, cNorm = sampleRidgeCrestNormY(outerPoints: fOuter.points, at: Double(px / max(1, size.width))) * scale
+                    guard cNorm > 0.015 else { continue }
+                    let cy = baseY - CGFloat(cNorm) * usableH, r0 = max(0, Int((cy - topPad) / step)), r1 = min(rows, Int((baseY - topPad - 1) / step))
+                    guard r0 <= r1 else { continue }
+                    for iy in r0...r1 {
+                        let py = topPad + CGFloat(iy) * step
+                        guard py >= cy else { continue }
+                        if bayer4x4Matrix[((iy & 3) << 2) | (ix & 3)] < 0.25 + 0.55 * Double((baseY - py) / max(1.0, baseY - cy)) {
+                            dots.addRect(.centered(at: CGPoint(x: px, y: py), size: 1.1))
+                        }
+                    }
+                }
+                context.fillIfNonEmpty(dots, color: theme.accent.opacity(theme.isDark ? 0.64 : 0.54))
+            }
+            for sub in fRidge.layers.dropFirst() where sub.points.count >= 2 {
+                var p = Path()
+                p.addPolyline(sub.points.map(toPt))
+                context.stroke(p, with: .color(theme.accent.opacity(0.34 * sub.factor)), lineWidth: kind.isCost ? 0.7 : 0.55)
+            }
+            var crest = Path()
+            crest.addPolyline(mapped)
+            if theme.isDark { context.stroke(crest, with: .color(theme.accent.opacity(0.31)), lineWidth: 3.7) }
+            context.stroke(crest, with: .color(theme.accent), lineWidth: kind.isCost ? 1.4 : 1.3)
+        }
+    }
+
+    private var overlayCanvas: some View {
+        Canvas { context, size in
+            let bleedX: CGFloat = 9, plotMinX = bleedX, plotW = max(1, size.width - 2 * bleedX), plotMaxX = plotMinX + plotW
+            let topPad = kind.topPad, baseY = size.height - 1, usableH = max(20, baseY - topPad), count = max(1, daysInMonth)
+            let outerPoints = ridge.layers.first?.points ?? []
+            func toPt(_ p: Point2D) -> CGPoint { CGPoint(x: plotMinX + CGFloat(p.x) * plotW, y: baseY - CGFloat(p.y) * usableH) }
+            func drawHUD(l1: String, l2: String, l2Col: Color, right: Bool, refX: CGFloat, refY: CGFloat, gap: CGFloat) {
+                let r1 = context.resolve(monoText(l1, 8, weight: .semibold, color: theme.accent)), r2 = context.resolve(monoText(l2, 6.8, color: l2Col))
+                let s1 = r1.measure(in: size), s2 = r2.measure(in: size), w = max(s1.width, s2.width)
+                let pad: CGFloat = kind.isCost ? 2 : 5, minX = plotMinX + pad, maxX = plotMaxX - pad
+                let tagX = right ? min(max(minX, maxX - w), max(minX, refX + gap)) : max(min(maxX, minX + w), min(maxX, refX - gap))
+                if !kind.isCost {
+                    let mw = w + 6, mx = min(max(plotMinX + 2, right ? (tagX - 3) : (tagX - mw + 3)), max(plotMinX + 2, plotMaxX - 2 - mw))
+                    context.fillRect(CGRect(x: mx, y: refY - s1.height * 0.5 - 1, width: mw, height: s1.height + s2.height + 3), color: theme.canvas.opacity(0.85))
+                }
+                let anc: UnitPoint = right ? .leading : .trailing
+                context.draw(r1, at: CGPoint(x: tagX, y: refY), anchor: anc)
+                context.draw(r2, at: CGPoint(x: tagX, y: refY + 8.8), anchor: anc)
+            }
+
+            if let day = hoveredDay, day >= 1, day <= count {
+                let idx = day - 1, val = idx < activeValues.count ? activeValues[idx] : 0
+                let anchor: Point2D
+                if !kind.isCost, let fRidge = focusedRidge, idx < fRidge.dayAnchors.count {
+                    let fa = fRidge.dayAnchors[idx]
+                    anchor = Point2D(x: fa.x, y: fa.y * (maxValue > 0 ? min(1.0, fRidge.maxValue / maxValue) : 0))
+                } else if idx < ridge.dayAnchors.count { anchor = ridge.dayAnchors[idx] }
+                else {
+                    let nx = InstrumentMath.normalizedDayX(day: day, daysInMonth: count)
+                    anchor = Point2D(x: nx, y: sampleRidgeCrestNormY(outerPoints: outerPoints, at: nx))
+                }
+                let pt = toPt(anchor)
+                context.strokeLine(CGPoint(x: pt.x, y: 0), CGPoint(x: pt.x, y: baseY), color: theme.accent.opacity(0.55), lineWidth: 0.75)
+                if kind.isCost || val > 0 {
+                    context.strokeLine(CGPoint(x: plotMinX, y: pt.y), CGPoint(x: plotMaxX, y: pt.y), color: theme.accent.opacity(0.36), lineWidth: 0.75, dash: [2, 2.5])
+                    context.strokeLine(pt, CGPoint(x: pt.x, y: baseY), color: theme.accent, lineWidth: 1.25)
+                    context.strokeReticle(at: pt, radius: kind.isCost ? 6.5 : 6.0, arm: 3.1, color: theme.accent, lineWidth: 0.85)
+                    context.fillRect(.centered(at: pt, size: 3.8), color: theme.accent)
+                }
+                let l1 = String(format: "D%02d  %@", day, kind.isCost ? formatCostTabular(val) : formatTokensShort(safeRoundedInt(val, min: 0)).uppercased())
+                let l2 = (!kind.isCost ? dayCacheHit[idx].map { String(format: "HIT %d%%  Y%.2f", $0, anchor.y) } : nil) ?? String(format: "X%.2f  Y%.2f", anchor.x, anchor.y)
+                drawHUD(l1: l1, l2: l2, l2Col: theme.inkSecondary, right: anchor.x < 0.62, refX: pt.x, refY: max(11, min(baseY - 18, pt.y - 7)), gap: 11)
+            } else if focusedModelId == nil, let pIdx = ridge.peakIndex, pIdx < ridge.dayAnchors.count, (kind.isCost || ridge.peakValue > 0) {
+                let a = ridge.dayAnchors[pIdx], pt = toPt(a), r: CGFloat = kind.isCost ? 6.5 : 6.0
+                if theme.isDark { context.fillCircle(at: pt, radius: 8, color: theme.accent.opacity(0.18)) }
+                context.strokeLine(CGPoint(x: pt.x, y: pt.y + r), CGPoint(x: pt.x, y: baseY), color: theme.accent.opacity(0.32), lineWidth: 0.75, dash: [2, 2.5])
+                context.strokeReticle(at: pt, radius: r, arm: 3.1, color: theme.accent.opacity(0.90), lineWidth: 0.85)
+                context.fillRect(.centered(at: pt, size: 3.5), color: theme.accent)
+                let right = a.x < 0.62, elbowX = pt.x + (right ? 17 : -17), elbowY = max(10, pt.y - 5.5)
+                var leader = Path()
+                leader.addPolyline([CGPoint(x: pt.x + (right ? r + 1 : -(r + 1)), y: pt.y), CGPoint(x: elbowX, y: elbowY), CGPoint(x: elbowX + (right ? 6.8 : -6.8), y: elbowY)])
+                context.stroke(leader, with: .color(theme.accent.opacity(0.75)), lineWidth: 0.75)
+                let pkVal = kind.isCost ? formatCost(ridge.peakValue) : formatTokensShort(safeRoundedInt(ridge.peakValue, min: 0)).uppercased()
+                drawHUD(l1: String(format: "PK.%02d  %@", pIdx + 1, pkVal), l2: String(format: "X%.2f  Y%.2f", a.x, a.y),
+                        l2Col: theme.inkMuted, right: right, refX: elbowX, refY: elbowY - 0.8, gap: 9.5)
+            }
+        }
     }
 }
 
-// MARK: - 2. Authentic Geological Lithology Borehole Specimen (Ref 3)
+// MARK: - Borehole Geological Core Model Section
 
 struct BoreholeModelSection: View {
     let usage: PeriodUsage
@@ -1189,433 +477,190 @@ struct BoreholeModelSection: View {
 
     @Environment(\.localizer) private var loc
     @Environment(\.agyTheme) private var theme
-    @Environment(\.telemetryStaticRender) private var isStaticRender
     @Environment(\.craftHapticsEnabled) private var hapticsEnabled
     @State private var focusState = ModelFocusState()
 
-    private var visibleModels: [ModelUsage] {
-        usage.models.filter { $0.cost >= 0.005 }
-    }
-
-    private let rowHeight: CGFloat = 21
-    private let depthRulerWidth: CGFloat = 22
-    private let coreWidth: CGFloat = 52
-    private let bracketAllowance: CGFloat = 6
-    private let leaderWidth: CGFloat = 22
+    private let rowHeight: CGFloat = 21, depthRulerWidth: CGFloat = 22, coreWidth: CGFloat = 52, bracketAllowance: CGFloat = 6, leaderWidth: CGFloat = 22
 
     var body: some View {
-        let models = visibleModels
-        let totalCost = usage.cost > 0 ? usage.cost : models.reduce(0.0) { $0 + $1.cost }
-        let slices = InstrumentMath.buildBoreholeSlices(
-            items: models.map { ($0.id, $0.cost) },
-            minSliceFraction: 0.085
-        )
-        let diagramHeight = max(68, CGFloat(models.count) * rowHeight)
-        let dominantId = models.max(by: { $0.cost < $1.cost })?.id
-        let bracketTargetId = focusedModelId ?? dominantId
+        let models = usage.models.filter { $0.cost >= 0.005 }
+        let totalCost = usage.cost > 0 ? usage.cost : models.reduce(0) { $0 + $1.cost }
+        let slices = InstrumentMath.buildBoreholeSlices(items: models.map { ($0.id, $0.cost) }, minSliceFraction: 0.085)
+        let diagramH = max(68, CGFloat(models.count) * rowHeight), bracketTargetId = focusedModelId ?? models.max(by: { $0.cost < $1.cost })?.id
 
         VStack(alignment: .leading, spacing: 7) {
-            HStack(spacing: 5) {
-                Text("01.2")
-                    .font(.system(size: 8, weight: .semibold, design: .monospaced))
-                    .foregroundColor(theme.accent.opacity(0.9))
-                Text(loc("boreholeTitle"))
-                    .font(.system(size: 8, weight: .regular, design: .monospaced))
-                    .tracking(0.8)
-                    .foregroundColor(theme.inkSecondary)
-
-                Spacer(minLength: 4)
-
+            PlateHeaderRow(index: "01.2", title: loc("boreholeTitle")) {
                 if let fid = focusedModelId, let fm = models.first(where: { $0.id == fid }) {
-                    let pct = totalCost > 0 ? (fm.cost / totalCost) * 100.0 : 0
-                    Text(String(format: "%@ · %.1f%%", fm.shortCode, pct))
-                        .font(.system(size: 8, weight: .semibold, design: .monospaced))
-                        .foregroundColor(theme.accent)
+                    monoText(String(format: "%@ · %.1f%%", fm.shortCode, totalCost > 0 ? (fm.cost / totalCost) * 100 : 0), 8, weight: .semibold, color: theme.accent)
                 } else {
-                    Text(String(format: "%02d STRATA", models.count))
-                        .font(.system(size: 8, weight: .medium, design: .monospaced))
-                        .foregroundColor(theme.accentSecondary.opacity(theme.isDark ? 0.88 : 0.82))
+                    monoText(String(format: "%02d STRATA", models.count), 8, weight: .medium, color: theme.accentSecondary.opacity(theme.isDark ? 0.88 : 0.82))
                 }
             }
-
             if models.isEmpty {
-                Text(loc("noData").uppercased())
-                    .font(.system(size: 9.5, design: .monospaced))
-                    .foregroundColor(theme.inkMuted)
-                    .frame(maxWidth: .infinity, alignment: .center)
-                    .padding(.vertical, 14)
+                monoText(loc("noData").uppercased(), 9.5, color: theme.inkMuted).frame(maxWidth: .infinity).padding(.vertical, 14)
             } else {
                 HStack(alignment: .top, spacing: 0) {
-                    boreholeCoreColumn(
-                        models: models,
-                        slices: slices,
-                        bracketTargetId: bracketTargetId,
-                        height: diagramHeight
-                    )
-
-                    leaderLinesCanvas(
-                        models: models,
-                        slices: slices,
-                        bracketTargetId: bracketTargetId,
-                        height: diagramHeight
-                    )
-                    .frame(width: leaderWidth, height: diagramHeight)
-
+                    boreholeCoreColumn(models: models, slices: slices, bracketTargetId: bracketTargetId, height: diagramH)
+                    leaderLinesCanvas(models: models, slices: slices, bracketTargetId: bracketTargetId).frame(width: leaderWidth, height: diagramH)
                     VStack(spacing: 0) {
                         ForEach(Array(models.enumerated()), id: \.element.id) { idx, m in
-                            modelCalloutRow(
-                                m,
-                                index: idx,
-                                totalCost: totalCost,
-                                isBracketed: m.id == bracketTargetId
-                            )
-                            .frame(height: rowHeight)
+                            modelCalloutRow(m, index: idx, totalCost: totalCost, isBracketed: m.id == bracketTargetId).frame(height: rowHeight)
                         }
                     }
-                    .frame(height: diagramHeight, alignment: .top)
+                    .frame(height: diagramH, alignment: .top)
                 }
             }
         }
-        .padding(.horizontal, 14)
-        .padding(.top, 10)
-        .padding(.bottom, 11)
-        .onChange(of: focusedModelId) { newValue in
-            if newValue == nil {
-                focusState.reset()
-            }
-        }
+        .padding(.horizontal, 14).padding(.top, 10).padding(.bottom, 11)
+        .onChange(of: focusedModelId) { if $0 == nil { focusState.reset() } }
         .onChange(of: models.map(\.id)) { ids in
             let valid = Set(ids)
             focusState.reconcile(validIds: valid)
-            if let fid = focusedModelId, !valid.contains(fid) {
-                focusedModelId = focusState.effectiveFocusedId
-            }
+            if let fid = focusedModelId, !valid.contains(fid) { focusedModelId = focusState.effectiveFocusedId }
         }
         .onDisappear {
             focusState.reset()
-            if focusedModelId != nil {
-                focusedModelId = nil
-            }
+            if focusedModelId != nil { focusedModelId = nil }
         }
     }
 
-    private struct BoreholeStratumSpec: Hashable {
-        let id: String
-        let modelClass: ModelClass
-        let yStart: Double
-        let yEnd: Double
-    }
-
-    private struct BoreholeArtworkKey: Hashable {
-        let strata: [BoreholeStratumSpec]
-        let theme: AGYTheme.CacheKey
-    }
-
-    /// Equatable hover-independent geological rock lithology layer cached in a GPU texture.
-    /// Hovering strata NEVER re-runs sandstone stipple, sinusoidal shale waves, or pebble loops.
-    private struct BoreholeStaticLithologyCanvas: View, Equatable {
-        let strata: [BoreholeStratumSpec]
-        let depthRulerWidth: CGFloat
-        let coreWidth: CGFloat
-        let theme: AGYTheme
-
-        var body: some View {
-            Canvas { context, size in
-                let coreX = depthRulerWidth
-                let innerH = size.height - 1
-                let coreRect = CGRect(x: coreX, y: 0.5, width: coreWidth, height: innerH)
-                context.fill(Path(coreRect), with: .color(theme.surface))
-
-                // 1. Left-margin geological depth ruler (00 / 50 / 100 + minor ticks, batched in Color 2)
-                var majorDepthTicks = Path()
-                var minorDepthTicks = Path()
-                for step in 0...4 {
-                    let frac = CGFloat(step) / 4.0
-                    let ty = 0.5 + innerH * frac
-                    let isMajor = (step == 0 || step == 2 || step == 4)
-                    let tickLen: CGFloat = isMajor ? 5.0 : 3.0
-                    if isMajor {
-                        majorDepthTicks.move(to: CGPoint(x: coreX - tickLen, y: ty))
-                        majorDepthTicks.addLine(to: CGPoint(x: coreX, y: ty))
-                        let depthLabel = Text(String(format: "%02d", step * 25))
-                            .font(.system(size: 6.5, weight: .medium, design: .monospaced))
-                            .foregroundColor(theme.accentSecondary.opacity(theme.isDark ? 0.82 : 0.76))
-                        let labelY = step == 0 ? ty + 3.5 : (step == 4 ? ty - 3.5 : ty)
-                        context.draw(depthLabel, at: CGPoint(x: coreX - 7, y: labelY), anchor: .trailing)
-                    } else {
-                        minorDepthTicks.move(to: CGPoint(x: coreX - tickLen, y: ty))
-                        minorDepthTicks.addLine(to: CGPoint(x: coreX, y: ty))
-                    }
-                }
-                context.stroke(minorDepthTicks, with: .color(theme.accentSecondary.opacity(theme.isDark ? 0.30 : 0.26)), lineWidth: 0.75)
-                context.stroke(majorDepthTicks, with: .color(theme.accentSecondary.opacity(theme.isDark ? 0.58 : 0.50)), lineWidth: 0.75)
-
-                // 2. Archival lithological strata layers (monochrome on .monolith; Color 1 x Color 2 duotone on color presets)
-                let usesMono = theme.preset.usesMonochromeStrata
-                var seams = Path()
-                for stratum in strata {
-                    let y0 = 0.5 + CGFloat(stratum.yStart) * innerH
-                    let y1 = 0.5 + CGFloat(stratum.yEnd) * innerH
-                    let rect = CGRect(x: coreX + 0.5, y: y0, width: coreWidth - 1, height: max(1, y1 - y0))
-                    let stratumInk: Color = usesMono
-                        ? theme.inkPrimary.opacity(0.80)
-                        : theme.modelColor(stratum.modelClass).opacity(theme.isDark ? 0.92 : 0.88)
-
-                    var ctx = context
-                    BoreholeModelSection.drawLithologyStratum(
-                        in: &ctx,
-                        rect: rect,
-                        modelClass: stratum.modelClass,
-                        ink: stratumInk,
-                        isDark: theme.isDark
-                    )
-
-                    if stratum.yEnd < 0.999 {
-                        seams.move(to: CGPoint(x: coreX, y: y1))
-                        seams.addLine(to: CGPoint(x: coreX + coreWidth, y: y1))
-                    }
-                }
-                if !seams.isEmpty {
-                    context.stroke(seams, with: .color(theme.inkPrimary.opacity(0.45)), lineWidth: 0.75)
-                }
-
-                // 3. Archival borehole outer casing hairline
-                context.stroke(Path(coreRect), with: .color(theme.hairlineStrong.opacity(0.95)), lineWidth: 0.85)
-            }
-        }
-    }
-
-    private func boreholeCoreColumn(
-        models: [ModelUsage],
-        slices: [BoreholeSlice],
-        bracketTargetId: String?,
-        height: CGFloat
-    ) -> some View {
-        let modelById = Dictionary(models.map { ($0.id, $0) }, uniquingKeysWith: { _, latest in latest })
-        let strata: [BoreholeStratumSpec] = slices.compactMap { s in
-            guard let m = modelById[s.id] else { return nil }
-            return BoreholeStratumSpec(id: s.id, modelClass: m.modelClass, yStart: s.yStart, yEnd: s.yEnd)
-        }
-        let coreX = depthRulerWidth
-
-        let columnWidth = depthRulerWidth + coreWidth + bracketAllowance
+    private func boreholeCoreColumn(models: [ModelUsage], slices: [BoreholeSlice], bracketTargetId: String?, height: CGFloat) -> some View {
+        let modelById = Dictionary(models.map { ($0.id, $0) }, uniquingKeysWith: { _, l in l })
+        let strata: [(id: String, cls: ModelClass, y0: Double, y1: Double)] = slices.compactMap { s in modelById[s.id].map { (s.id, $0.modelClass, s.yStart, s.yEnd) } }
+        let colW = depthRulerWidth + coreWidth + bracketAllowance
+        let artKey = TelemetryArtKey("borehole", ints: strata.flatMap { [$0.cls.rawValue.hashValue, Int(($0.y0 * 10000).rounded()), Int(($0.y1 * 10000).rounded())] },
+                                     strings: strata.map(\.id), theme: theme.cacheKey)
 
         return ZStack(alignment: .topLeading) {
-            // Pre-rendered 2x Retina cached rock lithology layer (zero procedural redraws on hover/open)
-            CachedTelemetryArtwork(
-                key: BoreholeArtworkKey(strata: strata, theme: theme.cacheKey),
-                width: columnWidth,
-                height: height
-            ) {
-                BoreholeStaticLithologyCanvas(
-                    strata: strata,
-                    depthRulerWidth: depthRulerWidth,
-                    coreWidth: coreWidth,
-                    theme: theme
-                )
+            CachedTelemetryArtwork(key: artKey, width: colW, height: height) {
+                Canvas { context, size in
+                    let coreX = depthRulerWidth, innerH = size.height - 1, coreRect = CGRect(x: coreX, y: 0.5, width: coreWidth, height: innerH)
+                    context.fillRect(coreRect, color: theme.surface)
+                    context.drawDepthRuler(x: coreX, height: size.height, tickMajor: 5, tickMinor: 3, labelOffset: 7, fontSize: 6.5, labelWeight: .medium,
+                                           labelColor: theme.accentSecondary.opacity(theme.isDark ? 0.82 : 0.76),
+                                           minorColor: theme.accentSecondary.opacity(theme.isDark ? 0.30 : 0.26), majorColor: theme.accentSecondary.opacity(theme.isDark ? 0.58 : 0.50))
+                    let usesMono = theme.preset.usesMonochromeStrata
+                    var seams = Path()
+                    for s in strata {
+                        let y0 = 0.5 + CGFloat(s.y0) * innerH, y1 = 0.5 + CGFloat(s.y1) * innerH
+                        let rect = CGRect(x: coreX + 0.5, y: y0, width: coreWidth - 1, height: max(1, y1 - y0))
+                        let ink = usesMono ? theme.inkPrimary.opacity(0.80) : theme.modelColor(s.cls).opacity(theme.isDark ? 0.92 : 0.88)
+                        var ctx = context
+                        Self.drawLithology(in: &ctx, rect: rect, modelClass: s.cls, ink: ink, isDark: theme.isDark)
+                        if s.y1 < 0.999 { seams.addSegment(CGPoint(x: coreX, y: y1), CGPoint(x: coreX + coreWidth, y: y1)) }
+                    }
+                    context.strokeIfNonEmpty(seams, color: theme.inkPrimary.opacity(0.45), lineWidth: 0.75)
+                    context.strokeRect(coreRect, color: theme.hairlineStrong.opacity(0.95), lineWidth: 0.85)
+                }
             }
             .allowsHitTesting(false)
 
-            // Lightweight hover overlay: non-focused dim wash + Emil's single exterior cobalt bracket
             Canvas { context, size in
                 let innerH = size.height - 1
-                var dimRects = Path()
-                for stratum in strata {
-                    let y0 = 0.5 + CGFloat(stratum.yStart) * innerH
-                    let y1 = 0.5 + CGFloat(stratum.yEnd) * innerH
-
-                    if let fid = focusedModelId, fid != stratum.id {
-                        dimRects.addRect(CGRect(x: coreX + 0.5, y: y0, width: coreWidth - 1, height: max(1, y1 - y0)))
-                    }
-
-                    if stratum.id == bracketTargetId {
-                        let bx = coreX + coreWidth + 2.5
-                        let by = y0 + 0.5
-                        let bh = max(3, (y1 - y0) - 1.0)
-                        context.fill(
-                            Path(CGRect(x: bx, y: by, width: 2.2, height: bh)),
-                            with: .color(theme.accent)
-                        )
-                    }
+                var dim = Path()
+                for s in strata {
+                    let y0 = 0.5 + CGFloat(s.y0) * innerH, y1 = 0.5 + CGFloat(s.y1) * innerH
+                    if let fid = focusedModelId, fid != s.id { dim.addRect(CGRect(x: depthRulerWidth + 0.5, y: y0, width: coreWidth - 1, height: max(1, y1 - y0))) }
+                    if s.id == bracketTargetId { context.fillRect(CGRect(x: depthRulerWidth + coreWidth + 2.5, y: y0 + 0.5, width: 2.2, height: max(3, (y1 - y0) - 1)), color: theme.accent) }
                 }
-                if !dimRects.isEmpty {
-                    context.fill(dimRects, with: .color(theme.surface.opacity(theme.isDark ? 0.62 : 0.66)))
-                }
+                context.fillIfNonEmpty(dim, color: theme.surface.opacity(theme.isDark ? 0.62 : 0.66))
             }
             .allowsHitTesting(false)
         }
-        .frame(width: depthRulerWidth + coreWidth + bracketAllowance, height: height)
-        .contentShape(Rectangle())
+        .frame(width: colW, height: height).contentShape(Rectangle())
         .onContinuousHover(coordinateSpace: .local) { phase in
-            switch phase {
-            case .active(let pt):
-                let ny = min(1.0, max(0.0, Double(pt.y / max(1, height))))
-                let hit = InstrumentMath.hitTestBoreholeSlice(normalizedY: ny, slices: slices)
-                if focusState.columnHoveredId != hit {
-                    focusState.setColumnHover(hit)
-                }
-                let nextFocus = focusState.effectiveFocusedId
-                if focusedModelId != nextFocus {
-                    focusedModelId = nextFocus
-                    if nextFocus != nil {
-                        CraftEngine.shared.perform(.costStrataShift, enabled: hapticsEnabled)
-                    }
-                }
-            case .ended:
-                if focusState.columnHoveredId != nil {
-                    focusState.setColumnHover(nil)
-                }
-                let nextFocus = focusState.effectiveFocusedId
-                if focusedModelId != nextFocus {
-                    focusedModelId = nextFocus
-                }
+            let hit: String? = { if case .active(let pt) = phase { return InstrumentMath.hitTestBoreholeSlice(normalizedY: min(1, max(0, Double(pt.y / max(1, height)))), slices: slices) } else { return nil } }()
+            if focusState.columnHoveredId != hit { focusState.setColumnHover(hit) }
+            let next = focusState.effectiveFocusedId
+            if focusedModelId != next {
+                focusedModelId = next
+                if next != nil { CraftEngine.shared.perform(.costStrataShift, enabled: hapticsEnabled) }
             }
         }
     }
 
-    /// Hand-crafted archival geological lithology patterns modeled after Emil Widlund's Borehole poster.
-    private static func drawLithologyStratum(
-        in context: inout GraphicsContext,
-        rect: CGRect,
-        modelClass: ModelClass,
-        ink: Color,
-        isDark: Bool
-    ) {
+    private static func drawLithology(in context: inout GraphicsContext, rect: CGRect, modelClass: ModelClass, ink: Color, isDark: Bool) {
         guard rect.width > 1, rect.height > 1 else { return }
-
         context.drawLayer { layer in
             layer.clip(to: Path(rect))
-
             switch modelClass {
             case .carbon:
-                // Dense fine-grain sandstone / basalt stipple
-                layer.fill(Path(rect), with: .color(ink.opacity(isDark ? 0.14 : 0.08)))
+                layer.fillRect(rect, color: ink.opacity(isDark ? 0.14 : 0.08))
                 var dots = Path()
-                let step: CGFloat = 2.8
-                let cols = Int(rect.width / step) + 1
-                let rows = Int(rect.height / step) + 1
-                for r in 0...rows {
-                    for c in 0...cols {
-                        let h = lithoHash(c, r, 11)
+                for r in 0...(Int(rect.height / 2.8) + 1) {
+                    for c in 0...(Int(rect.width / 2.8) + 1) {
+                        let h = stippleHash(c, r, 11)
                         guard (h & 7) < 5 else { continue }
-                        let jx = (CGFloat((h >> 3) & 0xF) / 15.0 - 0.5) * 1.8
-                        let jy = (CGFloat((h >> 7) & 0xF) / 15.0 - 0.5) * 1.8
-                        let px = rect.minX + CGFloat(c) * step + jx
-                        let py = rect.minY + CGFloat(r) * step + jy
+                        let px = rect.minX + CGFloat(c) * 2.8 + (CGFloat((h >> 3) & 0xF) / 15.0 - 0.5) * 1.8
+                        let py = rect.minY + CGFloat(r) * 2.8 + (CGFloat((h >> 7) & 0xF) / 15.0 - 0.5) * 1.8
                         let sz: CGFloat = ((h >> 12) & 1 == 0) ? 0.9 : 1.2
                         dots.addRect(CGRect(x: px, y: py, width: sz, height: sz))
                     }
                 }
                 layer.fill(dots, with: .color(ink.opacity(0.68)))
-
             case .argon:
-                // Undulating sinusoidal sedimentary shale bedding
-                layer.fill(Path(rect), with: .color(ink.opacity(isDark ? 0.08 : 0.045)))
-                var waves = Path()
-                var y = rect.minY + 2.2
-                var row = 0
+                layer.fillRect(rect, color: ink.opacity(isDark ? 0.08 : 0.045))
+                var waves = Path(), y = rect.minY + 2.2, row = 0
                 while y < rect.maxY + 2 {
-                    let phase = Double(row) * 1.15
-                    var x = rect.minX - 2
-                    var first = true
+                    var pts: [CGPoint] = [], x = rect.minX - 2
                     while x <= rect.maxX + 2 {
-                        let wy = y + CGFloat(sin(Double(x) * 0.24 + phase)) * 1.25
-                        if first {
-                            waves.move(to: CGPoint(x: x, y: wy))
-                            first = false
-                        } else {
-                            waves.addLine(to: CGPoint(x: x, y: wy))
-                        }
+                        pts.append(CGPoint(x: x, y: y + CGFloat(sin(Double(x) * 0.24 + Double(row) * 1.15)) * 1.25))
                         x += 2.0
                     }
+                    waves.addPolyline(pts)
                     y += 3.4
                     row += 1
                 }
                 layer.stroke(waves, with: .color(ink.opacity(0.62)), lineWidth: 0.72)
-
             case .neon:
-                // Cross-bedded diagonal sandstone hatch
-                layer.fill(Path(rect), with: .color(ink.opacity(isDark ? 0.09 : 0.05)))
+                layer.fillRect(rect, color: ink.opacity(isDark ? 0.09 : 0.05))
                 var hatch = Path()
-                let step: CGFloat = 3.8
-                let span = rect.height
-                var x = rect.minX - span
-                while x <= rect.maxX + span {
-                    hatch.move(to: CGPoint(x: x, y: rect.maxY))
-                    hatch.addLine(to: CGPoint(x: x + span, y: rect.minY))
-                    x += step
-                }
+                hatch.addDiagonalHatch(in: rect, step: 3.8)
                 layer.stroke(hatch, with: .color(ink.opacity(0.58)), lineWidth: 0.7)
-
             case .hydrogen:
-                // Pebbled conglomerate (tiny scattered pebbles + sand grains — Ref 3 bottom band)
-                layer.fill(Path(rect), with: .color(ink.opacity(isDark ? 0.06 : 0.035)))
-                var pebbles = Path()
-                var grains = Path()
-                let step: CGFloat = 5.4
-                let cols = Int(rect.width / step) + 1
-                let rows = Int(rect.height / step) + 1
-                for r in 0...rows {
-                    for c in 0...cols {
-                        let h = lithoHash(c, r, 37)
-                        let jx = (CGFloat(h & 0x1F) / 31.0 - 0.5) * 3.0
-                        let jy = (CGFloat((h >> 5) & 0x1F) / 31.0 - 0.5) * 3.0
-                        let cx = rect.minX + (CGFloat(c) + 0.4) * step + jx
-                        let cy = rect.minY + (CGFloat(r) + 0.4) * step + jy
+                layer.fillRect(rect, color: ink.opacity(isDark ? 0.06 : 0.035))
+                var pebbles = Path(), grains = Path()
+                for r in 0...(Int(rect.height / 5.4) + 1) {
+                    for c in 0...(Int(rect.width / 5.4) + 1) {
+                        let h = stippleHash(c, r, 37)
+                        let cx = rect.minX + (CGFloat(c) + 0.4) * 5.4 + (CGFloat(h & 0x1F) / 31.0 - 0.5) * 3.0
+                        let cy = rect.minY + (CGFloat(r) + 0.4) * 5.4 + (CGFloat((h >> 5) & 0x1F) / 31.0 - 0.5) * 3.0
                         if (h >> 10) & 3 == 0 {
-                            let pw: CGFloat = 1.8 + CGFloat((h >> 12) & 3) * 0.35
-                            let ph: CGFloat = 1.4 + CGFloat((h >> 14) & 3) * 0.25
+                            let pw = 1.8 + CGFloat((h >> 12) & 3) * 0.35, ph = 1.4 + CGFloat((h >> 14) & 3) * 0.25
                             pebbles.addEllipse(in: CGRect(x: cx - pw * 0.5, y: cy - ph * 0.5, width: pw, height: ph))
-                        } else {
-                            grains.addRect(CGRect(x: cx, y: cy, width: 1.0, height: 1.0))
-                        }
+                        } else { grains.addRect(CGRect(x: cx, y: cy, width: 1, height: 1)) }
                     }
                 }
                 layer.stroke(pebbles, with: .color(ink.opacity(0.68)), lineWidth: 0.75)
                 layer.fill(grains, with: .color(ink.opacity(0.55)))
-
             case .claude:
-                // Horizontal siltstone laminae with uneven geological rhythm
-                layer.fill(Path(rect), with: .color(ink.opacity(isDark ? 0.09 : 0.05)))
-                var laminae = Path()
-                var y = rect.minY + 1.8
-                var row = 0
+                layer.fillRect(rect, color: ink.opacity(isDark ? 0.09 : 0.05))
+                var lam = Path(), y = rect.minY + 1.8, row = 0
                 while y < rect.maxY {
-                    laminae.move(to: CGPoint(x: rect.minX, y: y))
-                    laminae.addLine(to: CGPoint(x: rect.maxX, y: y))
+                    lam.addSegment(CGPoint(x: rect.minX, y: y), CGPoint(x: rect.maxX, y: y))
                     y += (row % 3 == 0) ? 2.1 : 3.2
                     row += 1
                 }
-                layer.stroke(laminae, with: .color(ink.opacity(0.60)), lineWidth: 0.7)
-
+                layer.stroke(lam, with: .color(ink.opacity(0.60)), lineWidth: 0.7)
             case .flash:
-                // Staggered limestone masonry dash bedding
-                layer.fill(Path(rect), with: .color(ink.opacity(isDark ? 0.07 : 0.04)))
-                var dashes = Path()
-                var y = rect.minY + 2.2
-                var row = 0
+                layer.fillRect(rect, color: ink.opacity(isDark ? 0.07 : 0.04))
+                var dashes = Path(), y = rect.minY + 2.2, row = 0
                 while y < rect.maxY {
-                    let offset: CGFloat = (row % 2 == 0) ? 1.5 : 5.0
-                    var x = rect.minX + offset
+                    var x = rect.minX + (row % 2 == 0 ? 1.5 : 5.0)
                     while x < rect.maxX - 1 {
-                        dashes.move(to: CGPoint(x: x, y: y))
-                        dashes.addLine(to: CGPoint(x: min(rect.maxX - 1, x + 4.5), y: y))
+                        dashes.addSegment(CGPoint(x: x, y: y), CGPoint(x: min(rect.maxX - 1, x + 4.5), y: y))
                         x += 7.5
                     }
                     y += 3.2
                     row += 1
                 }
                 layer.stroke(dashes, with: .color(ink.opacity(0.58)), lineWidth: 0.72)
-
             case .other:
-                // Sparse unconsolidated silt stipple
-                var grains = Path()
-                var y = rect.minY + 2.5
-                var r = 0
+                var grains = Path(), y = rect.minY + 2.5, r = 0
                 while y < rect.maxY {
                     var x = rect.minX + (r % 2 == 0 ? 2.5 : 5.0)
                     while x < rect.maxX {
-                        grains.addRect(CGRect(x: x, y: y, width: 1.0, height: 1.0))
+                        grains.addRect(CGRect(x: x, y: y, width: 1, height: 1))
                         x += 5.0
                     }
                     y += 3.8
@@ -1626,139 +671,54 @@ struct BoreholeModelSection: View {
         }
     }
 
-    private static func lithoHash(_ a: Int, _ b: Int, _ salt: Int) -> UInt32 {
-        var h = UInt32(truncatingIfNeeded: a &* 73856093 ^ b &* 19349663 ^ salt &* 83492791)
-        h = (h ^ (h >> 13)) &* 1274126177
-        return h ^ (h >> 16)
-    }
-
-    private func leaderLinesCanvas(
-        models: [ModelUsage],
-        slices: [BoreholeSlice],
-        bracketTargetId: String?,
-        height: CGFloat
-    ) -> some View {
-        let sliceById = Dictionary(slices.map { ($0.id, $0) }, uniquingKeysWith: { _, latest in latest })
-
+    private func leaderLinesCanvas(models: [ModelUsage], slices: [BoreholeSlice], bracketTargetId: String?) -> some View {
+        let sliceById = Dictionary(slices.map { ($0.id, $0) }, uniquingKeysWith: { _, l in l })
         return Canvas { context, size in
-            let innerH = size.height - 1
+            let innerH = size.height - 1, anyF = (focusedModelId != nil)
             for (idx, m) in models.enumerated() {
-                guard let slice = sliceById[m.id] else { continue }
-                let sy = 0.5 + CGFloat(slice.midY) * innerH
-                let ry = (CGFloat(idx) + 0.5) * rowHeight
-                let isFocused = (focusedModelId == m.id)
-                let anyFocused = (focusedModelId != nil)
-                let isBracketed = (m.id == bracketTargetId)
-
-                let stratumColor = theme.isMultiColorSpectrum ? theme.modelColor(m.modelClass) : theme.accentSecondary
-                let lineColor: Color = {
-                    if isFocused { return theme.isMultiColorSpectrum ? stratumColor : theme.accent }
-                    if anyFocused { return theme.hairline }
-                    if theme.isMultiColorSpectrum {
-                        return stratumColor.opacity(isBracketed ? 0.85 : (theme.isDark ? 0.58 : 0.52))
-                    }
-                    return isBracketed
-                        ? theme.accent.opacity(0.76)
-                        : theme.accentSecondary.opacity(theme.isDark ? 0.44 : 0.38)
-                }()
-
-                var path = Path()
-                path.move(to: CGPoint(x: 0, y: sy))
-                path.addLine(to: CGPoint(x: size.width * 0.34, y: sy))
-                path.addLine(to: CGPoint(x: size.width * 0.68, y: ry))
-                path.addLine(to: CGPoint(x: size.width - 2.5, y: ry))
-                context.stroke(path, with: .color(lineColor), lineWidth: isFocused ? 1.05 : 0.72)
-
-                let dotSize: CGFloat = isFocused ? 3.0 : 2.0
-                let dotColor: Color = {
-                    if theme.isMultiColorSpectrum {
-                        return stratumColor.opacity(anyFocused && !isFocused ? 0.28 : 0.92)
-                    }
-                    return (isFocused || (!anyFocused && isBracketed))
-                        ? theme.accent
-                        : theme.accentSecondary.opacity(anyFocused ? 0.28 : (theme.isDark ? 0.84 : 0.78))
-                }()
-                context.fill(
-                    Path(CGRect(
-                        x: size.width - dotSize,
-                        y: ry - dotSize * 0.5,
-                        width: dotSize,
-                        height: dotSize
-                    )),
-                    with: .color(dotColor)
-                )
+                guard let s = sliceById[m.id] else { continue }
+                let sy = 0.5 + CGFloat(s.midY) * innerH, ry = (CGFloat(idx) + 0.5) * rowHeight, isF = (focusedModelId == m.id), isB = (m.id == bracketTargetId)
+                let sc = theme.isMultiColorSpectrum ? theme.modelColor(m.modelClass) : theme.accentSecondary
+                let lineCol: Color = isF ? (theme.isMultiColorSpectrum ? sc : theme.accent)
+                    : (anyF ? theme.hairline : (theme.isMultiColorSpectrum ? sc.opacity(isB ? 0.85 : (theme.isDark ? 0.58 : 0.52))
+                                                : (isB ? theme.accent.opacity(0.76) : theme.accentSecondary.opacity(theme.isDark ? 0.44 : 0.38))))
+                var p = Path()
+                p.addPolyline([CGPoint(x: 0, y: sy), CGPoint(x: size.width * 0.34, y: sy), CGPoint(x: size.width * 0.68, y: ry), CGPoint(x: size.width - 2.5, y: ry)])
+                context.stroke(p, with: .color(lineCol), lineWidth: isF ? 1.05 : 0.72)
+                let ds: CGFloat = isF ? 3.0 : 2.0
+                let dotCol: Color = theme.isMultiColorSpectrum ? sc.opacity(anyF && !isF ? 0.28 : 0.92)
+                    : ((isF || (!anyF && isB)) ? theme.accent : theme.accentSecondary.opacity(anyF ? 0.28 : (theme.isDark ? 0.84 : 0.78)))
+                context.fillRect(CGRect(x: size.width - ds, y: ry - ds * 0.5, width: ds, height: ds), color: dotCol)
             }
         }
         .allowsHitTesting(false)
     }
 
-    private func modelCalloutRow(
-        _ m: ModelUsage,
-        index: Int,
-        totalCost: Double,
-        isBracketed: Bool
-    ) -> some View {
-        let fraction = totalCost > 0 ? max(0, min(1, m.cost / totalCost)) : 0
-        let pctStr = String(format: "%.1f%%", fraction * 100.0)
-        let isFocused = (focusedModelId == m.id)
-        let anyFocused = (focusedModelId != nil)
-        let dimmed = anyFocused && !isFocused
-
+    private func modelCalloutRow(_ m: ModelUsage, index: Int, totalCost: Double, isBracketed: Bool) -> some View {
+        let frac = totalCost > 0 ? max(0, min(1, m.cost / totalCost)) : 0, isF = (focusedModelId == m.id), anyF = (focusedModelId != nil)
         let rowAccent = theme.isMultiColorSpectrum ? theme.modelColor(m.modelClass) : theme.accentSecondary
+        let idxCol = isF ? (theme.isMultiColorSpectrum ? rowAccent : theme.accent)
+            : (theme.isMultiColorSpectrum ? rowAccent.opacity(0.86) : (isBracketed ? theme.accent.opacity(0.85) : theme.accentSecondary.opacity(0.72)))
+        let codeCol = isF ? (theme.isMultiColorSpectrum ? rowAccent : theme.accent)
+            : (theme.isMultiColorSpectrum ? rowAccent : (isBracketed ? theme.inkPrimary : theme.accentSecondary.opacity(theme.isDark ? 0.92 : 0.88)))
 
         return HStack(spacing: 5) {
-            Text(String(format: "%02d", index + 1))
-                .font(.system(size: 7, weight: .regular, design: .monospaced))
-                .foregroundColor(
-                    isFocused
-                        ? (theme.isMultiColorSpectrum ? rowAccent : theme.accent)
-                        : (theme.isMultiColorSpectrum
-                            ? rowAccent.opacity(0.86)
-                            : (isBracketed ? theme.accent.opacity(0.85) : theme.accentSecondary.opacity(0.72)))
-                )
-                .frame(width: 14, alignment: .leading)
-
-            Text(m.shortCode)
-                .font(.system(size: 9, weight: (isFocused || isBracketed) ? .semibold : .medium, design: .monospaced))
-                .foregroundColor(
-                    isFocused
-                        ? (theme.isMultiColorSpectrum ? rowAccent : theme.accent)
-                        : (theme.isMultiColorSpectrum
-                            ? rowAccent
-                            : (isBracketed ? theme.inkPrimary : theme.accentSecondary.opacity(theme.isDark ? 0.92 : 0.88)))
-                )
-
-            Text(m.name)
-                .font(.system(size: 9.5, weight: .regular))
-                .foregroundColor(theme.inkSecondary)
-                .lineLimit(1)
-
+            monoText(String(format: "%02d", index + 1), 7, color: idxCol).frame(width: 14, alignment: .leading)
+            monoText(m.shortCode, 9, weight: (isF || isBracketed) ? .semibold : .medium, color: codeCol)
+            Text(m.name).font(.system(size: 9.5)).foregroundColor(theme.inkSecondary).lineLimit(1)
             Spacer(minLength: 4)
-
-            Text(pctStr)
-                .font(.system(size: 8.5, weight: .regular, design: .monospaced))
-                .monospacedDigit()
-                .foregroundColor(theme.inkMuted)
-                .frame(width: 38, alignment: .trailing)
-
-            Text(formatCostTabular(m.cost))
-                .font(.system(size: 9.5, weight: isFocused ? .semibold : .medium, design: .monospaced))
-                .monospacedDigit()
-                .foregroundColor(isFocused ? theme.accent : theme.inkPrimary)
+            monoText(String(format: "%.1f%%", frac * 100), 8.5, color: theme.inkMuted, tabular: true).frame(width: 38, alignment: .trailing)
+            monoText(formatCostTabular(m.cost), 9.5, weight: isF ? .semibold : .medium, color: isF ? theme.accent : theme.inkPrimary, tabular: true)
                 .frame(width: 58, alignment: .trailing)
         }
-        .padding(.horizontal, 4)
-        .background(isFocused ? theme.accent.opacity(theme.isDark ? 0.12 : 0.06) : Color.clear)
-        .opacity(dimmed ? 0.36 : 1.0)
-        .contentShape(Rectangle())
+        .padding(.horizontal, 4).background(isF ? theme.accent.opacity(theme.isDark ? 0.12 : 0.06) : Color.clear)
+        .opacity(anyF && !isF ? 0.36 : 1.0).contentShape(Rectangle())
         .onHover { inside in
             focusState.setRowHover(m.id, inside: inside)
-            let nextFocus = focusState.effectiveFocusedId
-            if focusedModelId != nextFocus {
-                focusedModelId = nextFocus
-                if nextFocus != nil {
-                    CraftEngine.shared.perform(.costStrataShift, enabled: hapticsEnabled)
-                }
+            let next = focusState.effectiveFocusedId
+            if focusedModelId != next {
+                focusedModelId = next
+                if next != nil { CraftEngine.shared.perform(.costStrataShift, enabled: hapticsEnabled) }
             }
         }
     }
