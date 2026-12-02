@@ -1,12 +1,7 @@
 import Foundation
 
-// MARK: - Localization
-
 enum AppLanguage: String, CaseIterable, Codable {
-    case en = "en"
-    case zhHans = "zh-Hans"
-    case zhHant = "zh-Hant"
-    case ja = "ja"
+    case en = "en", zhHans = "zh-Hans", zhHant = "zh-Hant", ja = "ja"
 
     var displayName: String {
         switch self {
@@ -21,22 +16,15 @@ enum AppLanguage: String, CaseIterable, Codable {
         let lang = Locale.preferredLanguages.first ?? "en"
         if lang.hasPrefix("zh-Hans") || lang.hasPrefix("zh-CN") { return .zhHans }
         if lang.hasPrefix("zh-Hant") || lang.hasPrefix("zh-TW") || lang.hasPrefix("zh-HK") { return .zhHant }
-        if lang.hasPrefix("zh") { return .zhHans }  // bare "zh" → Simplified
+        if lang.hasPrefix("zh") { return .zhHans }
         if lang.hasPrefix("ja") { return .ja }
         return .en
     }
 }
 
-/// Value-type localizer. Captures the active language so the value is Equatable —
-/// injected through the SwiftUI environment, a language switch produces a different
-/// value and SwiftUI re-renders every view that reads it. Resolution order matches
-/// the store's lookup: active language → English → raw key.
 struct Localizer: Equatable {
     var language: AppLanguage
-
-    func callAsFunction(_ key: String) -> String {
-        i18n[language]?[key] ?? i18n[.en]?[key] ?? key
-    }
+    func callAsFunction(_ key: String) -> String { i18n[language]?[key] ?? i18n[.en]?[key] ?? key }
 }
 
 let i18n: [AppLanguage: [String: String]] = [

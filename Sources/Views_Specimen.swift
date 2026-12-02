@@ -1,6 +1,6 @@
 import SwiftUI
 
-// MARK: - Archival Specimen Card Snapshot & View (ImageRenderer-Safe: ZERO SwiftUI Buttons)
+// Archival Specimen Card Snapshot & View (ImageRenderer-Safe: ZERO SwiftUI Buttons)
 
 struct SpecimenModelEntry: Equatable {
     let code: String
@@ -9,8 +9,6 @@ struct SpecimenModelEntry: Equatable {
     let modelClass: ModelClass
 }
 
-/// Immutable value snapshot rendered identically in both the live floating preview
-/// and the @2x ImageRenderer PNG export.
 struct SpecimenCardSnapshot: Equatable {
     let year: Int
     let month: Int
@@ -19,18 +17,15 @@ struct SpecimenCardSnapshot: Equatable {
     let themePreset: TelemetryThemePreset
     let isDark: Bool
     let language: AppLanguage
-
     let totalTokens: Int
     let totalCost: Double
     let activeHours: Double
     let activeDays: Int
     let longestStreakDays: Int
     let archetype: OperatorArchetype
-
     let polarArcs: [PolarArc]
     let weekDayKeys: [String]
     let todayKey: String
-
     let yearContourField: ContourFieldResult
     let yearMonthlyHours: [Double]
     let yearLabel: Int
@@ -38,129 +33,56 @@ struct SpecimenCardSnapshot: Equatable {
 
     @MainActor
     static func from(store: UsageStore, isDark: Bool) -> SpecimenCardSnapshot {
-        let now = Date()
-        let todayKey = AppDate.dayKey(now)
-        let year = store.viewingYear
-        let month = store.viewingMonth
+        let now = Date(), todayKey = AppDate.dayKey(now)
+        let year = store.viewingYear, month = store.viewingMonth
         let monthPrefix = String(format: "%04d-%02d-", year, month)
-
-        let activePeriod: PeriodUsage? = store.month ?? store.currentMonthData ?? store.week ?? store.today
-        let totalTokens = activePeriod?.totalTokens ?? 0
-        let totalCost = activePeriod?.cost ?? 0.0
-
+        let activePeriod = store.month ?? store.currentMonthData ?? store.week ?? store.today
         let models = activePeriod?.models ?? []
-        let totalInputTokens = models.reduce(0) { $0 + max(0, $1.inputTokens) }
-        let totalCacheReadTokens = models.reduce(0) { $0 + max(0, $1.cacheRead) }
 
-        let topModels: [SpecimenModelEntry] = {
-            let positive = models.filter { $0.totalTokens > 0 }.sorted { $0.totalTokens > $1.totalTokens }
-            let sum = Double(max(1, positive.reduce(0) { $0 + $1.totalTokens }))
-            return positive.prefix(4).map { m in
-                let mc = ModelClass(rawValue: m.id.lowercased()) ?? ModelClass.classify(m.id)
-                return SpecimenModelEntry(
-                    code: mc.shortCode,
-                    name: m.name,
-                    share: Double(m.totalTokens) / sum,
-                    modelClass: mc
-                )
-            }
-        }()
-
-        let timeData = store.viewingTimeData ?? store.currentTimeData
-        let monthDaysMap = timeData?.days ?? [:]
-        let monthTimeKeys = monthDaysMap.keys.filter { $0.hasPrefix(monthPrefix) }
-        let monthSeconds = TimeLogic.totalSeconds(in: monthDaysMap, dayKeys: monthTimeKeys)
-
-        let yearLabel = year
-        let yearPrefix = String(format: "%04d-", yearLabel)
-        let yearDays: [String: Int] = {
-            if store.viewingTimeYear == yearLabel,
-               let yd = store.yearTimeDays,
-               !yd.isEmpty {
-                return yd
-            }
-            var fallback: [String: Int] = [:]
-            for (k, d) in monthDaysMap where k.hasPrefix(yearPrefix) && d.totalSeconds > 0 {
-                fallback[k] = d.totalSeconds
-            }
-            return fallback
-        }()
-
-        let yearSeconds = yearDays.reduce(0) { acc, pair in
-            pair.key.hasPrefix(yearPrefix) ? acc + max(0, pair.value) : acc
-        }
-        let yearActiveDays = yearDays.reduce(0) { acc, pair in
-            (pair.key.hasPrefix(yearPrefix) && pair.value > 0) ? acc + 1 : acc
-        }
-        let monthActiveDays = monthTimeKeys.reduce(0) { acc, key in
-            (monthDaysMap[key]?.totalSeconds ?? 0) > 0 ? acc + 1 : acc
+        let positive = models.filter { $0.totalTokens > 0 }.sorted { $0.totalTokens > $1.totalTokens }
+        let tokSum = Double(max(1, positive.reduce(0) { $0 + $1.totalTokens }))
+        let topModels = positive.prefix(4).map { m in
+            SpecimenModelEntry(code: m.shortCode, name: m.name, share: Double(m.totalTokens) / tokSum, modelClass: m.modelClass)
         }
 
-        let displayActiveHours = monthSeconds > 0
-            ? Double(monthSeconds) / 3600.0
-            : Double(yearSeconds) / 3600.0
-        let displayActiveDays = monthActiveDays > 0 ? monthActiveDays : yearActiveDays
-        let yearSummary = TimeLogic.yearSummary(days: yearDays, year: yearLabel)
-        let streak = yearSummary.longestStreakDays
+        let monthDaysMap = (store.viewingTimeData ?? store.currentTimeData)?.days ?? [:]
+        let monthKeys = monthDaysMap.keys.filter { $0.hasPrefix(monthPrefix) }
+        let monthSeconds = TimeLogic.totalSeconds(in: monthDaysMap, dayKeys: monthKeys)
+        let yearPrefix = String(format: "%04d-", year)
+        let yearDays: [String: Int] = (store.viewingTimeYear == year && !(store.yearTimeDays ?? [:]).isEmpty)
+            ? (store.yearTimeDays ?? [:])
+            : Dictionary(uniqueKeysWithValues: monthDaysMap.compactMap { k, d in
+                (k.hasPrefix(yearPrefix) && d.totalSeconds > 0) ? (k, d.totalSeconds) : nil
+            })
 
-        let diurnalProfile = InstrumentMath.buildMonthDiurnalProfile(
-            days: monthDaysMap,
-            year: year,
-            month: month,
-            binCount: 48,
-            peakWindowBins: 4
-        )
+        let yearSeconds = yearDays.reduce(0) { $0 + ($1.key.hasPrefix(yearPrefix) ? max(0, $1.value) : 0) }
+        let yearActive = yearDays.reduce(0) { $0 + (($1.key.hasPrefix(yearPrefix) && $1.value > 0) ? 1 : 0) }
+        let monthActive = monthKeys.reduce(0) { $0 + ((monthDaysMap[$1]?.totalSeconds ?? 0) > 0 ? 1 : 0) }
+        let displayHours = Double(monthSeconds > 0 ? monthSeconds : yearSeconds) / 3600.0
+        let yearSummary = TimeLogic.yearSummary(days: yearDays, year: year)
+        let diurnal = InstrumentMath.buildMonthDiurnalProfile(days: monthDaysMap, year: year, month: month, binCount: 48, peakWindowBins: 4)
         let archetype = SpecimenLogic.classifyArchetype(
-            diurnalProfile: diurnalProfile,
-            activeHours: displayActiveHours,
-            totalInputTokens: totalInputTokens,
-            totalCacheReadTokens: totalCacheReadTokens
+            diurnalProfile: diurnal, activeHours: displayHours,
+            totalInputTokens: models.reduce(0) { $0 + max(0, $1.inputTokens) },
+            totalCacheReadTokens: models.reduce(0) { $0 + max(0, $1.cacheRead) }
         )
-
         let weekDayKeys = store.resolvedWeekMonday.map(TimeLogic.weekDayKeys) ?? []
-        let polarArcs = InstrumentMath.buildPolarWeekArcs(
-            dayKeys: weekDayKeys,
-            days: monthDaysMap,
-            monthPrefix: monthPrefix,
-            minAngularSeconds: 420
-        )
-
-        let currentYear = AppDate.gregorian.component(.year, from: now)
-        let cutoffKey: String? = (yearLabel == currentYear) ? todayKey : nil
-        let contourField = YearContourFieldCache.field(
-            days: yearDays,
-            year: yearLabel,
-            totalSeconds: yearSummary.totalSeconds,
-            cutoffDayKey: cutoffKey
-        )
-        let monthlyHours = InstrumentMath.yearMonthlyHours(days: yearDays, year: yearLabel)
+        let polarArcs = InstrumentMath.buildPolarWeekArcs(dayKeys: weekDayKeys, days: monthDaysMap, monthPrefix: monthPrefix, minAngularSeconds: 420)
+        let cutoffKey = (year == AppDate.gregorian.component(.year, from: now)) ? todayKey : nil
+        let contourField = YearContourFieldCache.field(days: yearDays, year: year, totalSeconds: yearSummary.totalSeconds, cutoffDayKey: cutoffKey)
 
         return SpecimenCardSnapshot(
-            year: year,
-            month: month,
-            periodLabel: String(format: "%04d.%02d", year, month),
-            generatedDateKey: todayKey,
-            themePreset: store.themePreset,
-            isDark: isDark,
-            language: store.language,
-            totalTokens: totalTokens,
-            totalCost: totalCost,
-            activeHours: displayActiveHours,
-            activeDays: displayActiveDays,
-            longestStreakDays: streak,
-            archetype: archetype,
-            polarArcs: polarArcs,
-            weekDayKeys: weekDayKeys,
-            todayKey: todayKey,
-            yearContourField: contourField,
-            yearMonthlyHours: monthlyHours,
-            yearLabel: yearLabel,
-            topModels: topModels
+            year: year, month: month, periodLabel: String(format: "%04d.%02d", year, month), generatedDateKey: todayKey,
+            themePreset: store.themePreset, isDark: isDark, language: store.language,
+            totalTokens: activePeriod?.totalTokens ?? 0, totalCost: activePeriod?.cost ?? 0,
+            activeHours: displayHours, activeDays: monthActive > 0 ? monthActive : yearActive,
+            longestStreakDays: yearSummary.longestStreakDays, archetype: archetype,
+            polarArcs: polarArcs, weekDayKeys: weekDayKeys, todayKey: todayKey,
+            yearContourField: contourField, yearMonthlyHours: InstrumentMath.yearMonthlyHours(days: yearDays, year: year),
+            yearLabel: year, topModels: topModels
         )
     }
 }
-
-// MARK: - Archetype Localization Helper
 
 extension OperatorArchetypeKind {
     func localizedTitle(_ loc: Localizer) -> String {
@@ -174,740 +96,245 @@ extension OperatorArchetypeKind {
     }
 }
 
-// MARK: - Specimen Aspect Geometry
-
 extension SpecimenAspect {
-    /// Logical point dimensions rendered at @2x (scale = 2.0):
-    /// - 4:5 Portrait: 600 × 750 pt -> 1200 × 1500 px
-    /// - 16:9 Wide:    800 × 450 pt -> 1600 × 900 px
-    var logicalSize: CGSize {
-        switch self {
-        case .portrait4x5:   return CGSize(width: 600, height: 750)
-        case .landscape16x9: return CGSize(width: 800, height: 450)
-        }
-    }
-
-    var exportPixelLabel: String {
-        switch self {
-        case .portrait4x5:   return "1200 × 1500 PX · @2X PNG"
-        case .landscape16x9: return "1600 × 900 PX · @2X PNG"
-        }
-    }
-
-    func label(_ loc: Localizer) -> String {
-        switch self {
-        case .portrait4x5:   return loc("specimenAspectPortrait")
-        case .landscape16x9: return loc("specimenAspectWide")
-        }
-    }
+    var logicalSize: CGSize { self == .portrait4x5 ? CGSize(width: 600, height: 750) : CGSize(width: 800, height: 450) }
+    var exportPixelLabel: String { self == .portrait4x5 ? "1200 × 1500 PX · @2X PNG" : "1600 × 900 PX · @2X PNG" }
+    func label(_ loc: Localizer) -> String { loc(self == .portrait4x5 ? "specimenAspectPortrait" : "specimenAspectWide") }
 }
 
-// MARK: - Archival Specimen Card View (Pure Swiss Lithograph — Zero Buttons)
+// MARK: - Archival Specimen Card View
 
 struct ArchivalSpecimenCardView: View {
     let snapshot: SpecimenCardSnapshot
     let aspect: SpecimenAspect
 
-    private var theme: AGYTheme {
-        AGYTheme(
-            preset: snapshot.themePreset,
-            colorScheme: snapshot.isDark ? .dark : .light,
-            isNotch: false
-        )
-    }
-
-    private var loc: Localizer {
-        Localizer(language: snapshot.language)
-    }
+    private var theme: AGYTheme { AGYTheme(preset: snapshot.themePreset, colorScheme: snapshot.isDark ? .dark : .light, isNotch: false) }
+    private var loc: Localizer { Localizer(language: snapshot.language) }
+    private var specimenRule: some View { Rectangle().fill(theme.hairline).frame(height: 1) }
 
     var body: some View {
-        let size = aspect.logicalSize
+        let size = aspect.logicalSize, compact = (aspect == .landscape16x9)
         ZStack {
             theme.canvas
-            ArchivalGrainOverlay()
-                .environment(\.agyTheme, theme)
-
-            // Outer Swiss print crop marks (+) & framing border
-            SpecimenCropMarksCanvas(theme: theme)
-
-            Group {
-                switch aspect {
-                case .portrait4x5:
-                    portraitBody
-                case .landscape16x9:
-                    landscapeBody
+            ArchivalGrainOverlay().environment(\.agyTheme, theme)
+            Canvas { ctx, sz in
+                var marks = Path()
+                for pt in [CGPoint(x: 12, y: 12), CGPoint(x: sz.width - 12, y: 12),
+                           CGPoint(x: 12, y: sz.height - 12), CGPoint(x: sz.width - 12, y: sz.height - 12)] {
+                    marks.addCross(at: pt, arm: 5.5)
                 }
+                ctx.stroke(marks, with: .color(theme.reticle.opacity(0.85)), lineWidth: 0.9)
             }
+            .allowsHitTesting(false)
+
+            VStack(spacing: 0) {
+                masthead(compact: compact)
+                specimenRule
+                if compact {
+                    HStack(spacing: 0) {
+                        plate("01", loc("specimenPolarLabel"), snapshot.archetype.peakWindowLabel, spacing: 6, padH: 16, padV: 12, fixedH: nil) { polarCanvas }
+                            .frame(width: 304)
+                        Rectangle().fill(theme.hairline).frame(width: 1)
+                        VStack(spacing: 0) {
+                            kpiStrip(compact: true)
+                            specimenRule
+                            plate("02", "\(loc("specimenTopographyLabel")) // \(snapshot.yearLabel)",
+                                  String(format: "%@ %dD", loc("timeStreak").uppercased(), snapshot.longestStreakDays),
+                                  spacing: 8, padH: 16, padV: 12, fixedH: nil) { contourCanvas }
+                        }
+                        .frame(maxWidth: .infinity)
+                    }
+                    .frame(maxHeight: .infinity)
+                } else {
+                    kpiStrip(compact: false)
+                    specimenRule
+                    plate("01", loc("specimenPolarLabel"), "\(loc("specimenPeakWindow").uppercased()) \(snapshot.archetype.peakWindowLabel)",
+                          spacing: 8, padH: 18, padV: 14, fixedH: 256) { polarCanvas }
+                    specimenRule
+                    plate("02", "\(loc("specimenTopographyLabel")) // \(snapshot.yearLabel)",
+                          String(format: "%@ %dD", loc("timeStreak").uppercased(), snapshot.longestStreakDays),
+                          spacing: 8, padH: 18, padV: 14, fixedH: 148) { contourCanvas }
+                    Spacer(minLength: 0)
+                }
+                specimenRule
+                colophonBar(compact: compact)
+            }
+            .background(theme.surfaceRaised.opacity(theme.isDark ? 0.14 : 0.35))
+            .overlay(Rectangle().stroke(theme.hairlineStrong, lineWidth: 1))
             .padding(24)
         }
-        .frame(width: size.width, height: size.height)
-        .clipped()
-        .environment(\.agyTheme, theme)
-        .environment(\.localizer, loc)
+        .frame(width: size.width, height: size.height).clipped()
+        .environment(\.agyTheme, theme).environment(\.localizer, loc)
     }
 
-    // MARK: 4:5 Portrait Composition (600 × 750 @2x = 1200 × 1500)
-
-    private var portraitBody: some View {
-        VStack(spacing: 0) {
-            masthead(compact: false)
-
-            specimenRule
-
-            kpiStrip(compact: false)
-
-            specimenRule
-
-            // Plate 01: 24H Polar Chronometer
-            VStack(alignment: .leading, spacing: 8) {
-                plateHeader(index: "01", title: loc("specimenPolarLabel"), rightTag: peakWindowTag)
-                SpecimenPolarCanvas(
-                    arcs: snapshot.polarArcs,
-                    dayKeys: snapshot.weekDayKeys,
-                    todayKey: snapshot.todayKey,
-                    peakWindowLabel: snapshot.archetype.peakWindowLabel,
-                    theme: theme
-                )
-                .frame(maxWidth: .infinity)
-                .frame(height: 256)
+    private func plate<Content: View>(
+        _ index: String, _ title: String, _ rightTag: String,
+        spacing: CGFloat, padH: CGFloat, padV: CGFloat, fixedH: CGFloat?,
+        @ViewBuilder content: () -> Content
+    ) -> some View {
+        VStack(alignment: .leading, spacing: spacing) {
+            HStack(spacing: 6) {
+                monoText(index, 8.2, weight: .bold, color: theme.accent).fixedSize()
+                monoText(title.uppercased(), 8.2, weight: .semibold, color: theme.inkSecondary, tracking: 0.8).lineLimit(1).minimumScaleFactor(0.85)
+                Spacer(minLength: 6)
+                monoText(rightTag.uppercased(), 7.8, weight: .medium, color: theme.inkMuted, tabular: true).fixedSize()
             }
-            .padding(.horizontal, 18)
-            .padding(.vertical, 14)
-
-            specimenRule
-
-            // Plate 02: Annual Topographic Contour Strip + Monthly Elevation
-            VStack(alignment: .leading, spacing: 8) {
-                plateHeader(
-                    index: "02",
-                    title: "\(loc("specimenTopographyLabel")) // \(snapshot.yearLabel)",
-                    rightTag: String(format: "%@ %dD", loc("timeStreak").uppercased(), snapshot.longestStreakDays)
-                )
-                SpecimenContourStripCanvas(
-                    field: snapshot.yearContourField,
-                    monthlyHours: snapshot.yearMonthlyHours,
-                    year: snapshot.yearLabel,
-                    theme: theme
-                )
-                .frame(maxWidth: .infinity)
-                .frame(height: 148)
-            }
-            .padding(.horizontal, 18)
-            .padding(.vertical, 14)
-
-            Spacer(minLength: 0)
-
-            specimenRule
-
-            colophonBar(compact: false)
+            content()
+                .frame(maxWidth: .infinity, maxHeight: fixedH == nil ? .infinity : nil)
+                .frame(height: fixedH)
         }
-        .background(theme.surfaceRaised.opacity(theme.isDark ? 0.14 : 0.35))
-        .overlay(Rectangle().stroke(theme.hairlineStrong, lineWidth: 1))
-    }
-
-    // MARK: 16:9 Wide Composition (800 × 450 @2x = 1600 × 900)
-
-    private var landscapeBody: some View {
-        VStack(spacing: 0) {
-            masthead(compact: true)
-
-            specimenRule
-
-            HStack(spacing: 0) {
-                // Left column: 24H Polar Chronometer centerpiece
-                VStack(alignment: .leading, spacing: 6) {
-                    plateHeader(index: "01", title: loc("specimenPolarLabel"), rightTag: snapshot.archetype.peakWindowLabel)
-                    SpecimenPolarCanvas(
-                        arcs: snapshot.polarArcs,
-                        dayKeys: snapshot.weekDayKeys,
-                        todayKey: snapshot.todayKey,
-                        peakWindowLabel: snapshot.archetype.peakWindowLabel,
-                        theme: theme
-                    )
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                }
-                .padding(.horizontal, 16)
-                .padding(.vertical, 12)
-                .frame(width: 304)
-
-                Rectangle()
-                    .fill(theme.hairline)
-                    .frame(width: 1)
-
-                // Right column: KPI Strip + Annual Topographic Contour Strip
-                VStack(spacing: 0) {
-                    kpiStrip(compact: true)
-
-                    specimenRule
-
-                    VStack(alignment: .leading, spacing: 8) {
-                        plateHeader(
-                            index: "02",
-                            title: "\(loc("specimenTopographyLabel")) // \(snapshot.yearLabel)",
-                            rightTag: String(format: "%@ %dD", loc("timeStreak").uppercased(), snapshot.longestStreakDays)
-                        )
-                        SpecimenContourStripCanvas(
-                            field: snapshot.yearContourField,
-                            monthlyHours: snapshot.yearMonthlyHours,
-                            year: snapshot.yearLabel,
-                            theme: theme
-                        )
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    }
-                    .padding(.horizontal, 16)
-                    .padding(.vertical, 12)
-                }
-                .frame(maxWidth: .infinity)
-            }
-            .frame(maxHeight: .infinity)
-
-            specimenRule
-
-            colophonBar(compact: true)
-        }
-        .background(theme.surfaceRaised.opacity(theme.isDark ? 0.14 : 0.35))
-        .overlay(Rectangle().stroke(theme.hairlineStrong, lineWidth: 1))
-    }
-
-    // MARK: Shared Archival Sub-Blocks
-
-    private var specimenRule: some View {
-        Rectangle()
-            .fill(theme.hairline)
-            .frame(height: 1)
-    }
-
-    private var peakWindowTag: String {
-        "\(loc("specimenPeakWindow").uppercased()) \(snapshot.archetype.peakWindowLabel)"
+        .padding(.horizontal, padH).padding(.vertical, padV)
     }
 
     private func masthead(compact: Bool) -> some View {
-        HStack(alignment: .center, spacing: 12) {
+        HStack(spacing: 12) {
             HStack(spacing: 9) {
-                LogoShape()
-                    .fill(theme.accent)
-                    .frame(width: compact ? 16 : 19, height: compact ? 16 : 19)
-
+                LogoShape().fill(theme.accent).frame(width: compact ? 16 : 19, height: compact ? 16 : 19)
                 VStack(alignment: .leading, spacing: 2) {
                     HStack(spacing: 6) {
-                        Text("AGY // TELEMETRY SPECIMEN")
-                            .font(.system(size: compact ? 10 : 11, weight: .bold, design: .monospaced))
-                            .tracking(1.6)
-                            .foregroundColor(theme.inkPrimary)
-                        Text(snapshot.periodLabel)
-                            .font(.system(size: compact ? 9.5 : 10.5, weight: .semibold, design: .monospaced))
-                            .foregroundColor(theme.accent)
+                        monoText("AGY // TELEMETRY SPECIMEN", compact ? 10 : 11, weight: .bold, color: theme.inkPrimary, tracking: 1.6)
+                        monoText(snapshot.periodLabel, compact ? 9.5 : 10.5, weight: .semibold, color: theme.accent)
                     }
-                    Text("\(loc("specimenSubtitle")) · \(snapshot.generatedDateKey)")
-                        .font(.system(size: compact ? 7.5 : 8, weight: .regular, design: .monospaced))
-                        .tracking(0.9)
-                        .foregroundColor(theme.inkMuted)
+                    monoText("\(loc("specimenSubtitle")) · \(snapshot.generatedDateKey)", compact ? 7.5 : 8, color: theme.inkMuted, tracking: 0.9)
                 }
             }
-
             Spacer(minLength: 8)
-
-            // Inverted carbon operator archetype stamp
             HStack(spacing: 6) {
-                Rectangle()
-                    .fill(theme.accent)
-                    .frame(width: 4.5, height: 4.5)
-                    .rotationEffect(.degrees(45))
-                Text(snapshot.archetype.kind.localizedTitle(loc).uppercased())
-                    .font(.system(size: compact ? 8.5 : 9.5, weight: .bold, design: .monospaced))
-                    .tracking(1.1)
-                    .foregroundColor(theme.invertedInk)
+                Rectangle().fill(theme.accent).frame(width: 4.5, height: 4.5).rotationEffect(.degrees(45))
+                monoText(snapshot.archetype.kind.localizedTitle(loc).uppercased(), compact ? 8.5 : 9.5,
+                         weight: .bold, color: theme.invertedInk, tracking: 1.1)
             }
-            .padding(.horizontal, compact ? 9 : 11)
-            .padding(.vertical, compact ? 5 : 6)
-            .background(theme.invertedBg)
+            .padding(.horizontal, compact ? 9 : 11).padding(.vertical, compact ? 5 : 6).background(theme.invertedBg)
         }
-        .padding(.horizontal, compact ? 16 : 18)
-        .padding(.vertical, compact ? 11 : 14)
+        .padding(.horizontal, compact ? 16 : 18).padding(.vertical, compact ? 11 : 14)
     }
 
     private func kpiStrip(compact: Bool) -> some View {
-        let tokStr = formatTokensShort(snapshot.totalTokens).uppercased()
-        let hrsStr = snapshot.activeHours >= 10
-            ? String(format: "%.0fH", snapshot.activeHours)
-            : String(format: "%.1fH", snapshot.activeHours)
-        let daysStr = "\(snapshot.activeDays)D"
-        let cacheSub = snapshot.archetype.cacheHitPercent.map { "\($0)% HIT" } ?? "--"
-
-        return HStack(spacing: 0) {
-            kpiCell(
-                label: loc("specimenTokensLabel"),
-                value: tokStr,
-                sub: formatCost(snapshot.totalCost),
-                accentValue: false,
-                compact: compact
-            )
-            Rectangle().fill(theme.hairline).frame(width: 1)
-            kpiCell(
-                label: loc("specimenHoursLabel"),
-                value: hrsStr,
-                sub: snapshot.archetype.peakWindowLabel,
-                accentValue: false,
-                compact: compact
-            )
-            Rectangle().fill(theme.hairline).frame(width: 1)
-            kpiCell(
-                label: loc("specimenDaysLabel"),
-                value: daysStr,
-                sub: "\(snapshot.longestStreakDays)D MAX",
-                accentValue: false,
-                compact: compact
-            )
-            Rectangle().fill(theme.hairline).frame(width: 1)
-            kpiCell(
-                label: loc("specimenCacheLabel"),
-                value: snapshot.archetype.cacheGrade,
-                sub: cacheSub,
-                accentValue: true,
-                compact: compact
-            )
+        let hrs = String(format: snapshot.activeHours >= 10 ? "%.0fH" : "%.1fH", snapshot.activeHours)
+        let cells: [(String, String, String, Bool)] = [
+            (loc("specimenTokensLabel"), formatTokensShort(snapshot.totalTokens).uppercased(), formatCost(snapshot.totalCost), false),
+            (loc("specimenHoursLabel"), hrs, snapshot.archetype.peakWindowLabel, false),
+            (loc("specimenDaysLabel"), "\(snapshot.activeDays)D", "\(snapshot.longestStreakDays)D MAX", false),
+            (loc("specimenCacheLabel"), snapshot.archetype.cacheGrade, snapshot.archetype.cacheHitPercent.map { "\($0)% HIT" } ?? "--", true),
+        ]
+        return DividedRow(items: cells) { _, c in
+            VStack(alignment: .leading, spacing: compact ? 2 : 3) {
+                monoText(c.0.uppercased(), compact ? 7.2 : 7.8, weight: .medium, color: theme.inkMuted, tracking: 0.9).lineLimit(1)
+                monoText(c.1, compact ? 22 : 27, weight: .ultraLight, color: c.3 ? theme.accent : theme.inkPrimary, tabular: true)
+                    .lineLimit(1).minimumScaleFactor(0.75)
+                monoText(c.2.uppercased(), compact ? 7.2 : 7.8, weight: .medium, color: theme.inkSecondary, tabular: true).lineLimit(1)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, compact ? 12 : 16).padding(.vertical, compact ? 9 : 12)
         }
-        .fixedSize(horizontal: false, vertical: true)
-    }
-
-    private func kpiCell(
-        label: String,
-        value: String,
-        sub: String,
-        accentValue: Bool,
-        compact: Bool
-    ) -> some View {
-        VStack(alignment: .leading, spacing: compact ? 2 : 3) {
-            Text(label.uppercased())
-                .font(.system(size: compact ? 7.2 : 7.8, weight: .medium, design: .monospaced))
-                .tracking(0.9)
-                .foregroundColor(theme.inkMuted)
-                .lineLimit(1)
-            Text(value)
-                .font(.system(size: compact ? 22 : 27, weight: .ultraLight, design: .monospaced))
-                .monospacedDigit()
-                .foregroundColor(accentValue ? theme.accent : theme.inkPrimary)
-                .lineLimit(1)
-                .minimumScaleFactor(0.75)
-            Text(sub.uppercased())
-                .font(.system(size: compact ? 7.2 : 7.8, weight: .medium, design: .monospaced))
-                .monospacedDigit()
-                .foregroundColor(theme.inkSecondary)
-                .lineLimit(1)
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(.horizontal, compact ? 12 : 16)
-        .padding(.vertical, compact ? 9 : 12)
-    }
-
-    private func plateHeader(index: String, title: String, rightTag: String) -> some View {
-        HStack(spacing: 6) {
-            Text(index)
-                .font(.system(size: 8.2, weight: .bold, design: .monospaced))
-                .foregroundColor(theme.accent)
-                .lineLimit(1)
-                .fixedSize()
-            Text(title.uppercased())
-                .font(.system(size: 8.2, weight: .semibold, design: .monospaced))
-                .tracking(0.8)
-                .foregroundColor(theme.inkSecondary)
-                .lineLimit(1)
-                .minimumScaleFactor(0.85)
-            Spacer(minLength: 6)
-            Text(rightTag.uppercased())
-                .font(.system(size: 7.8, weight: .medium, design: .monospaced))
-                .monospacedDigit()
-                .foregroundColor(theme.inkMuted)
-                .lineLimit(1)
-                .fixedSize()
-        }
+        .environment(\.agyTheme, theme)
     }
 
     private func colophonBar(compact: Bool) -> some View {
         HStack(spacing: 8) {
             if !snapshot.topModels.isEmpty {
                 HStack(spacing: 7) {
-                    Text(loc("specimenModelMixLabel").uppercased())
-                        .font(.system(size: 7.4, weight: .semibold, design: .monospaced))
-                        .tracking(0.7)
-                        .foregroundColor(theme.inkMuted)
-                        .lineLimit(1)
-                        .fixedSize()
-                    ForEach(Array(snapshot.topModels.prefix(3).enumerated()), id: \.offset) { _, entry in
+                    monoText(loc("specimenModelMixLabel").uppercased(), 7.4, weight: .semibold, color: theme.inkMuted, tracking: 0.7).fixedSize()
+                    ForEach(Array(snapshot.topModels.prefix(3).enumerated()), id: \.offset) { _, e in
                         HStack(spacing: 3.5) {
-                            Rectangle()
-                                .fill(theme.modelColor(entry.modelClass))
-                                .frame(width: 5.5, height: 5.5)
-                            Text("\(entry.code) \(Int((entry.share * 100.0).rounded()))%")
-                                .font(.system(size: 7.8, weight: .medium, design: .monospaced))
-                                .monospacedDigit()
-                                .foregroundColor(theme.inkSecondary)
-                                .lineLimit(1)
-                                .fixedSize()
+                            Rectangle().fill(theme.modelColor(e.modelClass)).frame(width: 5.5, height: 5.5)
+                            monoText("\(e.code) \(Int((e.share * 100).rounded()))%", 7.8, weight: .medium, color: theme.inkSecondary, tabular: true).fixedSize()
                         }
                     }
                 }
             }
-
             Spacer(minLength: 6)
-
-            Text("\(snapshot.themePreset.rawValue.uppercased()) · AGYMONITOR")
-                .font(.system(size: 7.6, weight: .medium, design: .monospaced))
-                .tracking(0.8)
-                .foregroundColor(theme.inkMuted)
-                .lineLimit(1)
-                .fixedSize()
+            monoText("\(snapshot.themePreset.rawValue.uppercased()) · AGYMONITOR", 7.6, weight: .medium, color: theme.inkMuted, tracking: 0.8).fixedSize()
         }
-        .padding(.horizontal, compact ? 16 : 18)
-        .padding(.vertical, compact ? 9 : 11)
+        .padding(.horizontal, compact ? 16 : 18).padding(.vertical, compact ? 9 : 11)
     }
-}
 
-// MARK: - Swiss Print Crop Marks Canvas (+)
-
-private struct SpecimenCropMarksCanvas: View {
-    let theme: AGYTheme
-
-    var body: some View {
+    private var polarCanvas: some View {
         Canvas { context, size in
-            let inset: CGFloat = 12.0
-            let arm: CGFloat = 5.5
-            let points = [
-                CGPoint(x: inset, y: inset),
-                CGPoint(x: size.width - inset, y: inset),
-                CGPoint(x: inset, y: size.height - inset),
-                CGPoint(x: size.width - inset, y: size.height - inset),
-            ]
-            var marks = Path()
-            for pt in points {
-                marks.move(to: CGPoint(x: pt.x - arm, y: pt.y))
-                marks.addLine(to: CGPoint(x: pt.x + arm, y: pt.y))
-                marks.move(to: CGPoint(x: pt.x, y: pt.y - arm))
-                marks.addLine(to: CGPoint(x: pt.x, y: pt.y + arm))
+            var ctx = context
+            let center = CGPoint(x: size.width * 0.5, y: size.height * 0.5)
+            let outerR = max(44.0, min(size.width, size.height) * 0.5 - 24.0)
+            let ringStep = outerR * 0.088, weekendGap = ringStep * 0.42, bezelR = outerR + 8.5
+            let ringR: (Int) -> CGFloat = {
+                CGFloat(InstrumentMath.polarRingRadius(dayIndex: $0, outerRadius: Double(outerR), ringStep: Double(ringStep), weekendGap: Double(weekendGap)))
             }
-            context.stroke(marks, with: .color(theme.reticle.opacity(0.85)), lineWidth: 0.9)
-        }
-        .allowsHitTesting(false)
-    }
-}
+            let hubR = max(14.0, ringR(6) - ringStep * 0.95)
+            drawPolarBezel(in: &ctx, center: center, bezelR: bezelR, compassR: bezelR + 4.5, hubR: hubR, detailed: false, theme: theme)
 
-// MARK: - Specimen Polar Chronometer Canvas (Static Archival Plate)
-
-private struct SpecimenPolarCanvas: View {
-    let arcs: [PolarArc]
-    let dayKeys: [String]
-    let todayKey: String
-    let peakWindowLabel: String
-    let theme: AGYTheme
-
-    var body: some View {
-        Canvas { context, size in
-            let cx = size.width * 0.5
-            let cy = size.height * 0.5
-            let center = CGPoint(x: cx, y: cy)
-            let fitRadius = min(size.width, size.height) * 0.5
-            let outerR = max(44.0, fitRadius - 24.0)
-            let ringStep = outerR * 0.088
-            let weekendGap = ringStep * 0.42
-            let bezelR = outerR + 8.5
-            let compassR = bezelR + 4.5
-            let sunR = CGFloat(InstrumentMath.polarRingRadius(
-                dayIndex: 6,
-                outerRadius: Double(outerR),
-                ringStep: Double(ringStep),
-                weekendGap: Double(weekendGap)
-            ))
-            let hubR = max(14.0, sunR - ringStep * 0.95)
-
-            // 1. Cardinal & octant spokes
-            var cardinal = Path()
-            var octant = Path()
-            for hour in [0, 6, 12, 18] {
-                let ang = InstrumentMath.polarAngle(secondsOfDay: hour * 3600)
-                cardinal.move(to: CGPoint(x: cx + CGFloat(cos(ang)) * hubR, y: cy + CGFloat(sin(ang)) * hubR))
-                cardinal.addLine(to: CGPoint(x: cx + CGFloat(cos(ang)) * bezelR, y: cy + CGFloat(sin(ang)) * bezelR))
+            var rings = Path(), wk = Path(), we = Path(), hi = Path()
+            for i in 0..<7 { rings.addEllipse(in: .centered(at: center, radius: ringR(i))) }
+            ctx.stroke(rings, with: .color(theme.hairline.opacity(0.75)), lineWidth: 0.65)
+            let peakArc = snapshot.polarArcs.filter(\.inMonth).max { $0.interval.durationSeconds < $1.interval.durationSeconds }
+            for arc in snapshot.polarArcs {
+                let r = ringR(arc.dayIndex)
+                if arc.dayKey == snapshot.todayKey || arc == peakArc { hi.addArcSegment(center: center, radius: r, start: arc.startAngle, end: arc.endAngle) }
+                else if arc.dayIndex >= 5 { we.addArcSegment(center: center, radius: r, start: arc.startAngle, end: arc.endAngle) }
+                else { wk.addArcSegment(center: center, radius: r, start: arc.startAngle, end: arc.endAngle) }
             }
-            for hour in [3, 9, 15, 21] {
-                let ang = InstrumentMath.polarAngle(secondsOfDay: hour * 3600)
-                octant.move(to: CGPoint(x: cx + CGFloat(cos(ang)) * hubR, y: cy + CGFloat(sin(ang)) * hubR))
-                octant.addLine(to: CGPoint(x: cx + CGFloat(cos(ang)) * bezelR, y: cy + CGFloat(sin(ang)) * bezelR))
+            ctx.strokeIfNonEmpty(wk, color: theme.accentSecondary.opacity(theme.isDark ? 0.86 : 0.80), lineWidth: 2.8)
+            ctx.strokeIfNonEmpty(we, color: theme.inkSecondary.opacity(0.65), lineWidth: 2.3)
+            if !hi.isEmpty {
+                if theme.isDark { ctx.stroke(hi, with: .color(theme.accent.opacity(0.24)), style: StrokeStyle(lineWidth: 6, lineCap: .round)) }
+                ctx.stroke(hi, with: .color(theme.accent), lineWidth: 3.1)
             }
-            context.stroke(octant, with: .color(theme.hairline.opacity(0.42)), style: StrokeStyle(lineWidth: 0.55, dash: [2, 3]))
-            context.stroke(cardinal, with: .color(theme.hairlineStrong.opacity(0.45)), lineWidth: 0.65)
-
-            // 2. Bezel & chapter rings + 24h ticks
-            context.stroke(
-                Path(ellipseIn: CGRect(x: cx - compassR, y: cy - compassR, width: compassR * 2, height: compassR * 2)),
-                with: .color(theme.hairline.opacity(0.45)),
-                lineWidth: 0.5
-            )
-            context.stroke(
-                Path(ellipseIn: CGRect(x: cx - bezelR, y: cy - bezelR, width: bezelR * 2, height: bezelR * 2)),
-                with: .color(theme.hairlineStrong.opacity(0.85)),
-                lineWidth: 0.85
-            )
-
-            var majorTicks = Path()
-            var minorTicks = Path()
-            for h in 0..<24 {
-                let ang = InstrumentMath.polarAngle(secondsOfDay: h * 3600)
-                let isMajor = (h % 6 == 0)
-                let tIn = bezelR - (isMajor ? 4.2 : 2.0)
-                let tOut = bezelR + (isMajor ? 3.2 : 1.2)
-                let p0 = CGPoint(x: cx + CGFloat(cos(ang)) * tIn, y: cy + CGFloat(sin(ang)) * tIn)
-                let p1 = CGPoint(x: cx + CGFloat(cos(ang)) * tOut, y: cy + CGFloat(sin(ang)) * tOut)
-                if isMajor {
-                    majorTicks.move(to: p0)
-                    majorTicks.addLine(to: p1)
-                } else {
-                    minorTicks.move(to: p0)
-                    minorTicks.addLine(to: p1)
-                }
-            }
-            context.stroke(minorTicks, with: .color(theme.hairlineStrong.opacity(0.65)), lineWidth: 0.55)
-            context.stroke(majorTicks, with: .color(theme.inkPrimary.opacity(0.8)), lineWidth: 1.0)
-
-            // 3. Hour numerals (00 / 06 / 12 / 18)
-            let labelR = bezelR + 12.0
-            for (h, txt) in [(0, "00"), (6, "06"), (12, "12"), (18, "18")] {
-                let ang = InstrumentMath.polarAngle(secondsOfDay: h * 3600)
-                let pos = CGPoint(x: cx + CGFloat(cos(ang)) * labelR, y: cy + CGFloat(sin(ang)) * labelR)
-                context.draw(
-                    Text(txt)
-                        .font(.system(size: 8.0, weight: .semibold, design: .monospaced))
-                        .foregroundColor(theme.inkSecondary),
-                    at: pos
-                )
-            }
-
-            // 4. Seven 5+2 concentric rings
-            var rings = Path()
-            for idx in 0..<7 {
-                let r = CGFloat(InstrumentMath.polarRingRadius(
-                    dayIndex: idx,
-                    outerRadius: Double(outerR),
-                    ringStep: Double(ringStep),
-                    weekendGap: Double(weekendGap)
-                ))
-                rings.addEllipse(in: CGRect(x: cx - r, y: cy - r, width: r * 2, height: r * 2))
-            }
-            context.stroke(rings, with: .color(theme.hairline.opacity(0.75)), lineWidth: 0.65)
-
-            // 5. Activity arcs
-            var weekdayArcs = Path()
-            var weekendArcs = Path()
-            var highlightArcs = Path()
-            let peakArc = arcs.filter { $0.inMonth }.max { $0.interval.durationSeconds < $1.interval.durationSeconds }
-
-            for arc in arcs {
-                let r = CGFloat(InstrumentMath.polarRingRadius(
-                    dayIndex: arc.dayIndex,
-                    outerRadius: Double(outerR),
-                    ringStep: Double(ringStep),
-                    weekendGap: Double(weekendGap)
-                ))
-                var target = Path()
-                let s = arc.startAngle
-                let e = arc.endAngle
-                target.move(to: CGPoint(x: cx + CGFloat(cos(s)) * r, y: cy + CGFloat(sin(s)) * r))
-                target.addArc(center: center, radius: r, startAngle: .radians(s), endAngle: .radians(e), clockwise: false)
-
-                if arc.dayKey == todayKey || arc == peakArc {
-                    highlightArcs.addPath(target)
-                } else if arc.dayIndex >= 5 {
-                    weekendArcs.addPath(target)
-                } else {
-                    weekdayArcs.addPath(target)
-                }
-            }
-
-            if !weekdayArcs.isEmpty {
-                context.stroke(
-                    weekdayArcs,
-                    with: .color(theme.accentSecondary.opacity(theme.isDark ? 0.86 : 0.80)),
-                    style: StrokeStyle(lineWidth: 2.8, lineCap: .butt)
-                )
-            }
-            if !weekendArcs.isEmpty {
-                context.stroke(
-                    weekendArcs,
-                    with: .color(theme.inkSecondary.opacity(0.65)),
-                    style: StrokeStyle(lineWidth: 2.3, lineCap: .butt)
-                )
-            }
-            if !highlightArcs.isEmpty {
-                if theme.isDark {
-                    context.stroke(
-                        highlightArcs,
-                        with: .color(theme.accent.opacity(0.24)),
-                        style: StrokeStyle(lineWidth: 6.0, lineCap: .round)
-                    )
-                }
-                context.stroke(
-                    highlightArcs,
-                    with: .color(theme.accent),
-                    style: StrokeStyle(lineWidth: 3.1, lineCap: .butt)
-                )
-            }
-
-            // 6. Center Horological Hub
-            let hubRect = CGRect(x: cx - hubR, y: cy - hubR, width: hubR * 2, height: hubR * 2)
-            context.fill(Path(ellipseIn: hubRect), with: .color(theme.canvas.opacity(0.95)))
-            context.stroke(Path(ellipseIn: hubRect), with: .color(theme.hairlineStrong), lineWidth: 0.75)
-
-            context.draw(
-                Text("24H")
-                    .font(.system(size: 8.5, weight: .bold, design: .monospaced))
-                    .foregroundColor(theme.accent),
-                at: CGPoint(x: cx, y: cy - 4.5)
-            )
-            context.draw(
-                Text(peakWindowLabel == "--" ? "MON–SUN" : peakWindowLabel)
-                    .font(.system(size: 6.6, weight: .medium, design: .monospaced))
-                    .foregroundColor(theme.inkMuted),
-                at: CGPoint(x: cx, y: cy + 5.5)
-            )
+            ctx.fillCircle(at: center, radius: hubR, color: theme.canvas.opacity(0.95))
+            ctx.strokeCircle(at: center, radius: hubR, color: theme.hairlineStrong, lineWidth: 0.75)
+            ctx.drawMono("24H", size: 8.5, weight: .bold, color: theme.accent, at: CGPoint(x: center.x, y: center.y - 4.5))
+            let pw = snapshot.archetype.peakWindowLabel
+            ctx.drawMono(pw == "--" ? "MON–SUN" : pw, size: 6.6, weight: .medium, color: theme.inkMuted, at: CGPoint(x: center.x, y: center.y + 5.5))
         }
         .allowsHitTesting(false)
     }
-}
 
-// MARK: - Specimen Year Topographic Contour + Monthly Elevation Canvas
-
-private struct SpecimenContourStripCanvas: View {
-    let field: ContourFieldResult
-    let monthlyHours: [Double]
-    let year: Int
-    let theme: AGYTheme
-
-    var body: some View {
+    private var contourCanvas: some View {
         Canvas { context, size in
-            let monthlyStripH: CGFloat = 34.0
-            let gapH: CGFloat = 8.0
-            let topoH = max(44.0, size.height - monthlyStripH - gapH)
+            var ctx = context
+            let field = snapshot.yearContourField, monthly = snapshot.yearMonthlyHours
+            let stripH: CGFloat = 34, gapH: CGFloat = 8, topoH = max(44, size.height - stripH - gapH)
             let topoRect = CGRect(x: 0, y: 0, width: size.width, height: topoH)
-            let monthRect = CGRect(x: 0, y: topoH + gapH, width: size.width, height: monthlyStripH)
+            let monthRect = CGRect(x: 0, y: topoH + gapH, width: size.width, height: stripH)
+            ctx.fillRect(topoRect, color: theme.surface.opacity(theme.isDark ? 0.40 : 0.45))
 
-            // 1. Topographic Plot Box
-            context.fill(Path(topoRect), with: .color(theme.surface.opacity(theme.isDark ? 0.40 : 0.45)))
-
-            let monthCols = TimeLogic.monthLabelColumns(year: year).map(\.col)
             var meridians = Path()
-            for col in monthCols where col > 0 {
-                let mx = topoRect.minX + topoRect.width * CGFloat(col) / 53.0
-                meridians.move(to: CGPoint(x: mx, y: topoRect.minY))
-                meridians.addLine(to: CGPoint(x: mx, y: topoRect.maxY))
+            for col in TimeLogic.monthLabelColumns(year: snapshot.yearLabel).map(\.col) where col > 0 {
+                let mx = topoRect.width * CGFloat(col) / 53.0
+                meridians.addSegment(CGPoint(x: mx, y: 0), CGPoint(x: mx, y: topoH))
             }
-            context.stroke(meridians, with: .color(theme.hairline.opacity(0.65)), lineWidth: 0.6)
+            ctx.stroke(meridians, with: .color(theme.hairline.opacity(0.65)), lineWidth: 0.6)
 
-            let padY: CGFloat = 8.0
-            let innerH = max(20.0, topoRect.height - padY * 2)
+            let padY: CGFloat = 8, innerH = max(20, topoH - padY * 2)
             let cutoffX = field.cutoffNormX.map { CGFloat($0) * topoRect.width } ?? topoRect.width
-
-            func pt(_ p: Point2D) -> CGPoint {
-                CGPoint(x: CGFloat(p.x) * topoRect.width, y: padY + CGFloat(p.y) * innerH)
-            }
-
+            let pt: (Point2D) -> CGPoint = { CGPoint(x: CGFloat($0.x) * topoRect.width, y: padY + CGFloat($0.y) * innerH) }
             if !field.levels.isEmpty {
-                var clipped = context
+                var clipped = ctx
                 clipped.clip(to: Path(CGRect(x: 0, y: 0, width: cutoffX, height: topoH)))
-
-                let totalLevels = field.levels.count
-                for lvl in field.levels {
-                    guard !lvl.segments.isEmpty else { continue }
-                    var path = Path()
-                    for seg in lvl.segments {
-                        path.move(to: pt(seg.a))
-                        path.addLine(to: pt(seg.b))
-                    }
-                    let norm = totalLevels > 1 ? Double(lvl.level) / Double(totalLevels - 1) : 1.0
-                    let isPeak = (lvl.level == totalLevels - 1)
-                    if isPeak {
-                        if theme.isDark {
-                            clipped.stroke(path, with: .color(theme.accent.opacity(0.22)), lineWidth: 3.2)
-                        }
-                        clipped.stroke(path, with: .color(theme.accent), lineWidth: 1.2)
-                    } else if norm >= 0.55 {
-                        let t = (norm - 0.55) / 0.45
-                        clipped.stroke(path, with: .color(theme.accent.opacity(0.45 + t * 0.35)), lineWidth: 0.85)
-                    } else {
-                        let t = norm / 0.55
-                        clipped.stroke(path, with: .color(theme.accentSecondary.opacity(0.24 + t * 0.52)), lineWidth: 0.65)
-                    }
-                }
-
-                // Peak markers (H)
-                for (idx, peak) in field.peaks.enumerated() {
-                    let p = pt(Point2D(x: peak.x, y: peak.y))
-                    let r: CGFloat = idx == 0 ? 4.5 : 3.6
-                    let circle = Path(ellipseIn: CGRect(x: p.x - r, y: p.y - r, width: r * 2, height: r * 2))
-                    clipped.fill(circle, with: .color(theme.canvas.opacity(0.92)))
-                    clipped.stroke(circle, with: .color(theme.accent.opacity(idx == 0 ? 1.0 : 0.78)), lineWidth: 0.85)
+                drawYearContourLevels(in: &clipped, levels: field.levels, pt: pt, theme: theme, specimenStyle: true)
+                for (idx, pk) in field.peaks.enumerated() {
+                    let p = pt(Point2D(x: pk.x, y: pk.y)), r: CGFloat = idx == 0 ? 4.5 : 3.6
+                    clipped.fillCircle(at: p, radius: r, color: theme.canvas.opacity(0.92))
+                    clipped.strokeCircle(at: p, radius: r, color: theme.accent.opacity(idx == 0 ? 1.0 : 0.78), lineWidth: 0.85)
                 }
             }
-
-            // Future hatch & NOW datum
-            if field.cutoffNormX != nil && cutoffX < topoRect.width - 1.0 {
-                let futureRect = CGRect(x: cutoffX, y: 0, width: topoRect.width - cutoffX, height: topoH)
-                context.fill(Path(futureRect), with: .color(theme.hairline.opacity(0.14)))
-                var hatch = Path()
-                var hx = futureRect.minX - futureRect.height
-                while hx < futureRect.maxX {
-                    let x0 = max(futureRect.minX, hx)
-                    let y0 = futureRect.maxY - max(0, futureRect.minX - hx)
-                    let x1 = min(futureRect.maxX, hx + futureRect.height)
-                    let y1 = futureRect.minY + max(0, (hx + futureRect.height) - futureRect.maxX)
-                    if x1 > x0 {
-                        hatch.move(to: CGPoint(x: x0, y: y0))
-                        hatch.addLine(to: CGPoint(x: x1, y: y1))
-                    }
-                    hx += 6.0
-                }
-                context.stroke(hatch, with: .color(theme.hairline.opacity(0.45)), lineWidth: 0.55)
-
-                var datum = Path()
-                datum.move(to: CGPoint(x: cutoffX, y: 0))
-                datum.addLine(to: CGPoint(x: cutoffX, y: topoH))
-                context.stroke(datum, with: .color(theme.accentSecondary.opacity(0.85)), style: StrokeStyle(lineWidth: 0.9, dash: [2.5, 2.0]))
+            if field.cutoffNormX != nil && cutoffX < topoRect.width - 1 {
+                drawYearFutureHatch(in: &ctx, cutoffX: cutoffX, size: CGSize(width: topoRect.width, height: topoH), step: 6.0, theme: theme)
+                ctx.strokeLine(CGPoint(x: cutoffX, y: 0), CGPoint(x: cutoffX, y: topoH), color: theme.accentSecondary.opacity(0.85), lineWidth: 0.9, dash: [2.5, 2.0])
             }
+            ctx.strokeRect(topoRect, color: theme.hairlineStrong.opacity(0.75), lineWidth: 0.75)
 
-            context.stroke(Path(topoRect), with: .color(theme.hairlineStrong.opacity(0.75)), lineWidth: 0.75)
-
-            // 2. 12-Month Micro-Elevation Strip
-            let maxMo = max(1.0, monthlyHours.max() ?? 0.0)
-            let peakMoIdx = monthlyHours.enumerated().max { $0.element < $1.element }?.offset
-            let monthLabels = ["J", "F", "M", "A", "M", "J", "J", "A", "S", "O", "N", "D"]
-            let barZoneH = max(12.0, monthRect.height - 12.0)
-            let cellW = monthRect.width / 12.0
-
+            let maxMo = max(1.0, monthly.max() ?? 0), peakMo = monthly.enumerated().max { $0.element < $1.element }?.offset
+            let barZoneH = max(12, monthRect.height - 12), cellW = monthRect.width / 12
             for m in 0..<12 {
-                let hrs = m < monthlyHours.count ? monthlyHours[m] : 0.0
-                let x0 = monthRect.minX + CGFloat(m) * cellW
-                let isPeak = (m == peakMoIdx && hrs > 0)
+                let hrs = m < monthly.count ? monthly[m] : 0, x0 = monthRect.minX + CGFloat(m) * cellW
+                let isPk = (m == peakMo && hrs > 0)
                 if hrs > 0 {
-                    let frac = CGFloat(min(1.0, max(0.08, hrs / maxMo)))
-                    let bh = barZoneH * frac
-                    let barRect = CGRect(
-                        x: x0 + 2.5,
-                        y: monthRect.minY + (barZoneH - bh),
-                        width: max(2.0, cellW - 5.0),
-                        height: bh
-                    )
-                    context.fill(
-                        Path(barRect),
-                        with: .color((isPeak ? theme.accent : theme.accentSecondary).opacity(isPeak ? 0.85 : 0.36))
-                    )
-                    context.fill(
-                        Path(CGRect(x: barRect.minX, y: barRect.minY, width: barRect.width, height: 1.5)),
-                        with: .color(isPeak ? theme.accent : theme.accentSecondary.opacity(0.85))
-                    )
+                    let bh = barZoneH * CGFloat(min(1, max(0.08, hrs / maxMo)))
+                    let r = CGRect(x: x0 + 2.5, y: monthRect.minY + (barZoneH - bh), width: max(2, cellW - 5), height: bh)
+                    let col = isPk ? theme.accent : theme.accentSecondary
+                    ctx.fillRect(r, color: col.opacity(isPk ? 0.85 : 0.36))
+                    ctx.fillRect(CGRect(x: r.minX, y: r.minY, width: r.width, height: 1.5), color: isPk ? col : col.opacity(0.85))
                 }
-                context.draw(
-                    Text(monthLabels[m])
-                        .font(.system(size: 7.0, weight: isPeak ? .bold : .regular, design: .monospaced))
-                        .foregroundColor(isPeak ? theme.accent : theme.inkMuted),
-                    at: CGPoint(x: x0 + cellW * 0.5, y: monthRect.maxY - 4.5)
-                )
+                ctx.drawMono(String(shortMonthNames[m].prefix(1)), size: 7, weight: isPk ? .bold : .regular,
+                             color: isPk ? theme.accent : theme.inkMuted, at: CGPoint(x: x0 + cellW * 0.5, y: monthRect.maxY - 4.5))
             }
         }
         .allowsHitTesting(false)
