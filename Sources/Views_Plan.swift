@@ -32,6 +32,61 @@ func quotaStatusColor(remaining: Int, useSecondaryAccent: Bool, theme: AGYTheme)
     remaining >= 30 ? quotaFamilyAccent(useSecondaryAccent: useSecondaryAccent, theme: theme) : (remaining >= 10 ? theme.signalAmber : theme.signalRed)
 }
 
+func formatQuotaBurnETADuration(_ seconds: TimeInterval, includeDays: Bool = true) -> String {
+    guard seconds.isFinite, seconds >= 0 else { return "<1m" }
+    if seconds < 60 { return "<1m" }
+    if seconds < 3600 { return "\(Int(seconds / 60))m" }
+    if !includeDays || seconds < 86400 {
+        let h = Int(seconds / 3600), m = Int((seconds.truncatingRemainder(dividingBy: 3600)) / 60)
+        return (h >= 10 || m == 0) ? "\(h)h" : "\(h)h\(m)m"
+    }
+    let d = Int(seconds / 86400), h = Int((seconds.truncatingRemainder(dividingBy: 86400)) / 3600)
+    return h > 0 ? "\(d)d\(h)h" : "\(d)d"
+}
+
+func formatQuotaBurnRate(_ burnPctPerHour: Double) -> String {
+    guard burnPctPerHour.isFinite, burnPctPerHour > 0 else { return "0%/h" }
+    if burnPctPerHour >= 10 { return "\(Int(burnPctPerHour.rounded()))%/h" }
+    return String(format: "%.1f%%/h", locale: Locale(identifier: "en_US_POSIX"), burnPctPerHour)
+}
+
+func formatQuotaBurnETABadge(
+    projection: QuotaBurnProjection,
+    driver: ActiveTopologyDriver,
+    includeDays: Bool,
+    includeTopology: Bool = true
+) -> String? {
+    guard projection.willExhaustBeforeReset, let secs = projection.secondsToExhaustion else { return nil }
+    let dur = formatQuotaBurnETADuration(secs, includeDays: includeDays)
+    if includeTopology, let tag = driver.badgeText { return "ETA \(dur) · \(tag)" }
+    return "ETA \(dur)"
+}
+
+func quotaBurnAlertColor(projection: QuotaBurnProjection, remaining: Int, windowSec: TimeInterval, theme: AGYTheme) -> Color {
+    let urgentSec: TimeInterval = windowSec >= QuotaPaceLogic.sevenDayWindowSeconds ? (6 * 3600) : (30 * 60)
+    if remaining < 15 || (projection.secondsToExhaustion.map { $0 <= urgentSec } == true) {
+        return theme.signalRed
+    }
+    return theme.signalAmber
+}
+
+func formatQuotaBurnTooltip(
+    projection: QuotaBurnProjection?,
+    driver: ActiveTopologyDriver,
+    includeDays: Bool
+) -> String {
+    guard let proj = projection, proj.burnPctPerHour >= 0.1 else { return "" }
+    let rate = formatQuotaBurnRate(proj.burnPctPerHour)
+    if proj.willExhaustBeforeReset,
+       let eta = formatQuotaBurnETABadge(projection: proj, driver: driver, includeDays: includeDays) {
+        return "\(eta) · \(rate)"
+    }
+    if let secs = proj.secondsToExhaustion {
+        return "BURN \(rate) · ETA \(formatQuotaBurnETADuration(secs, includeDays: includeDays))"
+    }
+    return "BURN \(rate)"
+}
+
 // MARK: - Plan Tab View
 
 struct SubscriptionView: View {
@@ -80,6 +135,12 @@ struct SubscriptionView: View {
 
     @ViewBuilder
     private func quotaSections(_ q: OAuthUsage, notice: QuotaRefreshNotice, isRefreshing: Bool) -> some View {
+        let now = Date()
+        let topologyDriver = store.activeTopologyDriver
+        let gemini5hProj = store.quotaBurnProjection(for: QuotaBurnProjector.gemini5hKey, now: now)
+        let claude5hProj = store.quotaBurnProjection(for: QuotaBurnProjector.claude5hKey, now: now)
+        let geminiWeeklyProj = store.quotaBurnProjection(for: QuotaBurnProjector.geminiWeeklyKey, now: now)
+        let claudeWeeklyProj = store.quotaBurnProjection(for: QuotaBurnProjector.claudeWeeklyKey, now: now)
         let geminiWeekly = q.scopedModelLimits.filter { $0.scope?.model?.id == "gemini_weekly" }
         let claudeWeekly = q.scopedModelLimits.filter { $0.scope?.model?.id == "claude_partner_weekly" }
         let customScoped = q.scopedModelLimits.filter {
@@ -100,28 +161,46 @@ struct SubscriptionView: View {
 
         if store.visualMode == .instrument {
             if hasPrimary {
-                OrbitalPlanDeck(quota: q, geminiWeeklyLimits: geminiWeekly, claudeWeeklyLimits: claudeWeekly, hasGemini5h: hasGemini5h, hasClaude5h: hasClaude5h)
+                OrbitalPlanDeck(
+                    quota: q,
+                    geminiWeeklyLimits: geminiWeekly,
+                    claudeWeeklyLimits: claudeWeekly,
+                    hasGemini5h: hasGemini5h,
+                    hasClaude5h: hasClaude5h,
+                    gemini5hProjection: gemini5hProj,
+                    claude5hProjection: claude5hProj,
+                    geminiWeeklyProjection: geminiWeeklyProj,
+                    claudeWeeklyProjection: claudeWeeklyProj,
+                    topologyDriver: topologyDriver
+                )
             }
         } else {
             let showGemini = hasGemini5h || !geminiWeekly.isEmpty, showClaude = hasClaude5h || !claudeWeekly.isEmpty
             if showGemini {
                 classicFamilySection(tag: "05.1", title: stripLeadingIndexPrefix(loc("planGeminiFamily")), codes: "CRB · ARG · NEO · HYD · FLS",
-                                     has5h: hasGemini5h, fiveHourUsed: q.five_hour.displayPercent, fiveHourReset: q.fiveHourResetDate, weekly: geminiWeekly, useSecondary: false)
+                                     has5h: hasGemini5h, fiveHourUsed: q.five_hour.displayPercent, fiveHourReset: q.fiveHourResetDate,
+                                     fiveHourProjection: gemini5hProj, weekly: geminiWeekly, weeklyProjection: geminiWeeklyProj,
+                                     topologyDriver: topologyDriver, useSecondary: false)
                 if showClaude { HairlineRule(showCrosshairs: true) }
             }
             if showClaude {
                 classicFamilySection(tag: "05.2", title: stripLeadingIndexPrefix(loc("planClaudeFamily")), codes: "CLD · OTH",
-                                     has5h: hasClaude5h, fiveHourUsed: q.seven_day.displayPercent, fiveHourReset: q.sevenDayResetDate, weekly: claudeWeekly, useSecondary: true)
+                                     has5h: hasClaude5h, fiveHourUsed: q.seven_day.displayPercent, fiveHourReset: q.sevenDayResetDate,
+                                     fiveHourProjection: claude5hProj, weekly: claudeWeekly, weeklyProjection: claudeWeeklyProj,
+                                     topologyDriver: topologyDriver, useSecondary: true)
             }
         }
 
         ForEach(Array(customScoped.enumerated()), id: \.offset) { idx, lim in
             if idx > 0 || hasPrimary { HairlineRule(showCrosshairs: true) }
             let rawName = lim.modelDisplayName ?? "", cls = ModelClass.classify(rawName)
+            let customKey = nonEmpty(lim.scope?.model?.id) ?? rawName
+            let customProj = customKey.isEmpty ? nil : store.quotaBurnProjection(for: customKey, now: now)
             VStack(alignment: .leading, spacing: 8) {
                 familyHeader(tag: nil, title: rawName.uppercased(), codes: cls.shortCode, useSecondary: cls == .claude)
                 quotaTrackRow(label: String(format: loc("sub7dScopedFmt"), rawName), usedPercent: lim.displayPercent, resetAt: lim.resetDate,
-                              windowSec: QuotaPaceLogic.sevenDayWindowSeconds, useSecondary: cls == .claude)
+                              windowSec: QuotaPaceLogic.sevenDayWindowSeconds, useSecondary: cls == .claude,
+                              projection: customProj, topologyDriver: topologyDriver)
             }
             .padding(.horizontal, 14).padding(.vertical, 10)
         }
@@ -129,7 +208,8 @@ struct SubscriptionView: View {
         if showSonnet, let sonnet = q.seven_day_sonnet {
             if hasPrimary || !customScoped.isEmpty { HairlineRule(showCrosshairs: true) }
             quotaTrackRow(label: nonEmpty(sonnet.label) ?? loc("sub7dSonnetLabel"), usedPercent: sonnet.displayPercent, resetAt: q.sevenDaySonnetResetDate,
-                          windowSec: QuotaPaceLogic.fiveHourWindowSeconds, useSecondary: true)
+                          windowSec: QuotaPaceLogic.fiveHourWindowSeconds, useSecondary: true,
+                          projection: store.quotaBurnProjection(for: "claude_sonnet", now: now), topologyDriver: topologyDriver)
                 .padding(.horizontal, 14).padding(.vertical, 10)
         }
 
@@ -184,14 +264,24 @@ struct SubscriptionView: View {
         }
     }
 
-    private func quotaTrackRow(label: String, usedPercent: Int, resetAt: Date?, windowSec: TimeInterval, useSecondary: Bool) -> some View {
+    private func quotaTrackRow(
+        label: String, usedPercent: Int, resetAt: Date?, windowSec: TimeInterval, useSecondary: Bool,
+        projection: QuotaBurnProjection? = nil, topologyDriver: ActiveTopologyDriver = .idle
+    ) -> some View {
         let remaining = max(0, 100 - usedPercent), status = quotaStatusColor(remaining: remaining, useSecondaryAccent: useSecondary, theme: theme)
         let pace = QuotaPaceLogic.compute(usedPercent: usedPercent, resetAt: resetAt, windowDurationSeconds: windowSec, now: Date())
+        let isWeekly = windowSec >= QuotaPaceLogic.sevenDayWindowSeconds
+        let etaBadge = projection.flatMap {
+            formatQuotaBurnETABadge(projection: $0, driver: topologyDriver, includeDays: isWeekly, includeTopology: !isWeekly || topologyDriver.isMultiAgent)
+        }
+        let helpTip = formatQuotaBurnTooltip(projection: projection, driver: topologyDriver, includeDays: isWeekly)
         return VStack(alignment: .leading, spacing: 5) {
             HStack(alignment: .firstTextBaseline, spacing: 6) {
                 monoText(label.uppercased(), 8.5, weight: .medium, color: theme.inkSecondary, tracking: 0.6)
                 Spacer(minLength: 4)
-                if let p = pace {
+                if let proj = projection, let eta = etaBadge {
+                    DiamondTagBadge(text: eta, color: quotaBurnAlertColor(projection: proj, remaining: remaining, windowSec: windowSec, theme: theme), tracking: 0)
+                } else if let p = pace {
                     let lbl = String(format: loc("planPaceFmt"), formatSignedPaceDelta(p.paceDeltaPercent))
                     if p.isOverPaceWarning { DiamondTagBadge(text: lbl, color: theme.signalAmber, tracking: 0) }
                     else { monoText(lbl, 8, color: theme.inkSecondary, tabular: true) }
@@ -204,23 +294,29 @@ struct SubscriptionView: View {
                 monoText(String(format: loc("subUsedFmt"), usedPercent).uppercased(), 8.5, color: theme.inkMuted, tabular: true)
             }
             VernierScaleBar(fraction: max(0, min(1, CGFloat(remaining) / 100.0)), fillColor: status,
-                            paceMarkerFraction: pace.map { CGFloat($0.expectedRemainingFraction) }, paceWarning: pace?.isOverPaceWarning == true, ticks: 60)
+                            paceMarkerFraction: pace.map { CGFloat($0.expectedRemainingFraction) },
+                            paceWarning: pace?.isOverPaceWarning == true || projection?.willExhaustBeforeReset == true, ticks: 60)
         }
+        .help(helpTip)
     }
 
     private func classicFamilySection(
-        tag: String, title: String, codes: String, has5h: Bool, fiveHourUsed: Int, fiveHourReset: Date?, weekly: [OAuthUsageLimit], useSecondary: Bool
+        tag: String, title: String, codes: String, has5h: Bool, fiveHourUsed: Int, fiveHourReset: Date?,
+        fiveHourProjection: QuotaBurnProjection?, weekly: [OAuthUsageLimit], weeklyProjection: QuotaBurnProjection?,
+        topologyDriver: ActiveTopologyDriver, useSecondary: Bool
     ) -> some View {
         VStack(alignment: .leading, spacing: 10) {
             familyHeader(tag: tag, title: title, codes: codes, useSecondary: useSecondary)
             if has5h {
                 quotaTrackRow(label: loc("planWindow5h"), usedPercent: fiveHourUsed, resetAt: fiveHourReset,
-                              windowSec: QuotaPaceLogic.fiveHourWindowSeconds, useSecondary: useSecondary)
+                              windowSec: QuotaPaceLogic.fiveHourWindowSeconds, useSecondary: useSecondary,
+                              projection: fiveHourProjection, topologyDriver: topologyDriver)
             }
             ForEach(Array(weekly.enumerated()), id: \.offset) { _, lim in
                 Rectangle().fill(theme.hairline).frame(height: 1)
                 quotaTrackRow(label: loc("planWindow7d"), usedPercent: lim.displayPercent, resetAt: lim.resetDate,
-                              windowSec: QuotaPaceLogic.sevenDayWindowSeconds, useSecondary: useSecondary)
+                              windowSec: QuotaPaceLogic.sevenDayWindowSeconds, useSecondary: useSecondary,
+                              projection: weeklyProjection, topologyDriver: topologyDriver)
             }
         }
         .padding(.horizontal, 14).padding(.vertical, 10)

@@ -22,6 +22,7 @@ private struct DesktopCachedState {
 
 private enum AGYStateStore {
     private static let envKeys = ["AGY_ACCESS_TOKEN", "CLOUDCODE_ACCESS_TOKEN", "GOOGLE_OAUTH_ACCESS_TOKEN"]
+    private static let unifiedOAuthTokenStateKey = "antigravityUnifiedStateSync.oauthToken"
     private static let logLock = NSLock()
     private static var logCache: [String: (mtime: Double, size: Int64, email: String?, tier: String?)] = [:]
 
@@ -45,8 +46,8 @@ private enum AGYStateStore {
     }
 
     static func readCachedDesktopState(home: String = NSHomeDirectory(), now: Date = Date()) -> DesktopCachedState {
-        var bestStatus: AGYDecodedUserStatus?, bestCredits: Int?, foundToken: String?
-        let sql = "SELECT key, value FROM ItemTable WHERE key IN ('\(AGYLocator.userStatusStateKey)', '\(AGYLocator.modelCreditsStateKey)', 'antigravityAuthStatus')"
+        var bestStatus: AGYDecodedUserStatus?, bestCredits: Int?, authStatusToken: String?, unifiedSyncToken: String?
+        let sql = "SELECT key, value FROM ItemTable WHERE key IN ('\(AGYLocator.userStatusStateKey)', '\(AGYLocator.modelCreditsStateKey)', 'antigravityAuthStatus', '\(unifiedOAuthTokenStateKey)')"
         for dbPath in candidateStateDBPaths(home: home) {
             let modDate = AppFS.dbWalStamp(at: dbPath).map { Date(timeIntervalSince1970: $0.activityMtime) }
             let _: Void? = AppSQLite.withReadOnly(at: dbPath) { db in
@@ -60,14 +61,16 @@ private enum AGYStateStore {
                     case AGYLocator.modelCreditsStateKey:
                         if bestCredits == nil { bestCredits = AGYQuotaParser.parseModelCreditsValue(val) }
                     case "antigravityAuthStatus":
-                        if foundToken == nil { foundToken = AGYQuotaParser.extractDesktopOAuthAccessToken(from: val, fileModifiedAt: modDate, now: now) }
+                        if authStatusToken == nil { authStatusToken = AGYQuotaParser.extractDesktopOAuthAccessToken(from: val, fileModifiedAt: modDate, now: now) }
+                    case unifiedOAuthTokenStateKey:
+                        if unifiedSyncToken == nil { unifiedSyncToken = AGYQuotaParser.extractUnifiedStateSyncAccessToken(val, fileModifiedAt: modDate, now: now) }
                     default: break
                     }
                 }
             }
             if bestStatus?.buckets.isEmpty == false { break }
         }
-        return DesktopCachedState(userStatus: bestStatus, modelCredits: bestCredits, accessToken: foundToken)
+        return DesktopCachedState(userStatus: bestStatus, modelCredits: bestCredits, accessToken: authStatusToken ?? unifiedSyncToken)
     }
 
     static func readCLILogAccountInfo(home: String = NSHomeDirectory()) -> (email: String?, tier: String?) {

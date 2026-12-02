@@ -10,6 +10,11 @@ struct OrbitalPlanDeck: View {
     let claudeWeeklyLimits: [OAuthUsageLimit]
     let hasGemini5h: Bool
     let hasClaude5h: Bool
+    var gemini5hProjection: QuotaBurnProjection? = nil
+    var claude5hProjection: QuotaBurnProjection? = nil
+    var geminiWeeklyProjection: QuotaBurnProjection? = nil
+    var claudeWeeklyProjection: QuotaBurnProjection? = nil
+    var topologyDriver: ActiveTopologyDriver = .idle
 
     @Environment(\.localizer) private var loc
     @Environment(\.agyTheme) private var theme
@@ -25,14 +30,16 @@ struct OrbitalPlanDeck: View {
                     if hasGemini5h {
                         OrbitalQuotaDial(indexTag: "05.1", title: stripLeadingIndexPrefix(loc("planGeminiFamily")), codes: "CRB · ARG · NEO",
                                          usedPercent: quota.five_hour.displayPercent, resetAt: quota.fiveHourResetDate,
-                                         windowDurationSeconds: QuotaPaceLogic.fiveHourWindowSeconds, dialSeed: 11)
+                                         windowDurationSeconds: QuotaPaceLogic.fiveHourWindowSeconds, dialSeed: 11,
+                                         projection: gemini5hProjection, topologyDriver: topologyDriver)
                             .frame(maxWidth: .infinity)
                     }
                     if hasGemini5h && hasClaude5h { Rectangle().fill(theme.hairline.opacity(0.85)).frame(width: 1) }
                     if hasClaude5h {
                         OrbitalQuotaDial(indexTag: "05.2", title: stripLeadingIndexPrefix(loc("planClaudeFamily")), codes: "CLD · OTH",
                                          usedPercent: quota.seven_day.displayPercent, resetAt: quota.sevenDayResetDate,
-                                         windowDurationSeconds: QuotaPaceLogic.fiveHourWindowSeconds, dialSeed: 29, useSecondaryAccent: true)
+                                         windowDurationSeconds: QuotaPaceLogic.fiveHourWindowSeconds, dialSeed: 29, useSecondaryAccent: true,
+                                         projection: claude5hProjection, topologyDriver: topologyDriver)
                             .frame(maxWidth: .infinity)
                     }
                 }
@@ -45,8 +52,9 @@ struct OrbitalPlanDeck: View {
 
     private var weeklyHorizonStrip: some View {
         let now = Date()
-        let items: [(title: String, lim: OAuthUsageLimit, secondary: Bool)] =
-            geminiWeeklyLimits.map { ("GEMINI · 7D", $0, false) } + claudeWeeklyLimits.map { ("CLAUDE · 7D", $0, true) }
+        let items: [(title: String, lim: OAuthUsageLimit, secondary: Bool, projection: QuotaBurnProjection?)] =
+            geminiWeeklyLimits.map { ("GEMINI · 7D", $0, false, geminiWeeklyProjection) }
+            + claudeWeeklyLimits.map { ("CLAUDE · 7D", $0, true, claudeWeeklyProjection) }
 
         return DividedRow(items: items, dividerOpacity: 0.85) { idx, entry in
             let remaining = entry.lim.remainingPercent
@@ -54,6 +62,13 @@ struct OrbitalPlanDeck: View {
                                               windowDurationSeconds: QuotaPaceLogic.sevenDayWindowSeconds, now: now)
             let familyAccent = quotaFamilyAccent(useSecondaryAccent: entry.secondary, theme: theme)
             let alertCol: Color? = remaining >= 30 ? nil : (remaining >= 10 ? theme.signalAmber : theme.signalRed)
+            let etaBadge = entry.projection.flatMap {
+                formatQuotaBurnETABadge(projection: $0, driver: topologyDriver, includeDays: true, includeTopology: topologyDriver.isMultiAgent)
+            }
+            let etaAlertCol = entry.projection.map {
+                quotaBurnAlertColor(projection: $0, remaining: remaining, windowSec: QuotaPaceLogic.sevenDayWindowSeconds, theme: theme)
+            }
+            let helpTip = formatQuotaBurnTooltip(projection: entry.projection, driver: topologyDriver, includeDays: true)
 
             VStack(alignment: .leading, spacing: 5) {
                 HStack(alignment: .firstTextBaseline, spacing: 4) {
@@ -67,7 +82,9 @@ struct OrbitalPlanDeck: View {
                     monoText("\(remaining)%", 17, weight: .light, color: alertCol ?? theme.inkPrimary, tabular: true)
                     monoText("LEFT", 7.5, color: theme.inkMuted, tracking: 0.8)
                     Spacer(minLength: 4)
-                    if let p = pace {
+                    if let eta = etaBadge, let col = etaAlertCol {
+                        monoText("▲ \(eta)", 7.5, weight: .medium, color: col, tabular: true).lineLimit(1).minimumScaleFactor(0.85)
+                    } else if let p = pace {
                         let s = formatSignedPaceDelta(p.paceDeltaPercent)
                         monoText(p.isOverPaceWarning ? "▲ \(s)" : s, 8, weight: .medium, color: p.isOverPaceWarning ? theme.signalAmber : theme.inkSecondary, tabular: true)
                     }
@@ -83,10 +100,12 @@ struct OrbitalPlanDeck: View {
             .frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 14).padding(.vertical, 9)
             .background(hoveredWeeklyIndex == idx ? theme.surfaceRaised.opacity(theme.isDark ? 0.20 : 0.32) : Color.clear)
             .contentShape(Rectangle())
+            .help(helpTip)
             .onHover { inside in
                 if inside, hoveredWeeklyIndex != idx {
                     hoveredWeeklyIndex = idx
-                    CraftEngine.shared.perform((pace?.isOverPaceWarning == true || remaining < 30) ? .orbitalDeficitWarn : .creditsTick, enabled: hapticsEnabled)
+                    let warn = pace?.isOverPaceWarning == true || entry.projection?.willExhaustBeforeReset == true || remaining < 30
+                    CraftEngine.shared.perform(warn ? .orbitalDeficitWarn : .creditsTick, enabled: hapticsEnabled)
                 } else if !inside, hoveredWeeklyIndex == idx { hoveredWeeklyIndex = nil }
             }
         }
@@ -100,6 +119,8 @@ struct OrbitalPlanDeck: View {
 private struct OrbitalQuotaDial: View {
     let indexTag: String, title: String, codes: String, usedPercent: Int, resetAt: Date?, windowDurationSeconds: TimeInterval, dialSeed: Int
     var useSecondaryAccent: Bool = false
+    var projection: QuotaBurnProjection? = nil
+    var topologyDriver: ActiveTopologyDriver = .idle
 
     @Environment(\.localizer) private var loc
     @Environment(\.agyTheme) private var theme
@@ -114,6 +135,10 @@ private struct OrbitalQuotaDial: View {
         let dialAccent = quotaFamilyAccent(useSecondaryAccent: useSecondaryAccent, theme: theme)
         let status = quotaStatusColor(remaining: remaining, useSecondaryAccent: useSecondaryAccent, theme: theme)
         let pace = QuotaPaceLogic.compute(usedPercent: usedPercent, resetAt: resetAt, windowDurationSeconds: windowDurationSeconds, now: Date())
+        let etaBadge = projection.flatMap {
+            formatQuotaBurnETABadge(projection: $0, driver: topologyDriver, includeDays: false, includeTopology: true)
+        }
+        let helpTip = formatQuotaBurnTooltip(projection: projection, driver: topologyDriver, includeDays: false)
         let angles = InstrumentMath.orbitalGaugeAngles(remainingFraction: remFrac, paceExpectedRemainingFraction: pace?.expectedRemainingFraction, isOverPaceWarning: pace?.isOverPaceWarning == true)
         let artKey = TelemetryArtKey("orbitalDial",
                                      ints: [usedPercent, angles.paceAngle.map { Int(($0 / 0.04).rounded()) } ?? -999,
@@ -150,7 +175,9 @@ private struct OrbitalQuotaDial: View {
                 monoText(resetAt.map { String(format: loc("planResetShortFmt"), formatQuotaResetDuration($0).uppercased()) } ?? loc("planWindow5h"),
                          8, color: theme.inkMuted, tabular: true).lineLimit(1)
                 Spacer(minLength: 2)
-                if let p = pace {
+                if let proj = projection, let eta = etaBadge {
+                    DiamondTagBadge(text: eta, color: quotaBurnAlertColor(projection: proj, remaining: remaining, windowSec: windowDurationSeconds, theme: theme), tracking: 0)
+                } else if let p = pace {
                     let s = formatSignedPaceDelta(p.paceDeltaPercent)
                     if p.isOverPaceWarning { DiamondTagBadge(text: "\(loc("paceFast")) \(s)", color: theme.signalAmber, tracking: 0) }
                     else { monoText("\(loc("paceSafe")) \(s)", 8, weight: .medium, color: theme.inkSecondary, tabular: true).lineLimit(1) }
@@ -159,10 +186,14 @@ private struct OrbitalQuotaDial: View {
         }
         .padding(.horizontal, 14).padding(.top, 11).padding(.bottom, 10)
         .background(isHovered ? theme.surfaceRaised.opacity(theme.isDark ? 0.20 : 0.32) : Color.clear).contentShape(Rectangle())
+        .help(helpTip)
         .onHover { inside in
             guard isHovered != inside else { return }
             isHovered = inside
-            if inside { CraftEngine.shared.perform((pace?.isOverPaceWarning == true || remaining < 30) ? .orbitalDeficitWarn : .orbitalDialInspect, enabled: hapticsEnabled) }
+            if inside {
+                let warn = pace?.isOverPaceWarning == true || projection?.willExhaustBeforeReset == true || remaining < 30
+                CraftEngine.shared.perform(warn ? .orbitalDeficitWarn : .orbitalDialInspect, enabled: hapticsEnabled)
+            }
         }
         .onChange(of: isPanelVisible) { if !$0 { isHovered = false } }
         .onDisappear { isHovered = false }

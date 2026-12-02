@@ -344,4 +344,60 @@ struct TelemetryTests {
             #expect(parts.formatted.rangeOfCharacter(from: .whitespacesAndNewlines) == nil)
         }
     }
+
+    @Test("ActiveTopologyDriver classifies swarm, workflow, subagents, solo, and idle with compact badges and priority order")
+    func activeTopologyDriverClassification() {
+        // Idle when empty or no busy sessions
+        #expect(ActiveTopologyDriver.derive(from: []) == .idle)
+        #expect(ActiveTopologyDriver.idle.badgeText == nil)
+        let idleOnly = [
+            SessionInfo(pid: 1, sessionId: "s-idle", cwd: "/tmp/a", status: .idle, kind: "swarm"),
+            SessionInfo(pid: 2, sessionId: "s-wait", cwd: "/tmp/a", status: .waiting, kind: "interactive"),
+        ]
+        #expect(ActiveTopologyDriver.derive(from: idleOnly) == .idle)
+
+        // Solo busy session (even if its title happens to mention "swarm" with zero workers!)
+        let soloSwarmTitle = [
+            SessionInfo(pid: 10, sessionId: "solo-1", cwd: "/tmp/a", status: .busy, kind: "interactive", title: "Fix swarm UI bug"),
+        ]
+        let soloDriver = ActiveTopologyDriver.derive(from: soloSwarmTitle)
+        #expect(soloDriver == .solo)
+        #expect(soloDriver.badgeText == "SOLO")
+
+        // Subagents (explicit child sessions or activeSubagentCount)
+        let subSessions = [
+            SessionInfo(pid: 10, sessionId: "root", cwd: "/tmp/a", status: .busy, kind: "interactive"),
+            SessionInfo(pid: 11, sessionId: "sub-1", cwd: "/tmp/a", status: .busy, kind: "subagent", isInternal: true, parentSessionId: "root"),
+            SessionInfo(pid: 12, sessionId: "sub-2", cwd: "/tmp/a", status: .busy, kind: "subagent", isInternal: true, parentSessionId: "root"),
+        ]
+        let subDriver = ActiveTopologyDriver.derive(from: subSessions)
+        #expect(subDriver == .subagents(count: 2))
+        #expect(subDriver.badgeText == "SUB×2")
+
+        // Workflow agents
+        let wfSessions = (1...3).map {
+            SessionInfo(pid: 20 + $0, sessionId: "wf-\($0)", cwd: "/tmp/b", status: .busy, kind: "workflow")
+        }
+        let wfDriver = ActiveTopologyDriver.derive(from: wfSessions)
+        #expect(wfDriver == .workflow(agents: 3))
+        #expect(wfDriver.badgeText == "FLOW×3")
+
+        // Swarm workers outrank workflow & subagents
+        let swarmSessions = (1...5).map {
+            SessionInfo(pid: 30 + $0, sessionId: "sw-\($0)", cwd: "/tmp/c", status: .busy, kind: "swarm")
+        }
+        let swarmDriver = ActiveTopologyDriver.derive(from: swarmSessions + wfSessions + subSessions)
+        #expect(swarmDriver == .swarm(workers: 5))
+        #expect(swarmDriver.badgeText == "SWARM×5")
+
+        // Real SessionMonitor shape: root coordinator in `sessions` + worker count via `activeSubagentCount` + swarm title
+        let liveRoot = [SessionInfo(pid: 40, sessionId: "coord-1", cwd: "/tmp/c", status: .busy, kind: "interactive")]
+        let liveSwarm = ActiveTopologyDriver.derive(
+            from: liveRoot,
+            titles: ["coord-1": "Swarm coordinator: Plan ETA"],
+            activeSubagentCount: 4
+        )
+        #expect(liveSwarm == .swarm(workers: 4))
+        #expect(liveSwarm.badgeText == "SWARM×4")
+    }
 }
