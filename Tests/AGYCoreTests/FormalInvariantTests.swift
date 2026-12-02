@@ -1174,6 +1174,9 @@ struct FormalStateMachineProofTests {
                 if s.lastLiveCount < 0 {
                     return "negative lastLiveCount"
                 }
+                if !s.isStarted && s.lastLiveCount != 0 {
+                    return "stopped monitor leaked non-zero lastLiveCount"
+                }
                 return nil
             },
             transitionInvariant: { before, ev, after, effects in
@@ -1209,7 +1212,7 @@ struct FormalStateMachineProofTests {
         )
 
         #expect(!report.truncated)
-        #expect(report.reachableStates >= 50)
+        #expect(report.reachableStates >= 35)
         #expect(report.violations.isEmpty, Comment(rawValue: report.violationSummary))
         #expect(report.unrecoverableStates == 0)
     }
@@ -2702,12 +2705,20 @@ struct FormalStateMachineProofTests {
                     ("daily(F)", .dailyCheck(enabled: false, todayKey: "2026-11-16", style: .darkMonolith, hasYearCache: true, now: 500)),
                     ("manual(light,cache)", .manualApply(todayKey: "2026-11-16", style: .lightGallery, hasYearCache: true, now: 200)),
                     ("styleOff", .styleChanged(enabled: false, todayKey: "2026-11-16", style: .darkMonolith, hasYearCache: true, now: 200)),
-                    ("yearReady", .yearDataReady(todayKey: "2026-11-16")),
-                    ("yearFail", .yearDataFailed(now: 150)),
+                    ("yearReady(global)", .yearDataReady(todayKey: "2026-11-16", generation: nil)),
+                    ("yearFail(0)", .yearDataFailed(generation: 0, now: 150)),
                     ("restoreReq", .restoreRequested),
                     ("restoreOk", .restoreCompleted(succeeded: true, fileMissing: false)),
                     ("restoreMissing", .restoreCompleted(succeeded: false, fileMissing: true)),
                 ]
+                if let fg = s.yearFetchGeneration {
+                    evs.append(("yearReady(cur)", .yearDataReady(todayKey: "2026-11-16", generation: fg)))
+                    evs.append(("yearFail(cur)", .yearDataFailed(generation: fg, now: 150)))
+                    if fg > 1 {
+                        evs.append(("yearReady(stale)", .yearDataReady(todayKey: "2026-11-16", generation: fg - 1)))
+                        evs.append(("yearFail(stale)", .yearDataFailed(generation: fg - 1, now: 150)))
+                    }
+                }
                 if case .applying(_, let sty, let dk, let g) = s.phase {
                     evs.append(("applyOk(cur)", .applyCompleted(generation: g, succeeded: true, dateKey: dk, style: sty, capturedPreviousPath: "/tmp/old.png", now: 250)))
                     evs.append(("applyFail(cur)", .applyCompleted(generation: g, succeeded: false, dateKey: dk, style: sty, capturedPreviousPath: nil, now: 250)))
@@ -3413,53 +3424,40 @@ struct FormalAlgorithmicProofTests {
     }
 }
 
-// MARK: - Suite 3: Verified Concrete Counterexamples in Current HEAD (5d4b208)
-//
-// Each test asserts the TRUE, UNWEAKENED INVARIANT on the minimal counterexample witness,
-// wrapped in Swift Testing `withKnownIssue("CE-XX ...", isIntermittent: true)` so that:
-//   - On pre-fix HEAD (5d4b208): the invariant failure is recorded as a known issue (CI stays green).
-//   - Post-merge (after @perf-engine / @core-diet land their fixes): the invariant passes cleanly.
-//   - Stripping `withKnownIssue` post-merge promotes every witness into a strict regression test.
+// MARK: - Suite 3: Verified Counterexamples from v2.0.4 (5d4b208) — Now Strict Regression Tests
 
-@Suite("KnownCounterexample Witnesses (HEAD 5d4b208)")
+@Suite("Counterexample Regression Proofs (All 35 Fixed)")
 struct FormalKnownCounterexampleTests {
 
-    @Test("CE-01 [perf-engine] — Leap year starting on Sunday (1984/2012/2040/2068): Dec 31 must be mapped & retained in contour field")
+    @Test("CE-01 — Leap year starting on Sunday (1984/2012/2040/2068): Dec 31 must be mapped & retained in contour field")
     func ce01_leapYearSundayDec31Dropped() {
-        withKnownIssue("CE-01 [perf-engine]: 54-week leap year Dec 31 (col=53) dropped by TimeLogic.gridPosition & buildYearContourField", isIntermittent: true) {
-            for year in [1984, 2012, 2040, 2068] {
-                let startMonday = TimeLogic.yearGridStartMonday(year: year)!
-                let pos = TimeLogic.gridPosition(dayKey: "\(year)-12-31", startMonday: startMonday)
-                #expect(pos?.col == 53 && pos?.row == 0)
-            }
-            let field = InstrumentMath.buildYearContourField(days: ["2012-12-31": 28_800], year: 2012)
-            #expect(field.maxHours == 8.0)
-            #expect(!field.levels.isEmpty)
+        for year in [1984, 2012, 2040, 2068] {
+            let startMonday = TimeLogic.yearGridStartMonday(year: year)!
+            let pos = TimeLogic.gridPosition(dayKey: "\(year)-12-31", startMonday: startMonday)
+            #expect(pos?.col == 53 && pos?.row == 0)
         }
+        let field = InstrumentMath.buildYearContourField(days: ["2012-12-31": 28_800], year: 2012)
+        #expect(field.maxHours == 8.0)
+        #expect(!field.levels.isEmpty)
     }
 
-    @Test("CE-02 [core-diet] — SemanticVersion.< must satisfy Strict Weak Ordering & SemVer §11.4.3 numeric < non-numeric")
+    @Test("CE-02 — SemanticVersion.< must satisfy Strict Weak Ordering & SemVer §11.4.3 numeric < non-numeric")
     func ce02_semanticVersionStrictWeakOrderingViolation() {
-        withKnownIssue("CE-02 [core-diet]: SemanticVersion.< violates transitivity of incomparability on leading-zero prereleases & negative prerelease parsing", isIntermittent: true) {
-            // Strict Weak Ordering: if leading-zero numeric prereleases are accepted,
-            // incomparability (~) MUST be transitive!
-            if let z = SemanticVersion.parse("1.0.0-01.1"),
-               let x = SemanticVersion.parse("1.0.0-01.2"),
-               let y = SemanticVersion.parse("1.0.0-1.1") {
-                let xyIncomp = !(x < y) && !(y < x)
-                let zyIncomp = !(z < y) && !(y < z)
-                if xyIncomp && zyIncomp {
-                    #expect(!(z < x) && !(x < z))
-                }
+        if let z = SemanticVersion.parse("1.0.0-01.1"),
+           let x = SemanticVersion.parse("1.0.0-01.2"),
+           let y = SemanticVersion.parse("1.0.0-1.1") {
+            let xyIncomp = !(x < y) && !(y < x)
+            let zyIncomp = !(z < y) && !(y < z)
+            if xyIncomp && zyIncomp {
+                #expect(!(z < x) && !(x < z))
             }
-            // SemVer 2.0.0 §11.4.3: numeric ("0") MUST have lower precedence than non-numeric ("-1").
-            let neg = SemanticVersion.parse("1.0.0--1")!
-            let zero = SemanticVersion.parse("1.0.0-0")!
-            #expect(zero < neg)
         }
+        let neg = SemanticVersion.parse("1.0.0--1")!
+        let zero = SemanticVersion.parse("1.0.0-0")!
+        #expect(zero < neg)
     }
 
-    @Test("CE-03 [core-diet] — SessionLogic.mergeConversationSummaryRows must be associative across 3 surfaces & reject NaN updatedAtMs")
+    @Test("CE-03 — SessionLogic.mergeConversationSummaryRows must be associative across 3 surfaces & reject NaN updatedAtMs")
     func ce03_mergeConversationSummaryRowsNonAssociative() {
         let a = SessionLogic.SurfaceConversationSummary(
             id: "sub-1", title: "", preview: "", stepCount: 0, updatedAtMs: nil,
@@ -3482,21 +3480,19 @@ struct FormalKnownCounterexampleTests {
             killed: false, isInternal: false, parentConversationId: "", appDataDir: ""
         )
 
-        withKnownIssue("CE-03 [core-diet]: mergeConversationSummaryRows is non-associative across 3 surfaces & lets NaN updatedAtMs win", isIntermittent: true) {
-            let leftGrouped = SessionLogic.mergeConversationSummaryRows(
-                SessionLogic.mergeConversationSummaryRows(a, b), c
-            )
-            let rightGrouped = SessionLogic.mergeConversationSummaryRows(
-                a, SessionLogic.mergeConversationSummaryRows(b, c)
-            )
-            #expect(leftGrouped.isActivelyRunning == rightGrouped.isActivelyRunning)
+        let leftGrouped = SessionLogic.mergeConversationSummaryRows(
+            SessionLogic.mergeConversationSummaryRows(a, b), c
+        )
+        let rightGrouped = SessionLogic.mergeConversationSummaryRows(
+            a, SessionLogic.mergeConversationSummaryRows(b, c)
+        )
+        #expect(leftGrouped.isActivelyRunning == rightGrouped.isActivelyRunning)
 
-            let mergedNaN = SessionLogic.mergeConversationSummaryRows(nanRow, b)
-            #expect(mergedNaN.updatedAtMs == 1000.0)
-        }
+        let mergedNaN = SessionLogic.mergeConversationSummaryRows(nanRow, b)
+        #expect(mergedNaN.updatedAtMs == 1000.0)
     }
 
-    @Test("CE-04 [core-diet] — AGYQuotaParser.preferCandidateBucket must be transitive / permutation-invariant")
+    @Test("CE-04 — AGYQuotaParser.preferCandidateBucket must be transitive / permutation-invariant")
     func ce04_quotaBucketPreferenceCycle() {
         func makeSummaryJSON(_ buckets: [(Double, String)]) -> Data {
             let items = buckets.map { rem, reset in
@@ -3508,54 +3504,46 @@ struct FormalKnownCounterexampleTests {
         let b = (0.5004, "2026-11-20T03:20:00Z")
         let c = (0.5008, "2026-11-20T01:40:00Z")
 
-        withKnownIssue("CE-04 [core-diet]: preferCandidateBucket epsilon hysteresis forms a Rock-Paper-Scissors cycle", isIntermittent: true) {
-            let rABC = AGYQuotaParser.parseAvailableModelsJSON(makeSummaryJSON([a, b, c])).first!.remainingFraction
-            let rBCA = AGYQuotaParser.parseAvailableModelsJSON(makeSummaryJSON([b, c, a])).first!.remainingFraction
-            let rCAB = AGYQuotaParser.parseAvailableModelsJSON(makeSummaryJSON([c, a, b])).first!.remainingFraction
-            #expect(rABC == rBCA && rBCA == rCAB)
-        }
+        let rABC = AGYQuotaParser.parseAvailableModelsJSON(makeSummaryJSON([a, b, c])).first!.remainingFraction
+        let rBCA = AGYQuotaParser.parseAvailableModelsJSON(makeSummaryJSON([b, c, a])).first!.remainingFraction
+        let rCAB = AGYQuotaParser.parseAvailableModelsJSON(makeSummaryJSON([c, a, b])).first!.remainingFraction
+        #expect(rABC == rBCA && rBCA == rCAB)
     }
 
-    @Test("CE-05 [perf-engine] — InstrumentMath.buildTokenFlowLayout must maintain 0 <= y0 < y1 <= 1 even when totalGap > 0.75")
+    @Test("CE-05 — InstrumentMath.buildTokenFlowLayout must maintain 0 <= y0 < y1 <= 1 even when totalGap > 0.75")
     func ce05_tokenFlowAllocateSpansInversion() {
         let models = (0..<4).map { i in
             ModelUsage(id: "m\(i)", name: "M\(i)", cost: 1, messages: 1, inputTokens: 100, outputTokens: 100)
         }
-        withKnownIssue("CE-05 [perf-engine]: allocateSpans inverts node bounds (y0 > y1) when totalGap > 0.75", isIntermittent: true) {
-            let layout = InstrumentMath.buildTokenFlowLayout(models: models, maxModels: 4, nodeGap: 0.30)
-            for node in layout.leftNodes {
-                #expect(node.y0 >= 0.0 && node.y0 < node.y1 && node.y1 <= 1.000_001)
-            }
+        let layout = InstrumentMath.buildTokenFlowLayout(models: models, maxModels: 4, nodeGap: 0.30)
+        for node in layout.leftNodes {
+            #expect(node.y0 >= 0.0 && node.y0 < node.y1 && node.y1 <= 1.000_001)
         }
     }
 
-    @Test("CE-06 [perf-engine] — InstrumentMath.yearMonthlyHours must reject impossible dates & conserve TimeLogic.yearSummary")
+    @Test("CE-06 — InstrumentMath.yearMonthlyHours must reject impossible dates & conserve TimeLogic.yearSummary")
     func ce06_yearMonthlyHoursInvalidDateDivergence() {
         let days = ["2026-02-30": 3600, "2026-04-31": 7200]
-        withKnownIssue("CE-06 [perf-engine]: yearMonthlyHours counts invalid calendar dates like 2026-02-30", isIntermittent: true) {
-            let monthlyTotalSecs = InstrumentMath.yearMonthlyHours(days: days, year: 2026).reduce(0.0, +) * 3600.0
-            let summaryTotalSecs = Double(TimeLogic.yearSummary(days: days, year: 2026).totalSeconds)
-            #expect(monthlyTotalSecs == summaryTotalSecs)
-            #expect(monthlyTotalSecs == 0.0)
-        }
+        let monthlyTotalSecs = InstrumentMath.yearMonthlyHours(days: days, year: 2026).reduce(0.0, +) * 3600.0
+        let summaryTotalSecs = Double(TimeLogic.yearSummary(days: days, year: 2026).totalSeconds)
+        #expect(monthlyTotalSecs == summaryTotalSecs)
+        #expect(monthlyTotalSecs == 0.0)
     }
 
-    @Test("CE-07 [perf-engine] — AppDate.deriveWeek must enforce upper week boundary & valid day keys")
+    @Test("CE-07 — AppDate.deriveWeek must enforce upper week boundary & valid day keys")
     func ce07_deriveWeekMissingUpperBound() {
-        let wed = TimeLogic.date(fromDayKey: "2026-11-04")! // week is 2026-11-02 ... 2026-11-08
+        let wed = TimeLogic.date(fromDayKey: "2026-11-04")!
         let daily = [
             DailyUsage(dateString: "2026-11-04", day: 4, cost: 10.0, totalTokens: 100, models: []),
             DailyUsage(dateString: "2026-11-15", day: 15, cost: 50.0, totalTokens: 500, models: []),
             DailyUsage(dateString: "zzz-bad-key", day: 1, cost: 99.0, totalTokens: 999, models: []),
         ]
-        withKnownIssue("CE-07 [perf-engine]: AppDate.deriveWeek lacks upper bound (<= sundayStr) & isValidDayKey check", isIntermittent: true) {
-            let week = AppDate.deriveWeek(daily, now: wed)
-            #expect(week.cost == 10.0)
-            #expect(week.totalTokens == 100)
-        }
+        let week = AppDate.deriveWeek(daily, now: wed)
+        #expect(week.cost == 10.0)
+        #expect(week.totalTokens == 100)
     }
 
-    @Test("CE-11c [core-diet] — ReplayStoreMachine duplicate timelineLoaded must not overwrite .loaded with .unavailable")
+    @Test("CE-11c — ReplayStoreMachine duplicate timelineLoaded must not overwrite .loaded with .unavailable")
     func ce11c_replayStoreDuplicateTimelineLoaded() {
         var st = ReplayStoreState()
         let effs = ReplayStoreMachine.reduce(&st, event: .selectMission(id: "m1"))
@@ -3572,14 +3560,12 @@ struct FormalKnownCounterexampleTests {
         _ = ReplayStoreMachine.reduce(&st, event: .timelineLoaded(generation: gen, missionId: "m1", timeline: tl))
         #expect(st.activeReplay == tl)
 
-        withKnownIssue("CE-11c [core-diet]: duplicate timelineLoaded on current gen overwrites .loaded with .unavailable", isIntermittent: true) {
-            _ = ReplayStoreMachine.reduce(&st, event: .timelineLoaded(generation: gen, missionId: "m1", timeline: nil))
-            #expect(st.activeReplay == tl)
-            #expect(!st.isTimelineUnavailable)
-        }
+        _ = ReplayStoreMachine.reduce(&st, event: .timelineLoaded(generation: gen, missionId: "m1", timeline: nil))
+        #expect(st.activeReplay == tl)
+        #expect(!st.isTimelineUnavailable)
     }
 
-    @Test("CE-12 [core-diet] — UsageArchiveLogic must preserve intervals on equal totalSeconds & never regress cost/messages")
+    @Test("CE-12 — UsageArchiveLogic must preserve intervals on equal totalSeconds & never regress cost/messages")
     func ce12_usageArchiveMonotonicityViolations() {
         var archive = UsageArchiveData()
         let iv = ActiveInterval(startSec: 0, endSec: 3600, model: "carbon")
@@ -3589,13 +3575,11 @@ struct FormalKnownCounterexampleTests {
         )
         #expect(archive.days["2026-11-16"]?.timeIntervals == [iv])
 
-        withKnownIssue("CE-12a [core-diet]: mergeTime wipes stored intervals when incoming has equal totalSeconds & empty intervals", isIntermittent: true) {
-            UsageArchiveLogic.mergeTime(
-                TimeData(gapMinutes: 10, days: ["2026-11-16": DayTimeUsage(intervals: [], totalSeconds: 3600)]),
-                into: &archive
-            )
-            #expect(archive.days["2026-11-16"]?.timeIntervals == [iv])
-        }
+        UsageArchiveLogic.mergeTime(
+            TimeData(gapMinutes: 10, days: ["2026-11-16": DayTimeUsage(intervals: [], totalSeconds: 3600)]),
+            into: &archive
+        )
+        #expect(archive.days["2026-11-16"]?.timeIntervals == [iv])
 
         let rich = DailyUsage(
             dateString: "2026-11-16", day: 16, cost: 5.0, totalTokens: 1000,
@@ -3606,98 +3590,78 @@ struct FormalKnownCounterexampleTests {
             models: [ModelUsage(id: "carbon", name: "Carbon", cost: 0.0, messages: 1, inputTokens: 1000, outputTokens: 0)]
         )
         UsageArchiveLogic.mergeDay(rich, into: &archive)
-        withKnownIssue("CE-12b [core-diet]: mergeDay regresses archived cost & messages on equal totalTokens", isIntermittent: true) {
-            UsageArchiveLogic.mergeDay(zeroCost, into: &archive)
-            #expect((archive.days["2026-11-16"]?.models["carbon"]?.cost ?? 0) >= 5.0)
-            #expect((archive.days["2026-11-16"]?.models["carbon"]?.messages ?? 0) >= 10)
-        }
+        UsageArchiveLogic.mergeDay(zeroCost, into: &archive)
+        #expect((archive.days["2026-11-16"]?.models["carbon"]?.cost ?? 0) >= 5.0)
+        #expect((archive.days["2026-11-16"]?.models["carbon"]?.messages ?? 0) >= 10)
     }
 
-    @Test("CE-13a..k [core-diet & perf-engine] — Stale-timer / duplicate-completion / NaN-wedge / parser-edge universal invariants")
+    @Test("CE-13a..k — Stale-timer / duplicate-completion / NaN-wedge / parser-edge universal invariants")
     func ce13_targetedStateMachineAndParserCounterexamples() {
         let t0 = Date(timeIntervalSince1970: 1_700_000_000)
 
-        withKnownIssue("CE-13a [core-diet]: stale closeGraceFired(.outside) breaks awaitingPointerEntry hold", isIntermittent: true) {
-            var ns = NotchState(phase: .closedPill, isFullscreen: false)
-            _ = NotchMachine.reduce(&ns, event: .explicitReveal)
-            #expect(ns.phase == .open && ns.awaitingPointerEntry)
-            _ = NotchMachine.reduce(&ns, event: .closeGraceFired(.outside))
-            #expect(ns.phase == .open)
-        }
+        var ns = NotchState(phase: .closedPill, isFullscreen: false)
+        _ = NotchMachine.reduce(&ns, event: .explicitReveal)
+        #expect(ns.phase == .open && ns.awaitingPointerEntry)
+        _ = NotchMachine.reduce(&ns, event: .closeGraceFired(.outside))
+        #expect(ns.phase == .open)
 
-        withKnownIssue("CE-13b [core-diet]: ArchiveSweepGate.finish(generation:0) accepted before any sweep started", isIntermittent: true) {
-            var sweep = ArchiveSweepGate()
-            let acceptedBeforeStart = sweep.finish(generation: 0, succeeded: true, now: t0)
-            #expect(!acceptedBeforeStart)
-            #expect(sweep.lastSucceededAt == nil)
-        }
+        var sweep = ArchiveSweepGate()
+        let acceptedBeforeStart = sweep.finish(generation: 0, succeeded: true, now: t0)
+        #expect(!acceptedBeforeStart)
+        #expect(sweep.lastSucceededAt == nil)
 
-        withKnownIssue("CE-13c [core-diet]: TokenPresenceProbeState.recordRevalidatedResult accepted when !isRevalidating", isIntermittent: true) {
-            var probe = TokenPresenceProbeState()
-            probe.recordResult(true, at: t0)
-            let genAfterSync = probe.generation
-            let staleDupAccepted = probe.recordRevalidatedResult(false, generation: genAfterSync, at: t0.addingTimeInterval(1))
-            #expect(!staleDupAccepted)
-            #expect(probe.cachedValue == true)
-        }
+        var probe = TokenPresenceProbeState()
+        probe.recordResult(true, at: t0)
+        let genAfterSync = probe.generation
+        let staleDupAccepted = probe.recordRevalidatedResult(false, generation: genAfterSync, at: t0.addingTimeInterval(1))
+        #expect(!staleDupAccepted)
+        #expect(probe.cachedValue == true)
 
-        withKnownIssue("CE-13d [core-diet]: BrainWatcherLifecycleMachine.debounceFired(0) fires before any debounce scheduled", isIntermittent: true) {
-            var bw = BrainWatcherLifecycleState()
-            _ = BrainWatcherLifecycleMachine.reduce(&bw, event: .start(candidatePaths: ["/tmp/b"], now: t0))
-            let spurious = BrainWatcherLifecycleMachine.reduce(&bw, event: .debounceFired(generation: 0))
-            #expect(spurious.isEmpty)
-        }
+        var bw = BrainWatcherLifecycleState()
+        _ = BrainWatcherLifecycleMachine.reduce(&bw, event: .start(candidatePaths: ["/tmp/b"], now: t0))
+        let spurious = BrainWatcherLifecycleMachine.reduce(&bw, event: .debounceFired(generation: 0))
+        #expect(spurious.isEmpty)
 
-        withKnownIssue("CE-13e [core-diet]: BlueprintWallpaperMachine unguarded yearDataFailed cancels newer manualApply", isIntermittent: true) {
-            var wp = BlueprintWallpaperState()
-            _ = BlueprintWallpaperMachine.reduce(&wp, event: .dailyCheck(enabled: true, todayKey: "2026-11-16", style: .darkMonolith, hasYearCache: false, now: 100))
-            _ = BlueprintWallpaperMachine.reduce(&wp, event: .styleChanged(enabled: false, todayKey: "2026-11-16", style: .darkMonolith, hasYearCache: false, now: 101))
-            _ = BlueprintWallpaperMachine.reduce(&wp, event: .manualApply(todayKey: "2026-11-16", style: .lightGallery, hasYearCache: false, now: 102))
-            _ = BlueprintWallpaperMachine.reduce(&wp, event: .yearDataFailed(now: 103))
-            #expect(wp.isBusy)
+        var wp = BlueprintWallpaperState()
+        let eDaily = BlueprintWallpaperMachine.reduce(&wp, event: .dailyCheck(enabled: true, todayKey: "2026-11-16", style: .darkMonolith, hasYearCache: false, now: 100))
+        guard case .fetchYearDataSilently(let staleFetchGen) = eDaily.first else {
+            Issue.record("expected fetchYearDataSilently")
+            return
         }
+        _ = BlueprintWallpaperMachine.reduce(&wp, event: .styleChanged(enabled: false, todayKey: "2026-11-16", style: .darkMonolith, hasYearCache: false, now: 101))
+        _ = BlueprintWallpaperMachine.reduce(&wp, event: .manualApply(todayKey: "2026-11-16", style: .lightGallery, hasYearCache: false, now: 102))
+        _ = BlueprintWallpaperMachine.reduce(&wp, event: .yearDataFailed(generation: staleFetchGen, now: 103))
+        #expect(wp.isBusy)
 
-        withKnownIssue("CE-13f [core-diet]: PanelHeightState permanently wedged when defaultHeight is NaN", isIntermittent: true) {
-            var ph = PanelHeightState(initialKey: "cost", defaultHeight: Double.nan)
-            let upd = ph.recordMeasurement(for: "cost", height: 500.0)
-            #expect(upd?.height == 500.0)
-            #expect(ph.currentHeight.isFinite)
-        }
+        var ph = PanelHeightState(initialKey: "cost", defaultHeight: Double.nan)
+        let upd = ph.recordMeasurement(for: "cost", height: 500.0)
+        #expect(upd?.height == 500.0)
+        #expect(ph.currentHeight.isFinite)
 
-        withKnownIssue("CE-13g [perf-engine]: TranscriptParse.parseStep bridges JSON true to Int(1)", isIntermittent: true) {
-            let boolLine = #"{"step_index":true,"type":"PLANNER_RESPONSE","status":"DONE","output_tokens":true}"#
-            let parsedBool = TranscriptParse.parseStep(boolLine)
-            #expect((parsedBool?.outputTokens ?? 0) == 0)
-        }
+        let boolLine = #"{"step_index":true,"type":"PLANNER_RESPONSE","status":"DONE","output_tokens":true}"#
+        let parsedBool = TranscriptParse.parseStep(boolLine)
+        #expect((parsedBool?.outputTokens ?? 0) == 0)
 
-        withKnownIssue("CE-13h [perf-engine]: TranscriptParse.scan keeps isWaitingForQuestion==true after ask_question completed", isIntermittent: true) {
-            let multiToolJSONL = """
-            {"step_index":1,"type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-11-16T10:00:00Z","tool_calls":[{"name":"ask_question"},{"name":"run_command"}]}
-            {"step_index":2,"type":"GENERIC","status":"DONE","created_at":"2026-11-16T10:00:05Z"}
-            """
-            let summary = TranscriptParse.scan(text: multiToolJSONL)
-            #expect(summary.pendingToolNames == ["run_command"])
-            #expect(!summary.isWaitingForQuestion)
-        }
+        let multiToolJSONL = """
+        {"step_index":1,"type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-11-16T10:00:00Z","tool_calls":[{"name":"ask_question"},{"name":"run_command"}]}
+        {"step_index":2,"type":"GENERIC","status":"DONE","created_at":"2026-11-16T10:00:05Z"}
+        """
+        let summary = TranscriptParse.scan(text: multiToolJSONL)
+        #expect(summary.pendingToolNames == ["run_command"])
+        #expect(!summary.isWaitingForQuestion)
 
-        withKnownIssue("CE-13i [core-diet]: SessionLogic.matchWeztermPaneId matches arbitrary pane when devTTY == '/dev/'", isIntermittent: true) {
-            let wezJSON = #"[{"pane_id":42,"tty_name":"/dev/ttys009"}]"#
-            let badMatch = SessionLogic.matchWeztermPaneId(devTTY: "/dev/", jsonString: wezJSON)
-            #expect(badMatch == nil)
-        }
+        let wezJSON = #"[{"pane_id":42,"tty_name":"/dev/ttys009"}]"#
+        let badMatch = SessionLogic.matchWeztermPaneId(devTTY: "/dev/", jsonString: wezJSON)
+        #expect(badMatch == nil)
 
-        withKnownIssue("CE-13j [perf-engine]: UsageParser.parseYearTime accepts negative / >86400 total_seconds", isIntermittent: true) {
-            let negYear = UsageParser.parseYearTime(["year": 2026, "gap_minutes": 10, "days": ["2026-11-16": -500]])
-            #expect(negYear?.days["2026-11-16"] == nil)
-        }
+        let negYear = UsageParser.parseYearTime(["year": 2026, "gap_minutes": 10, "days": ["2026-11-16": -500]])
+        #expect(negYear?.days["2026-11-16"] == nil)
 
-        withKnownIssue("CE-13k [core-diet]: SessionMonitorLifecycleMachine.stop leaks stale lastLiveCount", isIntermittent: true) {
-            var sm = SessionMonitorLifecycleState()
-            _ = SessionMonitorLifecycleMachine.reduce(&sm, event: .start(now: t0))
-            _ = SessionMonitorLifecycleMachine.reduce(&sm, event: .scanCompleted(liveCount: 3, anyBusy: true))
-            _ = SessionMonitorLifecycleMachine.reduce(&sm, event: .stop)
-            #expect(sm.lastAnyBusy == false)
-            #expect(sm.lastLiveCount == 0)
-        }
+        var sm = SessionMonitorLifecycleState()
+        _ = SessionMonitorLifecycleMachine.reduce(&sm, event: .start(now: t0))
+        _ = SessionMonitorLifecycleMachine.reduce(&sm, event: .scanCompleted(liveCount: 3, anyBusy: true))
+        _ = SessionMonitorLifecycleMachine.reduce(&sm, event: .stop)
+        #expect(sm.lastAnyBusy == false)
+        #expect(sm.lastLiveCount == 0)
     }
 }

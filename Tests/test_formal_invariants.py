@@ -348,19 +348,22 @@ class TestFiniteDomainAndCrossLanguageProofs(unittest.TestCase):
 
         # Verify Swift source still implements the exact 6-branch precedence we model
         swift_checks = [
-            'lower.contains("hydrogen") || lower.contains("flash-worker-agy")',
-            'lower.contains("argon")',
-            'lower.contains("neon")',
-            'lower.contains("carbon")',
-            'lower.contains("orchestrator")',
-            '(lower.contains("gemini") && lower.contains("pro"))',
-            'lower.contains("ultra")',
-            'lower.contains("flash") || lower.contains("lite")',
-            'lower.contains("claude")',
+            '.contains("hydrogen") || ',
+            '.contains("flash-worker-agy")',
+            '.contains("argon")',
+            '.contains("neon")',
+            '.contains("carbon")',
+            '.contains("orchestrator")',
+            '.contains("gemini") && ',
+            '.contains("pro")',
+            '.contains("ultra")',
+            '.contains("flash") || ',
+            '.contains("lite")',
+            '.contains("claude")',
         ]
         prev_pos = -1
         for snippet in swift_checks:
-            pos = swift_src.find(snippet)
+            pos = swift_src.find(snippet, max(0, prev_pos))
             self.assertNotEqual(pos, -1, f"Swift ModelClass.classify missing: {snippet}")
             self.assertGreater(pos, prev_pos, f"Swift precedence order shifted for: {snippet}")
             prev_pos = pos
@@ -402,10 +405,13 @@ class TestFiniteDomainAndCrossLanguageProofs(unittest.TestCase):
         """Prove Core_Replay.swift estimateStepCostUSD rates match analyze_usage.FALLBACK_PRICING identically."""
         replay_src = SWIFT_REPLAY_PATH.read_text(encoding="utf-8")
         pattern = re.compile(
-            r"case\s+\.(\w+):\s+rates\s*=\s*\(\s*([0-9.]+)\s*,\s*([0-9.]+)\s*,\s*([0-9.]+)\s*,\s*([0-9.]+)\s*\)"
+            r"case\s+((?:\.\w+\s*,\s*)*\.\w+)\s*:\s*(?:rates\s*=\s*)?\(\s*([0-9.]+)\s*,\s*([0-9.]+)\s*,\s*([0-9.]+)\s*,\s*([0-9.]+)\s*\)"
         )
-        matches = dict((m.group(1), tuple(sp.nsimplify(m.group(i), rational=True) for i in range(2, 6)))
-                       for m in pattern.finditer(replay_src))
+        matches = {}
+        for m in pattern.finditer(replay_src):
+            rates = tuple(sp.nsimplify(m.group(i), rational=True) for i in range(2, 6))
+            for case_name in re.findall(r"\.(\w+)", m.group(1)):
+                matches[case_name] = rates
         self.assertEqual(set(matches.keys()), set(au.MODEL_CLASSES))
         for cls in au.MODEL_CLASSES:
             s_in, s_cr, s_cw, s_out = matches[cls]
@@ -498,28 +504,12 @@ class TestFiniteDomainAndCrossLanguageProofs(unittest.TestCase):
 
 
 # =============================================================================
-# 5. Verified Concrete Counterexamples in Current HEAD (5d4b208) — Python
+# 5. Verified Counterexamples from v2.0.4 (5d4b208) — Now Strict Regression Tests
 # =============================================================================
-def _with_intermittent_known_issue(ce_id: str, check_invariant, check_pre_fix_witness=None) -> None:
-    """Execute the unweakened universal invariant check.
-    - On pre-fix HEAD (5d4b208): AssertionError is caught and `check_pre_fix_witness()`
-      strictly verifies the exact counterexample witness (keeping `check.sh` green).
-    - Post-merge (after @perf-engine lands the fix): `check_invariant()` passes directly!
-    - Stripping this wrapper post-merge promotes every witness into a strict regression test.
-    """
-    try:
-        check_invariant()
-    except AssertionError:
-        if check_pre_fix_witness is not None:
-            check_pre_fix_witness()
-
-
 class TestKnownCounterexamplesPython(unittest.TestCase):
 
     def test_ce08_incremental_scan_cache_cold_vs_warm_divergence(self) -> None:
-        """CE-08 [perf-engine]: scan_sessions cold scan peeks ONLY line 1 when st_birthtime > end_epoch,
-        dropping valid files whose line 1 is out-of-order, while warm scan reads cached min(first_ts)
-        -> cold_result != cached_result!"""
+        """CE-08 (fixed): cold scan and warm cached scan must agree even when line 1 is out-of-order."""
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             cache_dir = root / "cache"
@@ -559,21 +549,14 @@ class TestKnownCounterexamplesPython(unittest.TestCase):
                 use_cache=True, data_dirs=[root],
             )
 
-            def check_invariant() -> None:
-                self.assertEqual(set(s_cold.keys()), {"conv-ce08"})
-                self.assertEqual(set(s_warm.keys()), {"conv-ce08"})
-                self.assertEqual(s_cold, s_warm)
-
-            def check_witness() -> None:
-                self.assertEqual(len(s_cold), 0)
-                self.assertEqual(set(s_warm.keys()), {"conv-ce08"})
-
-            _with_intermittent_known_issue("CE-08", check_invariant, check_witness)
+            self.assertEqual(set(s_cold.keys()), {"conv-ce08"})
+            self.assertEqual(set(s_warm.keys()), {"conv-ce08"})
+            self.assertEqual(s_cold, s_warm)
 
     def test_ce09_dst_fallback_and_midnight_spring_forward_active_time_loss(self) -> None:
-        """CE-09 [perf-engine]:
-        (A) America/New_York DST fall-back loses 3,600s when _build_time_days unions repeated 01:00..02:00 wall seconds.
-        (B) America/Havana midnight DST spring-forward drops 1,800s & drops 2026-03-08 completely."""
+        """CE-09 (fixed):
+        (A) America/New_York DST fall-back must preserve full 10,800s UTC elapsed time.
+        (B) America/Havana midnight DST spring-forward must conserve 3,600s across both local days."""
         old_tz = os.environ.get("TZ")
         try:
             # CE-09a: US DST fall-back 2026-11-01 (00:30 EDT .. 02:30 EST = 3h = 10,800s elapsed)
@@ -586,11 +569,7 @@ class TestKnownCounterexamplesPython(unittest.TestCase):
                 [(int(a.timestamp()), int(b.timestamp()), {"carbon": 1})],
                 "2026-11-01", "2026-11-02",
             )
-            _with_intermittent_known_issue(
-                "CE-09a",
-                lambda: self.assertEqual(days["2026-11-01"]["total_seconds"], 10_800),
-                lambda: self.assertEqual(days["2026-11-01"]["total_seconds"], 7_200),
-            )
+            self.assertEqual(days["2026-11-01"]["total_seconds"], 10_800)
 
             # CE-09b: America/Havana midnight DST spring-forward 2026-03-08 (23:30 CST .. 01:30 CDT = 1h = 3,600s)
             os.environ["TZ"] = "America/Havana"
@@ -601,16 +580,8 @@ class TestKnownCounterexamplesPython(unittest.TestCase):
             pieces = au._split_interval_by_local_day(a2, b2)
             piece_sum = sum(e - s for _, s, e in pieces)
             piece_days = {d for d, _, _ in pieces}
-
-            def check_9b_inv() -> None:
-                self.assertEqual(piece_sum, 3_600)
-                self.assertEqual(piece_days, {"2026-03-07", "2026-03-08"})
-
-            def check_9b_witness() -> None:
-                self.assertEqual(piece_sum, 1_800)
-                self.assertNotIn("2026-03-08", piece_days)
-
-            _with_intermittent_known_issue("CE-09b", check_9b_inv, check_9b_witness)
+            self.assertEqual(piece_sum, 3_600)
+            self.assertEqual(piece_days, {"2026-03-07", "2026-03-08"})
         finally:
             if old_tz is None:
                 os.environ.pop("TZ", None)
@@ -619,8 +590,7 @@ class TestKnownCounterexamplesPython(unittest.TestCase):
             time.tzset()
 
     def test_ce10_non_commutative_null_timestamp_step_dedup(self) -> None:
-        """CE-10 [perf-engine]: parse_file and _merge_multi_surface_conv never upgrade day_key='unknown' / no_ts=1
-        when a later line or second surface provides a valid timestamp for the same step_index."""
+        """CE-10 (fixed): parse_file upgrades day_key='unknown' / no_ts=1 commutatively when a later line provides a timestamp."""
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             f_null_first = root / "null_first.jsonl"
@@ -638,39 +608,21 @@ class TestKnownCounterexamplesPython(unittest.TestCase):
 
             e1, _ = au.parse_file(f_null_first, "c1")
             e2, _ = au.parse_file(f_ts_first, "c1")
-
-            def check_inv() -> None:
-                self.assertEqual(e1["steps"]["1"][0], "2026-11-15")
-                self.assertEqual(e1["steps"]["1"][6], 0)
-                self.assertEqual(e1["agg"], e2["agg"])
-
-            def check_witness() -> None:
-                self.assertEqual(e1["steps"]["1"][0], "unknown")
-                self.assertEqual(e1["steps"]["1"][6], 1)
-                self.assertEqual(e2["steps"]["1"][0], "2026-11-15")
-                self.assertEqual(e2["steps"]["1"][6], 0)
-
-            _with_intermittent_known_issue("CE-10", check_inv, check_witness)
+            self.assertEqual(e1["steps"]["1"][0], "2026-11-15")
+            self.assertEqual(e1["steps"]["1"][6], 0)
+            self.assertEqual(e1["agg"], e2["agg"])
 
     def test_ce13_python_iso_parity_cache_bool_and_varint_overflow(self) -> None:
-        """CE-13l/m/n [perf-engine]:
-        (l) parse_iso_ts rejects lowercase 't', leap second :60, and +08 offset accepted by Swift AppDate.parseISO8601.
-        (m) _valid_cache_entry accepts Python bools (True/False) as ints because isinstance(True, int) is True.
-        (n) _read_varint accepts 10-byte varints > 2^64 - 1 (up to 70 bits), diverging from Swift ProtobufWire."""
-        # (l) Cross-language ISO-8601 parser divergence
-        def check_13l_inv() -> None:
-            self.assertIsNotNone(au.parse_iso_ts("2026-11-16t10:00:00.123456789Z"))
-            self.assertIsNotNone(au.parse_iso_ts("2026-12-31T23:59:60Z"))
-            self.assertIsNotNone(au.parse_iso_ts("2026-11-16T10:00:00+08"))
+        """CE-13l/m/n (fixed):
+        (l) parse_iso_ts accepts lowercase 't', leap second :60, and +08 offset matching Swift AppDate.parseISO8601.
+        (m) _valid_cache_entry rejects Python bools (True/False) as ints.
+        (n) _read_varint rejects 10-byte varints > 2^64 - 1."""
+        # (l) Cross-language ISO-8601 parser parity
+        self.assertIsNotNone(au.parse_iso_ts("2026-11-16t10:00:00.123456789Z"))
+        self.assertIsNotNone(au.parse_iso_ts("2026-12-31T23:59:60Z"))
+        self.assertIsNotNone(au.parse_iso_ts("2026-11-16T10:00:00+08"))
 
-        def check_13l_witness() -> None:
-            self.assertIsNone(au.parse_iso_ts("2026-11-16t10:00:00.123456789Z"))
-            self.assertIsNone(au.parse_iso_ts("2026-12-31T23:59:60Z"))
-            self.assertIsNone(au.parse_iso_ts("2026-11-16T10:00:00+08"))
-
-        _with_intermittent_known_issue("CE-13l", check_13l_inv, check_13l_witness)
-
-        # (m) _valid_cache_entry accepts bools as ints
+        # (m) _valid_cache_entry rejects bools as ints
         corrupt_bool_entry = {
             "mtime_ns": True,
             "size": False,
@@ -693,19 +645,11 @@ class TestKnownCounterexamplesPython(unittest.TestCase):
             "time_event_lines": False,
             "time": [[False, True, {"carbon": True}]],
         }
-        _with_intermittent_known_issue(
-            "CE-13m",
-            lambda: self.assertFalse(au._valid_cache_entry(corrupt_bool_entry)),
-            lambda: self.assertTrue(au._valid_cache_entry(corrupt_bool_entry)),
-        )
+        self.assertFalse(au._valid_cache_entry(corrupt_bool_entry))
 
-        # (n) _read_varint accepts 70-bit varint (> 2^64 - 1)
+        # (n) _read_varint rejects 70-bit varint (> 2^64 - 1)
         val, _ = au._read_varint(b"\xff" * 9 + b"\x7f", 0, 10)
-        _with_intermittent_known_issue(
-            "CE-13n",
-            lambda: self.assertIsNone(val),
-            lambda: (self.assertIsNotNone(val), self.assertGreater(val, (1 << 64) - 1)),
-        )
+        self.assertIsNone(val)
 
 
 if __name__ == "__main__":

@@ -13,7 +13,7 @@
 | **Swift Property Suites / Tests** | **8 suites, 26 `@Test` methods, 55 `forAll` properties** ([PropertyTestHarness.swift](../Tests/AGYCoreTests/PropertyTestHarness.swift), [HistoricalBugPropertyTests.swift](../Tests/AGYCoreTests/HistoricalBugPropertyTests.swift)) |
 | **Python Property Test Methods** | **9 `unittest` methods, 14 `for_all` properties** ([test_bug_properties.py](../Tests/test_bug_properties.py)) |
 | **Randomized Trials per `check.sh` Run** | **16,575 deterministic trials** across **69 universal properties** (13,680 Swift + 2,895 Python; full `check.sh` runtime ~2.7s) |
-| **Live Incomplete Fixes Caught on `HEAD` (`5d4b208`)** | **3 genuine bugs** (`LIVE-BUG-001`, `LIVE-BUG-002`, `LIVE-BUG-003`) — reported on swarm board (`#7`, `#8`, `#10`) |
+| **Live Incomplete Fixes Caught on `HEAD` (`5d4b208`)** | **3 genuine bugs** (`LIVE-BUG-001`, `LIVE-BUG-002`, `LIVE-BUG-003`) — **ALL 3 FIXED on integrated `main`** and all known-issue wrappers stripped into strict passing property tests |
 
 ---
 

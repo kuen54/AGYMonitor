@@ -823,19 +823,13 @@ class TestHistoricalBugPropertiesPython(unittest.TestCase):
 
         for_all(self, "BUG-044 adversarial JSONL parse_file strict JSON", seed=0xB0441002, gen=gen_adv_lines, prop=prop_adv_transcript, trials=40)
 
-        # 5. LIVE-BUG-003 (reported to @coordinator & @perf-engine on board #10):
+        # 5. LIVE-BUG-003 (caught on v2.0.4, now fixed):
         #    resolve_range("9999-12-31") / ("2026-01-01:9999-12-31") must cleanly exit(2)
         #    rather than crashing with OverflowError on `end + timedelta(days=1)`.
-        #    Intermittent known-issue tolerance: remove OverflowError branch once @perf-engine's fix merges.
         for extreme_spec in ("9999-12-31", "2026-01-01:9999-12-31"):
-            try:
+            with self.assertRaises(SystemExit) as cm:
                 au.resolve_range(extreme_spec)
-                self.fail(f"resolve_range({extreme_spec!r}) unexpectedly succeeded without bounding year <= 9998")
-            except SystemExit as se:
-                self.assertEqual(se.code, 2, msg=f"Expected clean exit(2) for {extreme_spec!r}, got {se.code}")
-            except OverflowError:
-                # LIVE-BUG-003 witness on unpatched HEAD (5d4b208); fails cleanly once fixed to SystemExit(2).
-                pass
+            self.assertEqual(cm.exception.code, 2, msg=f"Expected clean exit(2) for {extreme_spec!r}, got {cm.exception.code}")
 
     # BUG-009 (v1.0.0): Workspace map `conversations` envelope unwrapping & file:// percent-decoding
     def test_prop_bug009_workspace_map_envelope_and_uri_decoding(self) -> None:

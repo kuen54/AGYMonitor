@@ -224,15 +224,16 @@ public struct BlueprintWallpaperState: Equatable, Sendable {
     public var lastFailureAt: Double?
     public var previousWallpaperPath: String?
     public var generationCounter: UInt64
+    public var yearFetchGeneration: UInt64?
     public var isBusy: Bool { phase != .idle }
     public var canRestorePrevious: Bool { CoreKit.nonEmpty(previousWallpaperPath) != nil }
 
     public init(
         phase: BlueprintWallpaperPhase = .idle, lastAppliedDateKey: String? = nil, lastAppliedStyle: BlueprintWallpaperStyle? = nil,
-        lastFailureAt: Double? = nil, previousWallpaperPath: String? = nil, generationCounter: UInt64 = 0
+        lastFailureAt: Double? = nil, previousWallpaperPath: String? = nil, generationCounter: UInt64 = 0, yearFetchGeneration: UInt64? = nil
     ) {
-        (self.phase, self.lastAppliedDateKey, self.lastAppliedStyle, self.lastFailureAt, self.previousWallpaperPath, self.generationCounter) =
-            (phase, lastAppliedDateKey, lastAppliedStyle, lastFailureAt, previousWallpaperPath, generationCounter)
+        (self.phase, self.lastAppliedDateKey, self.lastAppliedStyle, self.lastFailureAt, self.previousWallpaperPath, self.generationCounter, self.yearFetchGeneration) =
+            (phase, lastAppliedDateKey, lastAppliedStyle, lastFailureAt, previousWallpaperPath, generationCounter, yearFetchGeneration)
     }
 }
 
@@ -240,12 +241,12 @@ public enum BlueprintWallpaperEvent: Equatable, Sendable {
     case dailyCheck(enabled: Bool, todayKey: String, style: BlueprintWallpaperStyle, hasYearCache: Bool, now: Double)
     case manualApply(todayKey: String, style: BlueprintWallpaperStyle, hasYearCache: Bool, now: Double)
     case styleChanged(enabled: Bool, todayKey: String, style: BlueprintWallpaperStyle, hasYearCache: Bool, now: Double)
-    case yearDataReady(todayKey: String), yearDataFailed(now: Double)
+    case yearDataReady(todayKey: String, generation: UInt64? = nil), yearDataFailed(generation: UInt64, now: Double)
     case applyCompleted(generation: UInt64, succeeded: Bool, dateKey: String, style: BlueprintWallpaperStyle, capturedPreviousPath: String?, now: Double)
     case restoreRequested, restoreCompleted(succeeded: Bool, fileMissing: Bool)
 }
 public enum BlueprintWallpaperEffect: Equatable, Sendable {
-    case fetchYearDataSilently, renderAndApply(generation: UInt64, style: BlueprintWallpaperStyle, dateKey: String)
+    case fetchYearDataSilently(generation: UInt64), renderAndApply(generation: UInt64, style: BlueprintWallpaperStyle, dateKey: String)
     case restoreDesktop(path: String), persistPreferences
 }
 
@@ -271,6 +272,7 @@ public enum BlueprintWallpaperMachine {
                      .applying(let t, _, _, _) where t != .manualApply:
                     state.generationCounter &+= 1
                     state.phase = .idle
+                    state.yearFetchGeneration = nil
                 default: break
                 }
                 return []
@@ -278,16 +280,19 @@ public enum BlueprintWallpaperMachine {
             guard let dayKey = validDayKey(todayKey), now.isFinite else { return [] }
             state.lastFailureAt = nil
             return beginPipeline(&state, trigger: .styleChange, style: style, dayKey: dayKey, hasYearCache: hasYearCache)
-        case .yearDataReady(let todayKey):
+        case .yearDataReady(let todayKey, let gen):
             guard case .awaitingYearData(let trigger, let style, let pending, _) = state.phase else { return [] }
+            if let g = gen, g != state.yearFetchGeneration { return [] }
+            state.yearFetchGeneration = nil
             let resolved = validDayKey(todayKey) ?? pending
             state.generationCounter &+= 1
-            let gen = state.generationCounter
-            state.phase = .applying(trigger: trigger, style: style, dateKey: resolved, generation: gen)
-            return [.renderAndApply(generation: gen, style: style, dateKey: resolved)]
-        case .yearDataFailed(let now):
-            guard case .awaitingYearData = state.phase else { return [] }
+            let nextGen = state.generationCounter
+            state.phase = .applying(trigger: trigger, style: style, dateKey: resolved, generation: nextGen)
+            return [.renderAndApply(generation: nextGen, style: style, dateKey: resolved)]
+        case .yearDataFailed(let gen, let now):
+            guard case .awaitingYearData = state.phase, state.yearFetchGeneration == gen else { return [] }
             state.phase = .idle
+            state.yearFetchGeneration = nil
             if now.isFinite { state.lastFailureAt = now }
             return []
         case .applyCompleted(let gen, let succeeded, let dateKey, let style, let prevPath, let now):
@@ -306,11 +311,12 @@ public enum BlueprintWallpaperMachine {
             if state.phase != .idle {
                 state.generationCounter &+= 1
                 state.phase = .idle
+                state.yearFetchGeneration = nil
             }
             return [.restoreDesktop(path: path)]
         case .restoreCompleted(let succeeded, let fileMissing):
             if succeeded {
-                (state.previousWallpaperPath, state.lastAppliedDateKey, state.lastAppliedStyle, state.lastFailureAt, state.phase) = (nil, nil, nil, nil, .idle)
+                (state.previousWallpaperPath, state.lastAppliedDateKey, state.lastAppliedStyle, state.lastFailureAt, state.phase, state.yearFetchGeneration) = (nil, nil, nil, nil, .idle, nil)
                 return [.persistPreferences]
             }
             if fileMissing {
@@ -322,15 +328,18 @@ public enum BlueprintWallpaperMachine {
     }
 
     private static func beginPipeline(_ state: inout BlueprintWallpaperState, trigger: BlueprintWallpaperTrigger, style: BlueprintWallpaperStyle, dayKey: String, hasYearCache: Bool) -> [BlueprintWallpaperEffect] {
-        let alreadyAwaiting: Bool = if case .awaitingYearData = state.phase { true } else { false }
+        let alreadyAwaiting: Bool = if case .awaitingYearData = state.phase, state.yearFetchGeneration != nil { true } else { false }
         state.generationCounter &+= 1
         let gen = state.generationCounter
         if hasYearCache {
+            state.yearFetchGeneration = nil
             state.phase = .applying(trigger: trigger, style: style, dateKey: dayKey, generation: gen)
             return [.renderAndApply(generation: gen, style: style, dateKey: dayKey)]
         }
         state.phase = .awaitingYearData(trigger: trigger, style: style, dateKey: dayKey, generation: gen)
-        return alreadyAwaiting ? [] : [.fetchYearDataSilently]
+        if alreadyAwaiting { return [] }
+        state.yearFetchGeneration = gen
+        return [.fetchYearDataSilently(generation: gen)]
     }
     private static func validDayKey(_ raw: String) -> String? {
         CoreKit.nonEmpty(raw).flatMap { AppDate.isSentinelDayKey($0) ? nil : $0 }

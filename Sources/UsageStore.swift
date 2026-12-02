@@ -318,7 +318,7 @@ class UsageStore: ObservableObject {
     private func dispatchWallpaperEvent(_ event: BlueprintWallpaperEvent) {
         for effect in BlueprintWallpaperMachine.reduce(&wallpaperState, event: event) {
             switch effect {
-            case .fetchYearDataSilently:
+            case .fetchYearDataSilently(let gen):
                 let y = calYear()
                 fetchYearTimeOffMain(year: y) { [weak self] res in
                     guard let self = self else { return }
@@ -326,8 +326,8 @@ class UsageStore: ObservableObject {
                     if let days = res.days {
                         self.storeYearTimeCache(days, for: y)
                         if self.viewingTimeYear == y && self.yearTimeDays == nil && !self.yearLoadPhase.isLoading { self.applyLoadedYearDays(days) }
-                        self.dispatchWallpaperEvent(.yearDataReady(todayKey: AppDate.dayKey(now)))
-                    } else { self.dispatchWallpaperEvent(.yearDataFailed(now: now.timeIntervalSince1970)) }
+                        self.dispatchWallpaperEvent(.yearDataReady(todayKey: AppDate.dayKey(now), generation: gen))
+                    } else { self.dispatchWallpaperEvent(.yearDataFailed(generation: gen, now: now.timeIntervalSince1970)) }
                 }
             case .renderAndApply(let gen, let style, let dateKey):
                 let y = calYear(), days = mergedBlueprintYearDays(year: y)

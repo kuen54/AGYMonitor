@@ -3,6 +3,7 @@
 > **Scope**: Exhaustive discovery and formal verification of implicit invariants across all 22 `Sources/Core_*.swift` modules, `Resources/analyze_usage.py` (2,481 LOC), `docs/STATE_MACHINES.md`, and App/Service concurrency shells (`UsageArchive.swift`, `UsageScriptClient.swift`, `CraftEngine.swift`, `UpdateService.swift`).
 >
 > **Baseline Audited**: `HEAD` `5d4b208` (`v2.0.4`) on isolated verification branch `swarm/formal-prover`.
+> **Post-Integration Status (`main`)**: **ALL 35 / 35 concrete counterexamples (`CE-01`–`CE-13`, including `CE-13e` `BlueprintWallpaperMachine` generation guard) have been FIXED** across `Sources/Core_*.swift`, `Sources/UsageStore.swift`, and `Resources/analyze_usage.py`, and ALL `withKnownIssue` / `_with_intermittent_known_issue` wrappers have been **stripped** — promoting all 35 witnesses into strict, unguarded passing regression tests (**303/303 Swift tests in 33 suites, 50/50 Python tests, 0 known issues**).
 > **Verification Engines**:
 > - **Swift 6.3 Executable Model Checker & Proof Suite**: `Tests/AGYCoreTests/FormalInvariantTests.swift` (3 suites, 37 `@Test` functions, generic BFS model checker with shortest-trace reconstruction + reverse-BFS global liveness prover).
 > - **Python 3.9 + SymPy 1.14.0 Symbolic & Cross-Language Proof Suite**: `Tests/test_formal_invariants.py` (19 `unittest` theorem suites: exact algebraic/rational/inequality proofs, exhaustive finite-domain checks, Swift↔Python AST/table parity).

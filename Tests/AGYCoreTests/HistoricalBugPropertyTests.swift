@@ -169,45 +169,40 @@ struct BugPropsDatesArchiveAndTranscript {
             return .pass
         }
 
-        // LIVE-BUG-001 (reported to @coordinator & @core-diet on board #7):
+        // LIVE-BUG-001 (caught on v2.0.4, now fixed):
         // Unweakened universal cost monotonicity & interval preservation property.
-        // Currently fails on HEAD 5d4b208 because UsageArchiveLogic.adopt checks only
-        // `incoming.totalTokens >= stored.totalTokens` (regressing cost on equal/higher tokens
-        // with lower cost) and mergeTime overwrites non-empty intervals on equal totalSeconds.
-        withKnownIssue("LIVE-BUG-001: Core_UsageArchive adopt() regresses cost & mergeTime() wipes intervals on equal totalSeconds (reported to @core-diet)", isIntermittent: true) {
-            PropertyRunner.forAll(
-                "BUG-005 archive cost monotonicity (strict universal)",
-                seed: 0xB005_0002,
-                trials: 250,
-                generate: { rng -> (dayKey: String, sequence: [DailyUsage]) in
-                    let cal = Gen.validCalendarSample(&rng, yearRange: 2024...2027)
-                    let count = rng.nextInt(in: 2...6)
-                    let seq = (0..<count).map { _ in Gen.dailyUsage(&rng, year: cal.year, month: cal.month, day: cal.day) }
-                    return (cal.dayKey, seq)
-                }
-            ) { input in
-                var archive = UsageArchiveData()
-                var prevCostByModel: [String: Double] = [:]
-                for day in input.sequence {
-                    UsageArchiveLogic.mergeDay(day, into: &archive)
-                    guard let stored = archive.days[input.dayKey] else { return .fail("Missing day") }
-                    for (mid, am) in stored.models {
-                        if let pc = prevCostByModel[mid], am.cost + 1e-9 < pc {
-                            return .fail("Cost regressed for \(mid): \(am.cost) < \(pc)")
-                        }
-                        prevCostByModel[mid] = am.cost
-                    }
-                }
-                // Equal totalSeconds with empty intervals must never wipe non-empty stored intervals
-                let rich = TimeData(gapMinutes: 10, days: [input.dayKey: DayTimeUsage(intervals: [ActiveInterval(startSec: 0, endSec: 600, model: "carbon")], totalSeconds: 600)])
-                let empty = TimeData(gapMinutes: 10, days: [input.dayKey: DayTimeUsage(intervals: [], totalSeconds: 600)])
-                UsageArchiveLogic.mergeTime(rich, into: &archive)
-                UsageArchiveLogic.mergeTime(empty, into: &archive)
-                guard let ivs = archive.days[input.dayKey]?.timeIntervals, !ivs.isEmpty else {
-                    return .fail("mergeTime with equal totalSeconds and empty intervals wiped stored intervals")
-                }
-                return .pass
+        PropertyRunner.forAll(
+            "BUG-005 archive cost monotonicity (strict universal)",
+            seed: 0xB005_0002,
+            trials: 250,
+            generate: { rng -> (dayKey: String, sequence: [DailyUsage]) in
+                let cal = Gen.validCalendarSample(&rng, yearRange: 2024...2027)
+                let count = rng.nextInt(in: 2...6)
+                let seq = (0..<count).map { _ in Gen.dailyUsage(&rng, year: cal.year, month: cal.month, day: cal.day) }
+                return (cal.dayKey, seq)
             }
+        ) { input in
+            var archive = UsageArchiveData()
+            var prevCostByModel: [String: Double] = [:]
+            for day in input.sequence {
+                UsageArchiveLogic.mergeDay(day, into: &archive)
+                guard let stored = archive.days[input.dayKey] else { return .fail("Missing day") }
+                for (mid, am) in stored.models {
+                    if let pc = prevCostByModel[mid], am.cost + 1e-9 < pc {
+                        return .fail("Cost regressed for \(mid): \(am.cost) < \(pc)")
+                    }
+                    prevCostByModel[mid] = am.cost
+                }
+            }
+            // Equal totalSeconds with empty intervals must never wipe non-empty stored intervals
+            let rich = TimeData(gapMinutes: 10, days: [input.dayKey: DayTimeUsage(intervals: [ActiveInterval(startSec: 0, endSec: 600, model: "carbon")], totalSeconds: 600)])
+            let empty = TimeData(gapMinutes: 10, days: [input.dayKey: DayTimeUsage(intervals: [], totalSeconds: 600)])
+            UsageArchiveLogic.mergeTime(rich, into: &archive)
+            UsageArchiveLogic.mergeTime(empty, into: &archive)
+            guard let ivs = archive.days[input.dayKey]?.timeIntervals, !ivs.isEmpty else {
+                return .fail("mergeTime with equal totalSeconds and empty intervals wiped stored intervals")
+            }
+            return .pass
         }
     }
 
@@ -1085,30 +1080,28 @@ struct BugPropsInstrumentsAndCurrency {
             return .pass
         }
 
-        // LIVE-BUG-002 (reported to @coordinator & @perf-engine on board #7):
+        // LIVE-BUG-002 (caught on v2.0.4, now fixed):
         // Unweakened universal property: every emitted BoreholeSlice must have strictly positive height
         // and be hit-testable at its midY even when minSliceFraction is non-finite or 0.0 alongside subnormal values.
-        withKnownIssue("LIVE-BUG-002: Core_Instruments buildBoreholeSlices emits zero-height unreachable slice on subnormal + non-finite minSliceFraction (reported to @perf-engine)", isIntermittent: true) {
-            PropertyRunner.forAll(
-                "BUG-026/046 every emitted BoreholeSlice is strictly hit-testable even under adversarial minSliceFraction",
-                seed: 0xB046_0002,
-                trials: 250,
-                generate: { rng -> (vals: [Double], minFrac: Double) in
-                    let vals = (0..<rng.nextInt(in: 2...8)).map { _ in rng.nextAdversarialDouble(normalRange: -10...200) }
-                    let minFrac = rng.nextAdversarialDouble(normalRange: 0.0...0.2)
-                    return (vals, minFrac)
-                }
-            ) { input in
-                let items = input.vals.enumerated().map { ("m\($0.offset)", $0.element) }
-                let slices = InstrumentMath.buildBoreholeSlices(items: items, minSliceFraction: input.minFrac)
-                for s in slices {
-                    guard s.yEnd > s.yStart,
-                          InstrumentMath.hitTestBoreholeSlice(normalizedY: s.midY, slices: slices) == s.id else {
-                        return .fail("Emitted unreachable/zero-height slice \(s) for minFrac=\(input.minFrac)")
-                    }
-                }
-                return .pass
+        PropertyRunner.forAll(
+            "BUG-026/046 every emitted BoreholeSlice is strictly hit-testable even under adversarial minSliceFraction",
+            seed: 0xB046_0002,
+            trials: 250,
+            generate: { rng -> (vals: [Double], minFrac: Double) in
+                let vals = (0..<rng.nextInt(in: 2...8)).map { _ in rng.nextAdversarialDouble(normalRange: -10...200) }
+                let minFrac = rng.nextAdversarialDouble(normalRange: 0.0...0.2)
+                return (vals, minFrac)
             }
+        ) { input in
+            let items = input.vals.enumerated().map { ("m\($0.offset)", $0.element) }
+            let slices = InstrumentMath.buildBoreholeSlices(items: items, minSliceFraction: input.minFrac)
+            for s in slices {
+                guard s.yEnd > s.yStart,
+                      InstrumentMath.hitTestBoreholeSlice(normalizedY: s.midY, slices: slices) == s.id else {
+                    return .fail("Emitted unreachable/zero-height slice \(s) for minFrac=\(input.minFrac)")
+                }
+            }
+            return .pass
         }
 
         PropertyRunner.forAll(
