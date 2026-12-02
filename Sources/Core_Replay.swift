@@ -20,6 +20,54 @@ public enum ReplayBeamKind: String, Codable, Equatable, Sendable { case boardPos
 public enum ReplayTrackLiveState: String, Equatable, Sendable { case idle, working, waiting, retrying, verify, done }
 public enum ReplayKeyEventKind: String, Equatable, Sendable { case retryStart, workerSpawn, workflowWave, beamBurst }
 
+public struct ReplayPhaseAnatomy: Equatable, Sendable {
+    public let ttftSec: Double
+    public let decodeSec: Double
+    public let toolSec: Double
+    public let gateWaitSec: Double
+    public let thinkingTokens: Int
+    public let responseTokens: Int
+    public let thinkingShare: Double
+    public let dominantToolName: String?
+    public let errorStepCount: Int
+    public let checkpointCount: Int
+
+    public init(
+        ttftSec: Double = 0,
+        decodeSec: Double = 0,
+        toolSec: Double = 0,
+        gateWaitSec: Double = 0,
+        thinkingTokens: Int = 0,
+        responseTokens: Int = 0,
+        thinkingShare: Double? = nil,
+        dominantToolName: String? = nil,
+        errorStepCount: Int = 0,
+        checkpointCount: Int = 0
+    ) {
+        self.ttftSec = CoreKit.nonNeg(ttftSec)
+        self.decodeSec = CoreKit.nonNeg(decodeSec)
+        self.toolSec = CoreKit.nonNeg(toolSec)
+        self.gateWaitSec = CoreKit.nonNeg(gateWaitSec)
+        let clampedThink = max(0, thinkingTokens)
+        let clampedResp = max(0, responseTokens)
+        let denom = clampedThink + clampedResp
+        let computedShare = denom > 0 ? Double(clampedThink) / Double(denom) : 0
+        self.thinkingTokens = clampedThink
+        self.responseTokens = clampedResp
+        self.thinkingShare = CoreKit.clamp01(thinkingShare ?? computedShare)
+        self.dominantToolName = CoreKit.nonEmpty(dominantToolName)
+        self.errorStepCount = max(0, errorStepCount)
+        self.checkpointCount = max(0, checkpointCount)
+    }
+
+    public var totalActiveSec: Double { ttftSec + decodeSec + toolSec + gateWaitSec }
+    public var hasTelemetry: Bool {
+        totalActiveSec > 0 || thinkingTokens > 0 || responseTokens > 0 || dominantToolName != nil || errorStepCount > 0 || checkpointCount > 0
+    }
+}
+
+public typealias ReplayTurnSpan = ReplaySegment
+
 public struct ReplaySegment: Equatable, Identifiable, Sendable {
     public let id: String
     public let kind: ReplaySegmentKind
@@ -27,10 +75,25 @@ public struct ReplaySegment: Equatable, Identifiable, Sendable {
     public let stepCount, errorCount: Int
     public let estimatedCostUSD: Double
     public let label: String?
+    public let thinkingTokens: Int
+    public let ttftSec: Double
+    public let decodeSec: Double
+    public let toolName: String?
+    public let isError: Bool
     public var durationSec: Double { max(0, endSec - startSec) }
-    public init(id: String, kind: ReplaySegmentKind, startSec: Double, endSec: Double, stepCount: Int, errorCount: Int = 0, estimatedCostUSD: Double = 0, label: String? = nil) {
+    public init(
+        id: String, kind: ReplaySegmentKind, startSec: Double, endSec: Double, stepCount: Int,
+        errorCount: Int = 0, estimatedCostUSD: Double = 0, label: String? = nil,
+        thinkingTokens: Int = 0, ttftSec: Double = 0, decodeSec: Double = 0,
+        toolName: String? = nil, isError: Bool = false
+    ) {
         (self.id, self.kind, self.startSec, self.endSec, self.stepCount, self.errorCount, self.estimatedCostUSD, self.label) =
             (id, kind, startSec, endSec, stepCount, errorCount, estimatedCostUSD, label)
+        self.thinkingTokens = max(0, thinkingTokens)
+        self.ttftSec = CoreKit.nonNeg(ttftSec)
+        self.decodeSec = CoreKit.nonNeg(decodeSec)
+        self.toolName = CoreKit.nonEmpty(toolName)
+        self.isError = isError
     }
 }
 
@@ -56,13 +119,15 @@ public struct ReplayTrack: Equatable, Identifiable, Sendable {
     public let estimatedCostUSD: Double
     public let retryCount: Int
     public let retryWasteUSD: Double
+    public let anatomy: ReplayPhaseAnatomy?
     public init(
         id: String, name: String, roleLabel: String, kind: ReplayTrackKind, parentTrackId: String?, depth: Int,
         modelClass: ModelClass, segments: [ReplaySegment], totalTokens: Int, outputTokens: Int,
-        estimatedCostUSD: Double, retryCount: Int, retryWasteUSD: Double
+        estimatedCostUSD: Double, retryCount: Int, retryWasteUSD: Double, anatomy: ReplayPhaseAnatomy? = nil
     ) {
         (self.id, self.name, self.roleLabel, self.kind, self.parentTrackId, self.depth, self.modelClass) = (id, name, roleLabel, kind, parentTrackId, depth, modelClass)
-        (self.segments, self.totalTokens, self.outputTokens, self.estimatedCostUSD, self.retryCount, self.retryWasteUSD) = (segments, totalTokens, outputTokens, estimatedCostUSD, retryCount, retryWasteUSD)
+        (self.segments, self.totalTokens, self.outputTokens, self.estimatedCostUSD, self.retryCount, self.retryWasteUSD, self.anatomy) =
+            (segments, totalTokens, outputTokens, estimatedCostUSD, retryCount, retryWasteUSD, anatomy)
     }
 }
 
@@ -91,15 +156,17 @@ public struct ReplayTimeline: Equatable, Identifiable, Sendable {
     public let retryWastePercent: Int
     public let humanWaitSec: Double
     public let humanWaitPercent, totalRetryLoops: Int
+    public let anatomy: ReplayPhaseAnatomy?
     public init(
         id: String, title: String, workspaceLabel: String, topology: SessionTopologyKind, dateLabel: String,
         totalDurationSec: Double, tracks: [ReplayTrack], beams: [ReplayBeamEvent], totalCostUSD: Double,
-        totalTokens: Int, retryWasteUSD: Double, retryWastePercent: Int, humanWaitSec: Double, humanWaitPercent: Int, totalRetryLoops: Int
+        totalTokens: Int, retryWasteUSD: Double, retryWastePercent: Int, humanWaitSec: Double, humanWaitPercent: Int, totalRetryLoops: Int,
+        anatomy: ReplayPhaseAnatomy? = nil
     ) {
         (self.id, self.title, self.workspaceLabel, self.topology, self.dateLabel, self.totalDurationSec, self.tracks, self.beams) =
             (id, title, workspaceLabel, topology, dateLabel, totalDurationSec, tracks, beams)
-        (self.totalCostUSD, self.totalTokens, self.retryWasteUSD, self.retryWastePercent, self.humanWaitSec, self.humanWaitPercent, self.totalRetryLoops) =
-            (totalCostUSD, totalTokens, retryWasteUSD, retryWastePercent, humanWaitSec, humanWaitPercent, totalRetryLoops)
+        (self.totalCostUSD, self.totalTokens, self.retryWasteUSD, self.retryWastePercent, self.humanWaitSec, self.humanWaitPercent, self.totalRetryLoops, self.anatomy) =
+            (totalCostUSD, totalTokens, retryWasteUSD, retryWastePercent, humanWaitSec, humanWaitPercent, totalRetryLoops, anatomy)
     }
 }
 
@@ -165,14 +232,140 @@ public struct ReplayRawStep: Equatable, Sendable {
     public let model: String?
     public let inputTokens, cacheReadTokens, cacheWriteTokens, outputTokens: Int
     public let toolNames, workflowDescriptions, subagentTargets: [String]
+    public let thinkingTokens, responseTokens: Int
+    public let ttftSec, decodeSec, toolSec, gateWaitSec: Double
+    public let hasErrorDetails: Bool
     public init(
         stepIndex: Int, timestamp: Double, type: String, status: String, model: String? = nil,
         inputTokens: Int = 0, cacheReadTokens: Int = 0, cacheWriteTokens: Int = 0, outputTokens: Int = 0,
-        toolNames: [String] = [], workflowDescriptions: [String] = [], subagentTargets: [String] = []
+        toolNames: [String] = [], workflowDescriptions: [String] = [], subagentTargets: [String] = [],
+        thinkingTokens: Int = 0, responseTokens: Int = 0,
+        ttftSec: Double = 0, decodeSec: Double = 0, toolSec: Double = 0, gateWaitSec: Double = 0,
+        hasErrorDetails: Bool = false
     ) {
         (self.stepIndex, self.timestamp, self.type, self.status, self.model) = (stepIndex, timestamp, type, status, model)
         (self.inputTokens, self.cacheReadTokens, self.cacheWriteTokens, self.outputTokens, self.toolNames, self.workflowDescriptions, self.subagentTargets) =
             (inputTokens, cacheReadTokens, cacheWriteTokens, outputTokens, toolNames, workflowDescriptions, subagentTargets)
+        self.thinkingTokens = max(0, thinkingTokens)
+        self.responseTokens = max(0, responseTokens)
+        self.ttftSec = CoreKit.nonNeg(ttftSec)
+        self.decodeSec = CoreKit.nonNeg(decodeSec)
+        self.toolSec = CoreKit.nonNeg(toolSec)
+        self.gateWaitSec = CoreKit.nonNeg(gateWaitSec)
+        self.hasErrorDetails = hasErrorDetails
+    }
+}
+
+public struct ReplaySQLiteStepRow: Equatable, Sendable {
+    public let index: Int
+    public let stepType: Int
+    public let status: Int
+    public let metadata: Data
+    public let errorDetails: Data?
+    public init(index: Int, stepType: Int, status: Int, metadata: Data, errorDetails: Data? = nil) {
+        (self.index, self.stepType, self.status, self.metadata, self.errorDetails) = (index, stepType, status, metadata, errorDetails)
+    }
+}
+
+public struct ReplaySQLiteGenMetaRow: Equatable, Sendable {
+    public let index: Int
+    public let data: Data
+    public init(index: Int, data: Data) { (self.index, self.data) = (index, data) }
+}
+
+public struct ReplaySQLiteUsage: Equatable, Sendable {
+    public let modelEnum: Int?
+    public let inputTokens, outputTokens, cacheWriteTokens, cacheReadTokens, thinkingTokens, responseTokens: Int
+    public init(
+        modelEnum: Int? = nil, inputTokens: Int = 0, outputTokens: Int = 0,
+        cacheWriteTokens: Int = 0, cacheReadTokens: Int = 0, thinkingTokens: Int = 0, responseTokens: Int = 0
+    ) {
+        self.modelEnum = modelEnum
+        self.inputTokens = max(0, inputTokens)
+        self.outputTokens = max(0, outputTokens)
+        self.cacheWriteTokens = max(0, cacheWriteTokens)
+        self.cacheReadTokens = max(0, cacheReadTokens)
+        self.thinkingTokens = max(0, thinkingTokens)
+        self.responseTokens = max(0, responseTokens)
+    }
+    public var hasTokens: Bool {
+        inputTokens > 0 || outputTokens > 0 || cacheWriteTokens > 0 || cacheReadTokens > 0 || thinkingTokens > 0 || responseTokens > 0
+    }
+}
+
+public struct ReplaySQLiteStatusTransition: Equatable, Sendable {
+    public let statusCode: Int
+    public let timestamp: Double
+    public init(statusCode: Int, timestamp: Double) { (self.statusCode, self.timestamp) = (statusCode, timestamp) }
+}
+
+public struct ReplaySQLiteDecodedStep: Equatable, Sendable {
+    public let index: Int
+    public let stepType: Int
+    public let status: Int
+    public let createdAt: Double?
+    public let streamStartedAt: Double?
+    public let completedAt: Double?
+    public let updatedAt: Double?
+    public let toolCallId: String?
+    public let toolName: String?
+    public let usage: ReplaySQLiteUsage?
+    public let transitions: [ReplaySQLiteStatusTransition]
+    public let gateWaitSec: Double
+    public let toolActiveSec: Double
+    public let hasErrorDetails: Bool
+
+    public init(
+        index: Int, stepType: Int, status: Int,
+        createdAt: Double? = nil, streamStartedAt: Double? = nil, completedAt: Double? = nil, updatedAt: Double? = nil,
+        toolCallId: String? = nil, toolName: String? = nil, usage: ReplaySQLiteUsage? = nil,
+        transitions: [ReplaySQLiteStatusTransition] = [], gateWaitSec: Double = 0, toolActiveSec: Double = 0,
+        hasErrorDetails: Bool = false
+    ) {
+        (self.index, self.stepType, self.status) = (index, stepType, status)
+        (self.createdAt, self.streamStartedAt, self.completedAt, self.updatedAt) = (createdAt, streamStartedAt, completedAt, updatedAt)
+        (self.toolCallId, self.toolName, self.usage, self.transitions) = (toolCallId, toolName, usage, transitions)
+        self.gateWaitSec = CoreKit.nonNeg(gateWaitSec)
+        self.toolActiveSec = CoreKit.nonNeg(toolActiveSec)
+        self.hasErrorDetails = hasErrorDetails
+    }
+
+    public var effectiveTimestamp: Double? {
+        createdAt ?? streamStartedAt ?? completedAt ?? updatedAt ?? transitions.first?.timestamp
+    }
+}
+
+public struct ReplaySQLiteDecodedGenMeta: Equatable, Sendable {
+    public let index: Int
+    public let stepIndices: [Int]
+    public let usage: ReplaySQLiteUsage?
+    public let ttftSec: Double?
+    public let decodeSec: Double?
+    public let modelId: String?
+
+    public init(
+        index: Int, stepIndices: [Int] = [], usage: ReplaySQLiteUsage? = nil,
+        ttftSec: Double? = nil, decodeSec: Double? = nil, modelId: String? = nil
+    ) {
+        (self.index, self.stepIndices, self.usage, self.modelId) = (index, stepIndices, usage, CoreKit.nonEmpty(modelId))
+        self.ttftSec = ttftSec.map(CoreKit.nonNeg)
+        self.decodeSec = decodeSec.map(CoreKit.nonNeg)
+    }
+}
+
+public struct ReplaySQLiteTrackData: Equatable, Sendable {
+    public let steps: [ReplaySQLiteDecodedStep]
+    public let genMetadata: [ReplaySQLiteDecodedGenMeta]
+    public let anatomy: ReplayPhaseAnatomy
+    public let toolDurationByName: [String: Double]
+    public let toolCountByName: [String: Int]
+
+    public init(
+        steps: [ReplaySQLiteDecodedStep], genMetadata: [ReplaySQLiteDecodedGenMeta],
+        anatomy: ReplayPhaseAnatomy, toolDurationByName: [String: Double] = [:], toolCountByName: [String: Int] = [:]
+    ) {
+        (self.steps, self.genMetadata, self.anatomy, self.toolDurationByName, self.toolCountByName) =
+            (steps, genMetadata, anatomy, toolDurationByName, toolCountByName)
     }
 }
 
@@ -313,8 +506,8 @@ public enum ReplayLogic {
         return (chk.year == yr && chk.month == mo && chk.day == dy) ? base.addingTimeInterval(frac) : nil
     }
 
-    public static func estimateStepCostUSD(modelClass: ModelClass, inputTokens: Int, cacheReadTokens: Int, cacheWriteTokens: Int, outputTokens: Int) -> Double {
-        let r: (Double, Double, Double, Double) = switch modelClass {
+    private static func rates(for modelClass: ModelClass) -> (Double, Double, Double, Double) {
+        switch modelClass {
         case .carbon, .argon: (4.00, 0.20, 5.00, 20.00)
         case .neon:           (3.00, 0.15, 3.75, 15.00)
         case .hydrogen:       (1.50, 0.075, 1.875, 7.50)
@@ -322,8 +515,764 @@ public enum ReplayLogic {
         case .claude:         (3.00, 0.30, 3.75, 15.00)
         case .other:          (0.15, 0.0375, 0.1875, 0.60)
         }
+    }
+
+    public static func estimateStepCostUSD(
+        modelClass: ModelClass, inputTokens: Int, cacheReadTokens: Int, cacheWriteTokens: Int, outputTokens: Int,
+        model: String? = nil
+    ) -> Double {
+        let r: (Double, Double, Double, Double)
+        if let raw = CoreKit.nonEmpty(model)?.lowercased() {
+            if raw.contains("claude-opus-5-5") || raw.contains("opus-5-5") || raw.contains("opus 5.5") {
+                r = (4.00, 0.20, 5.00, 20.00)
+            } else if raw.contains("claude-opus") || raw.contains("opus") {
+                r = (5.00, 0.50, 6.25, 25.00)
+            } else if raw.contains("claude-haiku") || raw.contains("haiku") {
+                r = (1.00, 0.10, 1.25, 5.00)
+            } else {
+                r = rates(for: modelClass)
+            }
+        } else {
+            r = rates(for: modelClass)
+        }
         return (Double(max(0, inputTokens)) * r.0 + Double(max(0, cacheReadTokens)) * r.1
             + Double(max(0, cacheWriteTokens)) * r.2 + Double(max(0, outputTokens)) * r.3) / 1_000_000.0
+    }
+
+    // MARK: - Pure SQLite Step / GenMetadata Wire Decoder & Phase Anatomy
+
+    private static let maxValidEpochSeconds: Int64 = 4_102_444_800 // 2100-01-01T00:00:00Z
+    private static let maxPhaseSpanSeconds = 86_400.0
+    private static let maxToolStringBytes = 256
+
+    public static func sqliteStepTypeName(_ code: Int) -> String {
+        switch code {
+        case 14: "USER_INPUT"
+        case 15: "PLANNER_RESPONSE"
+        case 17: "ERROR_MESSAGE"
+        case 23: "CHECKPOINT"
+        case 101: "SYSTEM_MESSAGE"
+        case 132: "GENERIC"
+        default: "STEP_\(code)"
+        }
+    }
+
+    public static func sqliteStatusName(_ code: Int) -> String {
+        switch code {
+        case 1: "PENDING"
+        case 2: "RUNNING"
+        case 3: "DONE"
+        case 4: "INVALID"
+        case 5: "CLEARED"
+        case 6: "CANCELED"
+        case 7: "ERROR"
+        case 8: "GENERATING"
+        case 9: "WAITING"
+        default: "UNKNOWN"
+        }
+    }
+
+    public static func modelName(forEnum enumCode: Int) -> String? {
+        switch enumCode {
+        case 1320: "gemini-3.8-flash"
+        case 1322: "gemini-3.8-flash-tiered"
+        case 1401: "claude-opus-5-5-medium"
+        case 1402: "claude-opus-5-5-high"
+        case 1427, 1437, 1438: "gemini-4-carbon"
+        case 1525, 1526: "gemini-4-hydrogen"
+        case 1530: "gemini-4-hydrogen-tiered-high"
+        case 1531: "gemini-4-hydrogen-tiered-xhigh"
+        case 1532, 1533, 1535: "gemini-4-neon"
+        case 1537: "gemini-pro-orchestrator-neon"
+        case 1667: "gemini-pro-orchestrator"
+        case 1669: "gemini-flash-worker-agy"
+        default: nil
+        }
+    }
+
+    private static func normalizeToolName(_ raw: String?) -> String? {
+        guard let trimmed = CoreKit.nonEmpty(raw) else { return nil }
+        let stripped = trimmed.hasPrefix("default_api:") ? String(trimmed.dropFirst(12)) : trimmed
+        return CoreKit.nonEmpty(stripped)
+    }
+
+    @inline(__always)
+    private static func pbReadVarint(_ buf: UnsafeRawBufferPointer, cursor: inout Int, end: Int) -> UInt64? {
+        guard cursor < end else { return nil }
+        let b0 = buf[cursor]
+        if b0 < 0x80 {
+            cursor &+= 1
+            return UInt64(b0)
+        }
+        var res = UInt64(b0 & 0x7F)
+        var shift: UInt64 = 7
+        cursor &+= 1
+        while cursor < end {
+            let b = buf[cursor]
+            cursor &+= 1
+            if shift == 63 && b > 1 { return nil }
+            res |= UInt64(b & 0x7F) << shift
+            if (b & 0x80) == 0 { return res }
+            shift &+= 7
+            if shift >= 64 { return nil }
+        }
+        return nil
+    }
+
+    @inline(__always)
+    private static func pbReadTag(_ buf: UnsafeRawBufferPointer, _ c: inout Int, _ end: Int) -> (f: UInt64, w: UInt64)? {
+        guard let tag = pbReadVarint(buf, cursor: &c, end: end) else { return nil }
+        let f = tag >> 3
+        return f > 0 ? (f, tag & 0x07) : nil
+    }
+
+    @inline(__always)
+    private static func pbReadLen(_ buf: UnsafeRawBufferPointer, _ c: inout Int, _ end: Int) -> (Int, Int)? {
+        guard let len = pbReadVarint(buf, cursor: &c, end: end), len <= UInt64(end &- c) else { return nil }
+        let s = c
+        c &+= Int(len)
+        return (s, c)
+    }
+
+    @inline(__always)
+    private static func pbSkipField(_ w: UInt64, _ buf: UnsafeRawBufferPointer, _ c: inout Int, _ end: Int) -> Bool {
+        switch w {
+        case 0: return pbReadVarint(buf, cursor: &c, end: end) != nil
+        case 1: guard end &- c >= 8 else { return false }; c &+= 8; return true
+        case 2: return pbReadLen(buf, &c, end) != nil
+        case 5: guard end &- c >= 4 else { return false }; c &+= 4; return true
+        default: return false
+        }
+    }
+
+    @inline(__always)
+    private static func pbClampNonNeg(_ raw: UInt64) -> Int {
+        let s = Int64(bitPattern: raw)
+        return s <= 0 ? 0 : (s >= Int64(Int.max) ? Int.max : Int(s))
+    }
+
+    private static func pbUTF8String(_ buf: UnsafeRawBufferPointer, _ start: Int, _ end: Int) -> String? {
+        let count = end &- start
+        guard count > 0, count <= maxToolStringBytes, let base = buf.baseAddress else { return nil }
+        let slice = UnsafeBufferPointer(start: base.advanced(by: start).assumingMemoryBound(to: UInt8.self), count: count)
+        guard let s = String(bytes: slice, encoding: .utf8) else { return nil }
+        let ok = s.unicodeScalars.allSatisfy { v in
+            let code = v.value
+            return !((code < 0x20 && code != 0x09 && code != 0x0A && code != 0x0D) || code == 0x7F)
+        }
+        return ok ? CoreKit.nonEmpty(s) : nil
+    }
+
+    private static func pbParseTimestamp(_ buf: UnsafeRawBufferPointer, _ start: Int, _ end: Int) -> Double? {
+        var c = start, seconds: Int64 = 0, nanos: Int64 = 0, sawSec = false
+        while c < end {
+            guard let (f, w) = pbReadTag(buf, &c, end) else { return nil }
+            if f == 1 && w == 0 {
+                guard let v = pbReadVarint(buf, cursor: &c, end: end) else { return nil }
+                seconds = Int64(bitPattern: v)
+                sawSec = true
+            } else if f == 2 && w == 0 {
+                guard let v = pbReadVarint(buf, cursor: &c, end: end) else { return nil }
+                nanos = Int64(bitPattern: v)
+            } else if !pbSkipField(w, buf, &c, end) { return nil }
+        }
+        guard sawSec, seconds > 0, seconds < maxValidEpochSeconds, nanos >= 0, nanos < 1_000_000_000 else { return nil }
+        let ts = Double(seconds) + Double(nanos) * 1e-9
+        return ts.isFinite ? ts : nil
+    }
+
+    private static func pbParseDuration(_ buf: UnsafeRawBufferPointer, _ start: Int, _ end: Int) -> Double? {
+        var c = start, seconds: Int64 = 0, nanos: Int64 = 0
+        while c < end {
+            guard let (f, w) = pbReadTag(buf, &c, end) else { return nil }
+            if f == 1 && w == 0 {
+                guard let v = pbReadVarint(buf, cursor: &c, end: end) else { return nil }
+                seconds = Int64(bitPattern: v)
+            } else if f == 2 && w == 0 {
+                guard let v = pbReadVarint(buf, cursor: &c, end: end) else { return nil }
+                nanos = Int64(bitPattern: v)
+            } else if !pbSkipField(w, buf, &c, end) { return nil }
+        }
+        guard seconds >= 0, Double(seconds) <= maxPhaseSpanSeconds, nanos >= 0, nanos < 1_000_000_000 else { return nil }
+        let dur = Double(seconds) + Double(nanos) * 1e-9
+        return dur.isFinite ? dur : nil
+    }
+
+    private static func pbParseUsage(_ buf: UnsafeRawBufferPointer, _ start: Int, _ end: Int) -> ReplaySQLiteUsage? {
+        var c = start
+        var modelEnum: Int?
+        var (inp, out, cw, cr, think, resp) = (0, 0, 0, 0, 0, 0)
+        var sawAny = false
+        while c < end {
+            guard let (f, w) = pbReadTag(buf, &c, end) else { break }
+            if w == 0 {
+                guard let v = pbReadVarint(buf, cursor: &c, end: end) else { break }
+                let cl = pbClampNonNeg(v)
+                switch f {
+                case 1: modelEnum = cl > 0 ? cl : nil; sawAny = true
+                case 2: inp = cl; sawAny = true
+                case 3: out = cl; sawAny = true
+                case 4: cw = cl; sawAny = true
+                case 5: cr = cl; sawAny = true
+                case 9: think = cl; sawAny = true
+                case 10: resp = cl; sawAny = true
+                default: break
+                }
+            } else if !pbSkipField(w, buf, &c, end) { break }
+        }
+        guard sawAny else { return nil }
+        return ReplaySQLiteUsage(
+            modelEnum: modelEnum, inputTokens: inp, outputTokens: out,
+            cacheWriteTokens: cw, cacheReadTokens: cr, thinkingTokens: think, responseTokens: resp
+        )
+    }
+
+    public static func decodeSQLiteStepRow(_ row: ReplaySQLiteStepRow) -> ReplaySQLiteDecodedStep {
+        var createdAt: Double?, streamStartedAt: Double?, completedAt: Double?, updatedAt: Double?
+        var toolCallId: String?, toolName: String?
+        var usage: ReplaySQLiteUsage?
+        var transitions: [ReplaySQLiteStatusTransition] = []
+
+        if !row.metadata.isEmpty {
+            row.metadata.withUnsafeBytes { buf in
+                var c = 0
+                let end = buf.count
+                while c < end {
+                    guard let (f, w) = pbReadTag(buf, &c, end) else { break }
+                    if w == 2 {
+                        switch f {
+                        case 1, 6, 7, 8:
+                            guard let (s, e) = pbReadLen(buf, &c, end) else { return }
+                            if let ts = pbParseTimestamp(buf, s, e) {
+                                if f == 1 { createdAt = ts }
+                                else if f == 6 { streamStartedAt = ts }
+                                else if f == 7 { completedAt = ts }
+                                else { updatedAt = ts }
+                            }
+                        case 4:
+                            // ToolCall {1: call_id, 2: tool_name} — NEVER decode field 3 (args_json)!
+                            guard let (s, e) = pbReadLen(buf, &c, end) else { return }
+                            var tc = s
+                            while tc < e {
+                                guard let (tf, tw) = pbReadTag(buf, &tc, e) else { break }
+                                if tf == 1 && tw == 2 {
+                                    guard let (ss, se) = pbReadLen(buf, &tc, e) else { break }
+                                    toolCallId = pbUTF8String(buf, ss, se)
+                                } else if tf == 2 && tw == 2 {
+                                    guard let (ss, se) = pbReadLen(buf, &tc, e) else { break }
+                                    toolName = normalizeToolName(pbUTF8String(buf, ss, se))
+                                } else if !pbSkipField(tw, buf, &tc, e) { break }
+                            }
+                        case 9:
+                            guard let (s, e) = pbReadLen(buf, &c, end) else { return }
+                            if let u = pbParseUsage(buf, s, e) { usage = u }
+                        case 26:
+                            guard let (s, e) = pbReadLen(buf, &c, end) else { return }
+                            var t = s
+                            while t < e {
+                                guard let (tf, tw) = pbReadTag(buf, &t, e) else { break }
+                                if tf == 1 && tw == 2 {
+                                    guard let (es, ee) = pbReadLen(buf, &t, e) else { break }
+                                    var sub = es, code: Int?, ts: Double?
+                                    while sub < ee {
+                                        guard let (sf, sw) = pbReadTag(buf, &sub, ee) else { code = nil; break }
+                                        if sf == 1 && sw == 0 {
+                                            guard let v = pbReadVarint(buf, cursor: &sub, end: ee) else { code = nil; break }
+                                            code = pbClampNonNeg(v)
+                                        } else if sf == 2 && sw == 2 {
+                                            guard let (tsS, tsE) = pbReadLen(buf, &sub, ee) else { code = nil; break }
+                                            ts = pbParseTimestamp(buf, tsS, tsE)
+                                        } else if !pbSkipField(sw, buf, &sub, ee) { code = nil; break }
+                                    }
+                                    if let sc = code, let tv = ts { transitions.append(ReplaySQLiteStatusTransition(statusCode: sc, timestamp: tv)) }
+                                } else if !pbSkipField(tw, buf, &t, e) { break }
+                            }
+                        default:
+                            if !pbSkipField(2, buf, &c, end) { return }
+                        }
+                    } else if !pbSkipField(w, buf, &c, end) { return }
+                }
+            }
+        }
+
+        var gateWaitSec = 0.0
+        var toolActiveSec = 0.0
+        var sawRunningTransition = false
+        if transitions.count >= 2 {
+            for k in 0..<(transitions.count - 1) {
+                let cur = transitions[k], nxt = transitions[k + 1]
+                let dt = nxt.timestamp - cur.timestamp
+                guard dt.isFinite, dt > 0, dt <= maxPhaseSpanSeconds else { continue }
+                if cur.statusCode == 9 { gateWaitSec += dt }
+                else if cur.statusCode == 2 && row.stepType == 132 {
+                    sawRunningTransition = true
+                    toolActiveSec += dt
+                }
+            }
+        }
+        if row.stepType == 132 && !sawRunningTransition {
+            let start = streamStartedAt ?? createdAt
+            let end = updatedAt ?? completedAt
+            if let s = start, let e = end, e > s {
+                let raw = e - s - gateWaitSec
+                if raw.isFinite && raw > 0 && raw <= maxPhaseSpanSeconds { toolActiveSec = raw }
+            }
+        }
+
+        let hasErr = (row.errorDetails?.isEmpty == false)
+        return ReplaySQLiteDecodedStep(
+            index: row.index, stepType: row.stepType, status: row.status,
+            createdAt: createdAt, streamStartedAt: streamStartedAt, completedAt: completedAt, updatedAt: updatedAt,
+            toolCallId: toolCallId, toolName: toolName, usage: usage,
+            transitions: transitions, gateWaitSec: gateWaitSec, toolActiveSec: toolActiveSec, hasErrorDetails: hasErr
+        )
+    }
+
+    public static func decodeSQLiteGenMetaRow(_ row: ReplaySQLiteGenMetaRow) -> ReplaySQLiteDecodedGenMeta {
+        var stepIndices: [Int] = []
+        var usage: ReplaySQLiteUsage?
+        var ttftSec: Double?
+        var decodeSec: Double?
+        var modelId: String?
+
+        if !row.data.isEmpty {
+            row.data.withUnsafeBytes { buf in
+                var c = 0
+                let end = buf.count
+                while c < end {
+                    guard let (f, w) = pbReadTag(buf, &c, end) else { break }
+                    if f == 2 && w == 2 {
+                        guard let (s, e) = pbReadLen(buf, &c, end) else { break }
+                        var p = s
+                        while p < e {
+                            guard let v = pbReadVarint(buf, cursor: &p, end: e) else { break }
+                            stepIndices.append(pbClampNonNeg(v))
+                        }
+                    } else if f == 2 && w == 0 {
+                        guard let v = pbReadVarint(buf, cursor: &c, end: end) else { break }
+                        stepIndices.append(pbClampNonNeg(v))
+                    } else if f == 1 && w == 2 {
+                        guard let (s, e) = pbReadLen(buf, &c, end) else { break }
+                        var sub = s
+                        while sub < e {
+                            guard let (cf, cw) = pbReadTag(buf, &sub, e) else { break }
+                            if cw == 2 {
+                                switch cf {
+                                case 4:
+                                    guard let (us, ue) = pbReadLen(buf, &sub, e) else { return }
+                                    if let u = pbParseUsage(buf, us, ue) { usage = u }
+                                case 11:
+                                    guard let (ds, de) = pbReadLen(buf, &sub, e) else { return }
+                                    if let d = pbParseDuration(buf, ds, de) { ttftSec = d }
+                                case 12:
+                                    guard let (ds, de) = pbReadLen(buf, &sub, e) else { return }
+                                    if let d = pbParseDuration(buf, ds, de) { decodeSec = d }
+                                case 19:
+                                    guard let (ms, me) = pbReadLen(buf, &sub, e) else { return }
+                                    if let m = pbUTF8String(buf, ms, me) { modelId = m }
+                                default:
+                                    if !pbSkipField(2, buf, &sub, e) { return }
+                                }
+                            } else if !pbSkipField(cw, buf, &sub, e) { return }
+                        }
+                    } else if !pbSkipField(w, buf, &c, end) { break }
+                }
+            }
+        }
+        return ReplaySQLiteDecodedGenMeta(
+            index: row.index, stepIndices: stepIndices, usage: usage,
+            ttftSec: ttftSec, decodeSec: decodeSec, modelId: modelId
+        )
+    }
+
+    private static func pickDominantTool(durationByName: [String: Double], countByName: [String: Int]) -> String? {
+        let allNames = Set(durationByName.keys).union(countByName.keys)
+        var best: (name: String, dur: Double, cnt: Int)?
+        for name in allNames {
+            let dur = durationByName[name] ?? 0
+            let cnt = countByName[name] ?? 0
+            guard dur > 0 || cnt > 0 else { continue }
+            if let cur = best {
+                if dur > cur.dur + 1e-9 || (abs(dur - cur.dur) <= 1e-9 && (cnt > cur.cnt || (cnt == cur.cnt && name < cur.name))) {
+                    best = (name, dur, cnt)
+                }
+            } else {
+                best = (name, dur, cnt)
+            }
+        }
+        return best?.name
+    }
+
+    private static func linkGenMetadata(
+        steps: [ReplaySQLiteDecodedStep], genMetadata: [ReplaySQLiteDecodedGenMeta]
+    ) -> (byStepIndex: [Int: ReplaySQLiteDecodedGenMeta], unlinked: [ReplaySQLiteDecodedGenMeta]) {
+        var stepTypeByIdx: [Int: Int] = [:]
+        stepTypeByIdx.reserveCapacity(steps.count)
+        for s in steps { stepTypeByIdx[s.index] = s.stepType }
+
+        var byStep: [Int: ReplaySQLiteDecodedGenMeta] = [:]
+        var unlinked: [ReplaySQLiteDecodedGenMeta] = []
+        for gm in genMetadata {
+            let primary = gm.stepIndices.first(where: { stepTypeByIdx[$0] == 15 }) ?? gm.stepIndices.first
+            if let pidx = primary, stepTypeByIdx[pidx] != nil {
+                byStep[pidx] = gm
+            } else {
+                unlinked.append(gm)
+            }
+        }
+        return (byStep, unlinked)
+    }
+
+    private static func effectiveThinkingAndResponse(from u: ReplaySQLiteUsage?) -> (thinking: Int, response: Int) {
+        guard let u else { return (0, 0) }
+        let think = max(0, u.thinkingTokens)
+        let resp = u.responseTokens > 0 ? u.responseTokens : max(0, u.outputTokens - think)
+        return (think, resp)
+    }
+
+    private static func effectiveStepLatencies(
+        step: ReplaySQLiteDecodedStep, genMeta: ReplaySQLiteDecodedGenMeta?
+    ) -> (ttft: Double, decode: Double) {
+        var ttft = genMeta?.ttftSec ?? 0
+        var decode = genMeta?.decodeSec ?? 0
+        if step.stepType == 15 {
+            if genMeta?.ttftSec == nil, let c = step.createdAt, let s = step.streamStartedAt, s > c {
+                let d = s - c
+                if d.isFinite && d <= maxPhaseSpanSeconds { ttft = d }
+            }
+            if genMeta?.decodeSec == nil, let s = step.streamStartedAt, let e = step.completedAt ?? step.updatedAt, e > s {
+                let d = e - s
+                if d.isFinite && d <= maxPhaseSpanSeconds { decode = d }
+            }
+        }
+        return (CoreKit.nonNeg(ttft), CoreKit.nonNeg(decode))
+    }
+
+    public static func assembleSQLiteTrackData(
+        steps: [ReplaySQLiteDecodedStep], genMetadata: [ReplaySQLiteDecodedGenMeta]
+    ) -> ReplaySQLiteTrackData {
+        let sortedSteps = steps.sorted { $0.index < $1.index }
+        let sortedGen = genMetadata.sorted { $0.index < $1.index }
+        let (genByStep, unlinkedGen) = linkGenMetadata(steps: sortedSteps, genMetadata: sortedGen)
+
+        var ttftTotal = 0.0, decodeTotal = 0.0, toolTotal = 0.0, gateTotal = 0.0
+        var thinkingTotal = 0, responseTotal = 0
+        var errorStepCount = 0, checkpointCount = 0
+        var toolDurByName: [String: Double] = [:]
+        var toolCntByName: [String: Int] = [:]
+
+        for step in sortedSteps {
+            let gm = genByStep[step.index]
+            let (ttft, dec) = effectiveStepLatencies(step: step, genMeta: gm)
+            ttftTotal += ttft
+            decodeTotal += dec
+
+            let (th, rp) = effectiveThinkingAndResponse(from: gm?.usage ?? step.usage)
+            thinkingTotal += th
+            responseTotal += rp
+
+            gateTotal += step.gateWaitSec
+            if step.stepType == 132 {
+                let name = step.toolName
+                if name != "swarm_wait" {
+                    toolTotal += step.toolActiveSec
+                    if let n = name {
+                        toolDurByName[n, default: 0] += step.toolActiveSec
+                        toolCntByName[n, default: 0] += 1
+                    }
+                }
+            }
+            if step.stepType == 17 || step.status == 7 || step.hasErrorDetails { errorStepCount += 1 }
+            if step.stepType == 23 { checkpointCount += 1 }
+        }
+
+        for gm in unlinkedGen {
+            ttftTotal += gm.ttftSec ?? 0
+            decodeTotal += gm.decodeSec ?? 0
+            let (th, rp) = effectiveThinkingAndResponse(from: gm.usage)
+            thinkingTotal += th
+            responseTotal += rp
+        }
+
+        let anatomy = ReplayPhaseAnatomy(
+            ttftSec: ttftTotal,
+            decodeSec: decodeTotal,
+            toolSec: toolTotal,
+            gateWaitSec: gateTotal,
+            thinkingTokens: thinkingTotal,
+            responseTokens: responseTotal,
+            dominantToolName: pickDominantTool(durationByName: toolDurByName, countByName: toolCntByName),
+            errorStepCount: errorStepCount,
+            checkpointCount: checkpointCount
+        )
+        return ReplaySQLiteTrackData(
+            steps: sortedSteps, genMetadata: sortedGen, anatomy: anatomy,
+            toolDurationByName: toolDurByName, toolCountByName: toolCntByName
+        )
+    }
+
+    public static func decodeSQLiteTrackData(
+        stepRows: [ReplaySQLiteStepRow], genMetaRows: [ReplaySQLiteGenMetaRow]
+    ) -> ReplaySQLiteTrackData {
+        assembleSQLiteTrackData(
+            steps: stepRows.map(decodeSQLiteStepRow),
+            genMetadata: genMetaRows.map(decodeSQLiteGenMetaRow)
+        )
+    }
+
+    public static func buildRawSteps(fromSQLite data: ReplaySQLiteTrackData) -> [ReplayRawStep] {
+        let (genByStep, _) = linkGenMetadata(steps: data.steps, genMetadata: data.genMetadata)
+        var out: [ReplayRawStep] = []
+        out.reserveCapacity(data.steps.count)
+        for step in data.steps {
+            guard let ts = step.effectiveTimestamp, ts.isFinite, ts > 0 else { continue }
+            let gm = genByStep[step.index]
+            let usage = gm?.usage ?? step.usage
+            let model = gm?.modelId ?? usage?.modelEnum.flatMap(modelName(forEnum:))
+            let (ttft, dec) = effectiveStepLatencies(step: step, genMeta: gm)
+            let (think, resp) = effectiveThinkingAndResponse(from: usage)
+            let effectiveOut = max(usage?.outputTokens ?? 0, think + resp)
+            let isSwarmWait = step.toolName == "swarm_wait"
+            out.append(ReplayRawStep(
+                stepIndex: step.index,
+                timestamp: ts,
+                type: sqliteStepTypeName(step.stepType),
+                status: sqliteStatusName(step.status),
+                model: model,
+                inputTokens: usage?.inputTokens ?? 0,
+                cacheReadTokens: usage?.cacheReadTokens ?? 0,
+                cacheWriteTokens: usage?.cacheWriteTokens ?? 0,
+                outputTokens: effectiveOut,
+                toolNames: step.toolName.map { [$0] } ?? [],
+                thinkingTokens: think,
+                responseTokens: resp,
+                ttftSec: ttft,
+                decodeSec: dec,
+                toolSec: isSwarmWait ? 0 : step.toolActiveSec,
+                gateWaitSec: step.gateWaitSec,
+                hasErrorDetails: step.hasErrorDetails
+            ))
+        }
+        return sortSteps(out)
+    }
+
+    public static func buildRawSteps(stepRows: [ReplaySQLiteStepRow], genMetaRows: [ReplaySQLiteGenMetaRow]) -> [ReplayRawStep] {
+        buildRawSteps(fromSQLite: decodeSQLiteTrackData(stepRows: stepRows, genMetaRows: genMetaRows))
+    }
+
+    public static func mergeRawSteps(_ jsonlSteps: [ReplayRawStep], sqliteData: ReplaySQLiteTrackData) -> [ReplayRawStep] {
+        let sqSteps = buildRawSteps(fromSQLite: sqliteData)
+        guard !jsonlSteps.isEmpty else { return sqSteps }
+        guard !sqSteps.isEmpty else { return sortSteps(jsonlSteps) }
+
+        var sqByIdx: [Int: ReplayRawStep] = [:]
+        sqByIdx.reserveCapacity(sqSteps.count)
+        for s in sqSteps { sqByIdx[s.stepIndex] = s }
+
+        var seenIndices = Set<Int>()
+        seenIndices.reserveCapacity(jsonlSteps.count)
+        var merged: [ReplayRawStep] = []
+        merged.reserveCapacity(jsonlSteps.count + 8)
+
+        for j in jsonlSteps {
+            seenIndices.insert(j.stepIndex)
+            guard let sq = sqByIdx[j.stepIndex] else {
+                merged.append(j)
+                continue
+            }
+            let type = sq.type == "ERROR_MESSAGE" ? "ERROR_MESSAGE" : j.type
+            let status = (sq.status == "ERROR" || sq.hasErrorDetails) ? "ERROR" : j.status
+            let outTok = j.outputTokens > 0 ? j.outputTokens : sq.outputTokens
+            let respTok = sq.responseTokens > 0 ? sq.responseTokens : max(0, outTok - sq.thinkingTokens)
+            merged.append(ReplayRawStep(
+                stepIndex: j.stepIndex,
+                timestamp: j.timestamp > 0 ? j.timestamp : sq.timestamp,
+                type: type,
+                status: status,
+                model: j.model ?? sq.model,
+                inputTokens: j.inputTokens > 0 ? j.inputTokens : sq.inputTokens,
+                cacheReadTokens: j.cacheReadTokens > 0 ? j.cacheReadTokens : sq.cacheReadTokens,
+                cacheWriteTokens: j.cacheWriteTokens > 0 ? j.cacheWriteTokens : sq.cacheWriteTokens,
+                outputTokens: outTok,
+                toolNames: j.toolNames.isEmpty ? sq.toolNames : j.toolNames,
+                workflowDescriptions: j.workflowDescriptions,
+                subagentTargets: j.subagentTargets,
+                thinkingTokens: sq.thinkingTokens > 0 ? sq.thinkingTokens : j.thinkingTokens,
+                responseTokens: respTok,
+                ttftSec: sq.ttftSec > 0 ? sq.ttftSec : j.ttftSec,
+                decodeSec: sq.decodeSec > 0 ? sq.decodeSec : j.decodeSec,
+                toolSec: sq.toolSec > 0 ? sq.toolSec : j.toolSec,
+                gateWaitSec: sq.gateWaitSec > 0 ? sq.gateWaitSec : j.gateWaitSec,
+                hasErrorDetails: j.hasErrorDetails || sq.hasErrorDetails
+            ))
+        }
+
+        // Recover DB-only steps omitted from transcript.jsonl (errors, checkpoints, tool steps)
+        for sq in sqSteps where !seenIndices.contains(sq.stepIndex) {
+            merged.append(sq)
+        }
+        return sortSteps(merged)
+    }
+
+    public static func buildTrackFromSQLite(
+        id: String, name: String, roleLabel: String, kind: ReplayTrackKind,
+        parentTrackId: String? = nil, depth: Int = 0,
+        stepRows: [ReplaySQLiteStepRow], genMetaRows: [ReplaySQLiteGenMetaRow]
+    ) -> ReplayTrack? {
+        let sq = decodeSQLiteTrackData(stepRows: stepRows, genMetaRows: genMetaRows)
+        let rawSteps = buildRawSteps(fromSQLite: sq)
+        guard !rawSteps.isEmpty else { return nil }
+        let warp = TimeWarp(rawTimestamps: rawSteps.map(\.timestamp))
+        return buildTrack(
+            id: id, name: name, roleLabel: roleLabel, kind: kind,
+            parentTrackId: parentTrackId, depth: depth, steps: rawSteps, warp: warp, sqliteData: sq
+        )
+    }
+
+    public static func enrichTrack(
+        _ track: ReplayTrack, stepRows: [ReplaySQLiteStepRow], genMetaRows: [ReplaySQLiteGenMetaRow],
+        originTimestamp: Double? = nil
+    ) -> ReplayTrack {
+        let sq = decodeSQLiteTrackData(stepRows: stepRows, genMetaRows: genMetaRows)
+        guard !sq.steps.isEmpty || !sq.genMetadata.isEmpty else { return track }
+        let rawSteps = buildRawSteps(fromSQLite: sq)
+        guard !track.segments.isEmpty else {
+            return ReplayTrack(
+                id: track.id, name: track.name, roleLabel: track.roleLabel, kind: track.kind,
+                parentTrackId: track.parentTrackId, depth: track.depth, modelClass: track.modelClass,
+                segments: track.segments, totalTokens: track.totalTokens, outputTokens: track.outputTokens,
+                estimatedCostUSD: track.estimatedCostUSD, retryCount: track.retryCount, retryWasteUSD: track.retryWasteUSD,
+                anatomy: sq.anatomy
+            )
+        }
+
+        var rawTs = rawSteps.map(\.timestamp)
+        if let origin = originTimestamp, origin.isFinite, origin > 0 { rawTs.append(origin) }
+        let warp = TimeWarp(rawTimestamps: rawTs)
+        let baseShift: Double = {
+            if originTimestamp != nil { return 0 }
+            let anchorSeg = track.segments.first(where: { $0.kind != .humanWait }) ?? track.segments[0]
+            return anchorSeg.startSec
+        }()
+
+        struct SegAccum {
+            var thinkingTokens = 0
+            var ttftSec = 0.0
+            var decodeSec = 0.0
+            var toolDur: [String: Double] = [:]
+            var toolCnt: [String: Int] = [:]
+            var errorCount = 0
+            var isError = false
+        }
+        var acc = Array(repeating: SegAccum(), count: track.segments.count)
+
+        func targetSegmentIndex(for sec: Double) -> Int? {
+            if let idx = track.segments.firstIndex(where: { $0.kind != .humanWait && sec >= $0.startSec && sec <= $0.endSec }) { return idx }
+            if let idx = track.segments.firstIndex(where: { sec >= $0.startSec && sec <= $0.endSec }) { return idx }
+            var best: (idx: Int, dist: Double)?
+            for (i, seg) in track.segments.enumerated() where seg.kind != .humanWait {
+                let dist = sec < seg.startSec ? (seg.startSec - sec) : (sec > seg.endSec ? (sec - seg.endSec) : 0)
+                if best == nil || dist < best!.dist { best = (i, dist) }
+            }
+            return best?.idx
+        }
+
+        for s in rawSteps {
+            let sec = warp.map(s.timestamp) + baseShift
+            guard let idx = targetSegmentIndex(for: sec) else { continue }
+            acc[idx].thinkingTokens += s.thinkingTokens
+            acc[idx].ttftSec += s.ttftSec
+            acc[idx].decodeSec += s.decodeSec
+            for tn in s.toolNames where tn != "swarm_wait" {
+                acc[idx].toolDur[tn, default: 0] += s.toolSec
+                acc[idx].toolCnt[tn, default: 0] += 1
+            }
+            if isErrorStep(s) {
+                acc[idx].errorCount += 1
+                acc[idx].isError = true
+            }
+        }
+
+        let enrichedSegments: [ReplaySegment] = track.segments.indices.map { i in
+            let seg = track.segments[i], a = acc[i]
+            let domTool = pickDominantTool(durationByName: a.toolDur, countByName: a.toolCnt) ?? seg.toolName
+            return ReplaySegment(
+                id: seg.id, kind: seg.kind, startSec: seg.startSec, endSec: seg.endSec,
+                stepCount: seg.stepCount, errorCount: max(seg.errorCount, a.errorCount),
+                estimatedCostUSD: seg.estimatedCostUSD, label: seg.label,
+                thinkingTokens: max(seg.thinkingTokens, a.thinkingTokens),
+                ttftSec: max(seg.ttftSec, a.ttftSec),
+                decodeSec: max(seg.decodeSec, a.decodeSec),
+                toolName: domTool,
+                isError: seg.isError || a.isError || seg.errorCount > 0
+            )
+        }
+        return ReplayTrack(
+            id: track.id, name: track.name, roleLabel: track.roleLabel, kind: track.kind,
+            parentTrackId: track.parentTrackId, depth: track.depth, modelClass: track.modelClass,
+            segments: enrichedSegments, totalTokens: track.totalTokens, outputTokens: track.outputTokens,
+            estimatedCostUSD: track.estimatedCostUSD, retryCount: track.retryCount, retryWasteUSD: track.retryWasteUSD,
+            anatomy: sq.anatomy
+        )
+    }
+
+    public static func aggregateAnatomy(
+        from tracks: [ReplayTrack],
+        sqliteDataByTrackId: [String: ReplaySQLiteTrackData] = [:]
+    ) -> ReplayPhaseAnatomy? {
+        let anatomies = tracks.compactMap(\.anatomy)
+        guard !anatomies.isEmpty else { return nil }
+        var ttft = 0.0, dec = 0.0, tool = 0.0, gate = 0.0
+        var think = 0, resp = 0, errs = 0, cps = 0
+        var toolDur: [String: Double] = [:]
+        var toolCnt: [String: Int] = [:]
+        for t in tracks {
+            guard let a = t.anatomy else { continue }
+            ttft += a.ttftSec
+            dec += a.decodeSec
+            tool += a.toolSec
+            gate += a.gateWaitSec
+            think += a.thinkingTokens
+            resp += a.responseTokens
+            errs += a.errorStepCount
+            cps += a.checkpointCount
+            if let sq = sqliteDataByTrackId[t.id] {
+                for (k, v) in sq.toolDurationByName { toolDur[k, default: 0] += v }
+                for (k, v) in sq.toolCountByName { toolCnt[k, default: 0] += v }
+            } else if let dom = a.dominantToolName {
+                toolDur[dom, default: 0] += a.toolSec
+                toolCnt[dom, default: 0] += 1
+            }
+        }
+        return ReplayPhaseAnatomy(
+            ttftSec: ttft, decodeSec: dec, toolSec: tool, gateWaitSec: gate,
+            thinkingTokens: think, responseTokens: resp,
+            dominantToolName: pickDominantTool(durationByName: toolDur, countByName: toolCnt),
+            errorStepCount: errs, checkpointCount: cps
+        )
+    }
+
+    public static func enrichTimeline(
+        _ timeline: ReplayTimeline,
+        sqliteByTrackId: [String: (steps: [ReplaySQLiteStepRow], genMeta: [ReplaySQLiteGenMetaRow])],
+        originTimestamp: Double? = nil
+    ) -> ReplayTimeline {
+        guard !sqliteByTrackId.isEmpty else { return timeline }
+        var sqDataById: [String: ReplaySQLiteTrackData] = [:]
+        let enrichedTracks: [ReplayTrack] = timeline.tracks.map { t in
+            guard let raw = sqliteByTrackId[t.id] else { return t }
+            let sq = decodeSQLiteTrackData(stepRows: raw.steps, genMetaRows: raw.genMeta)
+            sqDataById[t.id] = sq
+            return enrichTrack(t, stepRows: raw.steps, genMetaRows: raw.genMeta, originTimestamp: originTimestamp)
+        }
+        let missionAnatomy = aggregateAnatomy(from: enrichedTracks, sqliteDataByTrackId: sqDataById) ?? timeline.anatomy
+        return ReplayTimeline(
+            id: timeline.id, title: timeline.title, workspaceLabel: timeline.workspaceLabel, topology: timeline.topology,
+            dateLabel: timeline.dateLabel, totalDurationSec: timeline.totalDurationSec, tracks: enrichedTracks, beams: timeline.beams,
+            totalCostUSD: timeline.totalCostUSD, totalTokens: timeline.totalTokens, retryWasteUSD: timeline.retryWasteUSD,
+            retryWastePercent: timeline.retryWastePercent, humanWaitSec: timeline.humanWaitSec, humanWaitPercent: timeline.humanWaitPercent,
+            totalRetryLoops: timeline.totalRetryLoops, anatomy: missionAnatomy
+        )
     }
 
     public static func classifyTopology(meta: ReplayMissionMeta, rootSteps: [ReplayRawStep], children: [ReplayChildInput], boardEvents: [ReplayBoardInput]) -> SessionTopologyKind {
@@ -372,7 +1321,10 @@ public enum ReplayLogic {
         }
     }
 
-    public static func buildTimeline(meta: ReplayMissionMeta, rootSteps: [ReplayRawStep], children: [ReplayChildInput], boardEvents: [ReplayBoardInput]) -> ReplayTimeline {
+    public static func buildTimeline(
+        meta: ReplayMissionMeta, rootSteps: [ReplayRawStep], children: [ReplayChildInput], boardEvents: [ReplayBoardInput],
+        rootSQLiteData: ReplaySQLiteTrackData? = nil, childSQLiteData: [String: ReplaySQLiteTrackData] = [:]
+    ) -> ReplayTimeline {
         let topology = classifyTopology(meta: meta, rootSteps: rootSteps, children: children, boardEvents: boardEvents)
         let sortedRoot = sortSteps(rootSteps)
         let sortedBoard = boardEvents.sorted { $0.timestamp != $1.timestamp ? $0.timestamp < $1.timestamp : $0.seq < $1.seq }
@@ -406,10 +1358,17 @@ public enum ReplayLogic {
         case .battle: ("arena", "Battle Arena")
         case .solo: ("session", "Solo Agent")
         }
-        let rootTrack = buildTrack(id: meta.conversationId, name: rootName, roleLabel: rootRole, kind: .root, parentTrackId: nil, depth: 0, steps: sortedRoot, warp: warp)
+        let rootTrack = buildTrack(
+            id: meta.conversationId, name: rootName, roleLabel: rootRole, kind: .root,
+            parentTrackId: nil, depth: 0, steps: sortedRoot, warp: warp, sqliteData: rootSQLiteData
+        )
         var tracks: [ReplayTrack] = [rootTrack] + preparedChildren.map { item in
             let c = item.child
-            return buildTrack(id: c.conversationId, name: c.name, roleLabel: c.roleLabel, kind: c.kind, parentTrackId: c.parentId.isEmpty ? meta.conversationId : c.parentId, depth: max(1, c.depth), steps: item.steps, warp: warp)
+            return buildTrack(
+                id: c.conversationId, name: c.name, roleLabel: c.roleLabel, kind: c.kind,
+                parentTrackId: c.parentId.isEmpty ? meta.conversationId : c.parentId,
+                depth: max(1, c.depth), steps: item.steps, warp: warp, sqliteData: childSQLiteData[c.conversationId]
+            )
         }
 
         var beams: [ReplayBeamEvent] = []
@@ -509,13 +1468,18 @@ public enum ReplayLogic {
         let retryWaste = tracks.reduce(0.0) { $0 + $1.retryWasteUSD }
         let waitSec = mergedIntervalDuration(tracks.flatMap(\.segments).compactMap { ($0.kind == .humanWait && $0.endSec > $0.startSec) ? ($0.startSec, $0.endSec) : nil })
 
+        var allSQLiteById = childSQLiteData
+        if let rsq = rootSQLiteData { allSQLiteById[meta.conversationId] = rsq }
+        let missionAnatomy = aggregateAnatomy(from: tracks, sqliteDataByTrackId: allSQLiteById)
+
         return ReplayTimeline(
             id: meta.conversationId, title: meta.title, workspaceLabel: meta.workspaceLabel, topology: topology,
             dateLabel: AppDate.dayKey(Date(timeIntervalSince1970: minTs)), totalDurationSec: totalDur, tracks: tracks, beams: beams,
             totalCostUSD: totalCost, totalTokens: tracks.reduce(0) { $0 + $1.totalTokens }, retryWasteUSD: retryWaste,
             retryWastePercent: totalCost > 0 ? min(100, max(0, Int((retryWaste / totalCost * 100.0).rounded()))) : 0,
             humanWaitSec: waitSec, humanWaitPercent: totalDur > 0 ? min(100, max(0, Int((waitSec / totalDur * 100.0).rounded()))) : 0,
-            totalRetryLoops: tracks.reduce(0) { acc, t in acc + t.segments.reduce(0) { $0 + ($1.kind == .retryLoop ? 1 : 0) } }
+            totalRetryLoops: tracks.reduce(0) { acc, t in acc + t.segments.reduce(0) { $0 + ($1.kind == .retryLoop ? 1 : 0) } },
+            anatomy: missionAnatomy
         )
     }
 
@@ -547,22 +1511,48 @@ public enum ReplayLogic {
     }
     private static func isErrorStep(_ s: ReplayRawStep) -> Bool {
         let (st, tp) = (s.status.uppercased(), s.type.uppercased())
-        return st == "ERROR" || tp == "ERROR_MESSAGE" || tp == "ERROR"
+        return st == "ERROR" || tp == "ERROR_MESSAGE" || tp == "ERROR" || s.hasErrorDetails
     }
 
-    private static func buildTrack(id: String, name: String, roleLabel: String, kind: ReplayTrackKind, parentTrackId: String?, depth: Int, steps: [ReplayRawStep], warp: TimeWarp) -> ReplayTrack {
+    private static func buildTrack(
+        id: String, name: String, roleLabel: String, kind: ReplayTrackKind, parentTrackId: String?, depth: Int,
+        steps: [ReplayRawStep], warp: TimeWarp, sqliteData: ReplaySQLiteTrackData? = nil
+    ) -> ReplayTrack {
         let modelClass = dominantModelClass(for: steps)
         let isVerify = isVerifyIdentity(name: name, roleLabel: roleLabel)
         let baseKind: ReplaySegmentKind = isVerify ? .verify : .work
         var (totalTok, outTok, totalCost, stepCosts, errIdx) = (0, 0, 0.0, [Double](), [Int]())
         stepCosts.reserveCapacity(steps.count)
+        var (hasStepAnatomy, sumTTFT, sumDec, sumTool, sumGate) = (false, 0.0, 0.0, 0.0, 0.0)
+        var (sumThink, sumResp, sumErrors, sumCheckpoints) = (0, 0, 0, 0)
+        var (trackToolDur, trackToolCnt) = ([String: Double](), [String: Int]())
+
         for (idx, s) in steps.enumerated() {
             let (inp, cr, cw, out) = (max(0, s.inputTokens), max(0, s.cacheReadTokens), max(0, s.cacheWriteTokens), max(0, s.outputTokens))
             (totalTok, outTok) = (totalTok + inp + cr + cw + out, outTok + out)
-            let cost = estimateStepCostUSD(modelClass: s.model.map(ModelClass.classify) ?? modelClass, inputTokens: inp, cacheReadTokens: cr, cacheWriteTokens: cw, outputTokens: out)
+            let cost = estimateStepCostUSD(
+                modelClass: s.model.map(ModelClass.classify) ?? modelClass,
+                inputTokens: inp, cacheReadTokens: cr, cacheWriteTokens: cw, outputTokens: out,
+                model: s.model
+            )
             stepCosts.append(cost)
             totalCost += cost
-            if isErrorStep(s) { errIdx.append(idx) }
+            let err = isErrorStep(s)
+            if err { errIdx.append(idx); sumErrors += 1 }
+            if s.type.uppercased() == "CHECKPOINT" { sumCheckpoints += 1 }
+            if s.thinkingTokens > 0 || s.responseTokens > 0 || s.ttftSec > 0 || s.decodeSec > 0 || s.toolSec > 0 || s.gateWaitSec > 0 {
+                hasStepAnatomy = true
+                sumTTFT += s.ttftSec
+                sumDec += s.decodeSec
+                sumTool += s.toolSec
+                sumGate += s.gateWaitSec
+                sumThink += s.thinkingTokens
+                sumResp += s.responseTokens > 0 ? s.responseTokens : max(0, out - s.thinkingTokens)
+            }
+            for tn in s.toolNames where tn != "swarm_wait" {
+                trackToolDur[tn, default: 0] += s.toolSec
+                trackToolCnt[tn, default: 0] += 1
+            }
         }
 
         var retryRanges: [(start: Int, end: Int, errors: Int)] = []
@@ -580,7 +1570,28 @@ public enum ReplayLogic {
         var retryAt = Array<Int?>(repeating: nil, count: steps.count)
         for (ci, r) in retryRanges.enumerated() { for idx in r.start...r.end { retryAt[idx] = ci } }
 
-        typealias Draft = (kind: ReplaySegmentKind, startSec: Double, endSec: Double, stepCount: Int, errorCount: Int, cost: Double, label: String?)
+        struct Draft {
+            var kind: ReplaySegmentKind
+            var startSec, endSec: Double
+            var stepCount, errorCount: Int
+            var cost: Double
+            var label: String?
+            var thinkingTokens: Int = 0
+            var ttftSec: Double = 0
+            var decodeSec: Double = 0
+            var toolDur: [String: Double] = [:]
+            var toolCnt: [String: Int] = [:]
+        }
+        func addStepTelemetry(_ s: ReplayRawStep, to d: inout Draft) {
+            d.thinkingTokens += s.thinkingTokens
+            d.ttftSec += s.ttftSec
+            d.decodeSec += s.decodeSec
+            for tn in s.toolNames where tn != "swarm_wait" {
+                d.toolDur[tn, default: 0] += s.toolSec
+                d.toolCnt[tn, default: 0] += 1
+            }
+        }
+
         var (drafts, openWork, i) = ([Draft](), Draft?.none, 0)
         func flush() {
             if let w = openWork {
@@ -595,21 +1606,31 @@ public enum ReplayLogic {
                 if curr.type.uppercased() == "USER_INPUT" && prev.type.uppercased() != "USER_INPUT" && gap >= humanWaitMinSec && gap <= humanWaitMaxSec {
                     flush()
                     let (ws, we) = (warp.map(prev.timestamp), warp.map(curr.timestamp))
-                    if we > ws { drafts.append((.humanWait, ws, we, 0, 0, 0, "Human Wait")) }
+                    if we > ws { drafts.append(Draft(kind: .humanWait, startSec: ws, endSec: we, stepCount: 0, errorCount: 0, cost: 0, label: "Human Wait")) }
                 } else if gap > trackBurstSplitGapSec { flush() }
             }
             if let ci = retryAt[i] {
                 flush()
                 let r = retryRanges[ci]
-                drafts.append((.retryLoop, warp.map(steps[r.start].timestamp), warp.map(steps[r.end].timestamp), r.end - r.start + 1, r.errors, (r.start...r.end).reduce(0.0) { $0 + stepCosts[$1] }, "\(r.errors)x retry loop"))
+                var d = Draft(
+                    kind: .retryLoop, startSec: warp.map(steps[r.start].timestamp), endSec: warp.map(steps[r.end].timestamp),
+                    stepCount: r.end - r.start + 1, errorCount: r.errors,
+                    cost: (r.start...r.end).reduce(0.0) { $0 + stepCosts[$1] }, label: "\(r.errors)x retry loop"
+                )
+                for k in r.start...r.end { addStepTelemetry(steps[k], to: &d) }
+                drafts.append(d)
                 i = r.end + 1
             } else {
-                let (sec, err) = (warp.map(steps[i].timestamp), isErrorStep(steps[i]) ? 1 : 0)
+                let s = steps[i]
+                let (sec, err) = (warp.map(s.timestamp), isErrorStep(s) ? 1 : 0)
                 if var w = openWork {
                     (w.endSec, w.stepCount, w.errorCount, w.cost) = (max(w.endSec, sec), w.stepCount + 1, w.errorCount + err, w.cost + stepCosts[i])
+                    addStepTelemetry(s, to: &w)
                     openWork = w
                 } else {
-                    openWork = (baseKind, sec, sec, 1, err, stepCosts[i], isVerify ? "Verify" : nil)
+                    var w = Draft(kind: baseKind, startSec: sec, endSec: sec, stepCount: 1, errorCount: err, cost: stepCosts[i], label: isVerify ? "Verify" : nil)
+                    addStepTelemetry(s, to: &w)
+                    openWork = w
                 }
                 i += 1
             }
@@ -625,12 +1646,31 @@ public enum ReplayLogic {
                 end = idx + 1 < drafts.count ? max(end, min(desired, drafts[idx + 1].startSec)) : desired
             }
             if d.kind == .retryLoop { (retryCount, retryWaste) = (retryCount + d.errorCount, retryWaste + d.cost) }
-            return ReplaySegment(id: "\(id)::seg-\(idx)", kind: d.kind, startSec: d.startSec, endSec: end, stepCount: d.stepCount, errorCount: d.errorCount, estimatedCostUSD: d.cost, label: d.label)
+            let domTool = pickDominantTool(durationByName: d.toolDur, countByName: d.toolCnt)
+            return ReplaySegment(
+                id: "\(id)::seg-\(idx)", kind: d.kind, startSec: d.startSec, endSec: end,
+                stepCount: d.stepCount, errorCount: d.errorCount, estimatedCostUSD: d.cost, label: d.label,
+                thinkingTokens: d.thinkingTokens, ttftSec: d.ttftSec, decodeSec: d.decodeSec,
+                toolName: domTool, isError: d.errorCount > 0
+            )
         }
+
+        let trackAnatomy: ReplayPhaseAnatomy? = {
+            if let sq = sqliteData, (!sq.steps.isEmpty || !sq.genMetadata.isEmpty) { return sq.anatomy }
+            guard hasStepAnatomy else { return nil }
+            return ReplayPhaseAnatomy(
+                ttftSec: sumTTFT, decodeSec: sumDec, toolSec: sumTool, gateWaitSec: sumGate,
+                thinkingTokens: sumThink, responseTokens: sumResp,
+                dominantToolName: pickDominantTool(durationByName: trackToolDur, countByName: trackToolCnt),
+                errorStepCount: sumErrors, checkpointCount: sumCheckpoints
+            )
+        }()
+
         return ReplayTrack(
             id: id, name: name, roleLabel: roleLabel, kind: kind, parentTrackId: parentTrackId, depth: depth,
             modelClass: modelClass, segments: segments, totalTokens: totalTok, outputTokens: outTok,
-            estimatedCostUSD: totalCost, retryCount: retryCount, retryWasteUSD: retryWaste
+            estimatedCostUSD: totalCost, retryCount: retryCount, retryWasteUSD: retryWaste,
+            anatomy: trackAnatomy
         )
     }
 

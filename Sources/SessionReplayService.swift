@@ -1,9 +1,11 @@
 import Foundation
+import SQLite3
 
 /// On-demand Black Box mission indexer & multi-track timeline loader (0% idle overhead).
 final class SessionReplayService {
     static let defaultMissionLimit = 30, maxChildTracks = 16, maxNestingDepth = 3, timelineCacheCapacity = 8
     static let maxTranscriptBytes: UInt64 = 8 * 1024 * 1024, maxBoardBytes: UInt64 = 4 * 1024 * 1024
+    private static let maxSQLiteBlobBytes = 16 * 1024 * 1024
     private static let peekBytes = 8 * 1024, workflowPeekBytes = 128 * 1024
     private static let wfToks = [Data("\"run_workflow\"".utf8), Data("default_api:run_workflow".utf8)]
     private static let subToks = [Data("\"invoke_subagent\"".utf8), Data("\"define_subagent\"".utf8)]
@@ -75,6 +77,7 @@ final class SessionReplayService {
                 stampParts.append("d:\(s.dbPath):\(st.dbMtime):\(st.dbSize):\(st.walMtime):\(st.walSize)")
             }
             if let ms = AppFS.stat(s.metaPath) { stampParts.append("j:\(s.metaPath):\(ms.mtime):\(ms.size)") }
+            if let cs = AppFS.stat((s.root as NSString).appendingPathComponent("conversations")) { stampParts.append("c:\(s.root):\(cs.mtime)") }
         }
         let stamp = anyDB ? stampParts.joined(separator: "|") : ""
         if !stamp.isEmpty && stamp == cachedRecordsStamp { return cachedRecords }
@@ -102,10 +105,14 @@ final class SessionReplayService {
                 }
             }
             if dbRows.isEmpty { scanBrainFallback(brainDir: (s.root as NSString).appendingPathComponent("brain"), surface: s.surface, into: &merged) }
+            scanConversationDBFallback(surfaceRoot: s.root, surface: s.surface, into: &merged)
         }
         if merged.isEmpty {
             for bDir in AGYLocator.brainDirs(home: homeDir, envDataDir: envDataDir) {
                 scanBrainFallback(brainDir: bDir, surface: ((bDir as NSString).deletingLastPathComponent as NSString).lastPathComponent, into: &merged)
+            }
+            for sRoot in AGYLocator.surfaceRoots(home: homeDir, envDataDir: envDataDir) {
+                scanConversationDBFallback(surfaceRoot: sRoot, surface: (sRoot as NSString).lastPathComponent, into: &merged)
             }
         }
         if !stamp.isEmpty {
@@ -177,6 +184,20 @@ final class SessionReplayService {
         }
     }
 
+    private func scanConversationDBFallback(surfaceRoot: String, surface: String, into table: inout [String: ConversationRecord]) {
+        let convDir = (surfaceRoot as NSString).appendingPathComponent("conversations")
+        guard AppFS.isDir(convDir), let entries = try? FileManager.default.contentsOfDirectory(atPath: convDir) else { return }
+        for file in entries where file.hasSuffix(".db") {
+            let cid = String(file.dropLast(3))
+            guard AGYLocator.isSafeConversationId(cid) else { continue }
+            let fullPath = (convDir as NSString).appendingPathComponent(file)
+            guard let stamp = AppFS.dbWalStamp(at: fullPath), stamp.dbSize > 0 else { continue }
+            if table[cid] == nil {
+                mergeRecord(ConversationRecord(id: cid, appDataDir: surface, lastModifiedSec: stamp.activityMtime), into: &table)
+            }
+        }
+    }
+
     // MARK: - 2. Mission Indexing & Timeline Building
 
     private func indexRelations(_ records: [String: ConversationRecord]) -> ([String: [ConversationRecord]], [String: [ConversationRecord]]) {
@@ -221,24 +242,30 @@ final class SessionReplayService {
             let brain = locateBrainDir(for: r.id, preferredSurface: r.appDataDir)
             let txPath = brain.map { AGYLocator.transcriptPath(brainDir: $0, conversationId: r.id) }
             let txStat = txPath.flatMap(AppFS.stat), hasTx = (txStat?.size ?? 0) > 0
+            let dbLoc = hasTx ? nil : locateConversationDB(for: r.id, preferredSurface: r.appDataDir)
             let swarm = brain.flatMap { inspectSwarmDir(brainDir: $0, conversationId: r.id) }
             let (children, wsHint) = discoverChildren(rootId: r.id, rootBrainDir: brain, rootRecord: r, records: records, childrenByParent: childrenByParent, battleGroups: battleGroups, preloadedSwarm: swarm?.members)
             children.forEach { claimed.insert($0.conversationId) }
-            if !hasTx && children.isEmpty && !isLive { continue }
+
+            let dbPeek: (stepCount: Int, firstTs: Double?, lastTs: Double?)? = (!hasTx && dbLoc != nil) ? Self.peekConversationDB(at: dbLoc!.path) : nil
+            let hasPlayableDB = (dbPeek?.stepCount ?? 0) > 0
+            if !hasTx && !hasPlayableDB && children.isEmpty && !isLive { continue }
 
             let needHints = r.battleId.isEmpty && swarm == nil && !children.contains { $0.kind == .battleBranch || $0.kind == .swarmWorker || $0.kind == .workflowStage }
             let peek = (hasTx && txPath != nil) ? Self.peekTranscript(at: txPath!, needHints: needHints) : Peek()
-            let lastActive = max(r.lastModifiedSec, peek.lastTs ?? 0, txStat?.mtime ?? 0)
-            let startedAt = [peek.firstTs, txStat?.birthtime].compactMap { $0 }.first { $0 > AITitleReader.minValidEpochSec }.map { min($0, lastActive > 0 ? lastActive : $0) } ?? lastActive
+            let lastActive = max(r.lastModifiedSec, peek.lastTs ?? 0, txStat?.mtime ?? 0, dbPeek?.lastTs ?? 0, dbLoc?.stamp.activityMtime ?? 0)
+            let startedAt = [peek.firstTs, dbPeek?.firstTs, txStat?.birthtime].compactMap { $0 }.first { $0 > AITitleReader.minValidEpochSec }.map { min($0, lastActive > 0 ? lastActive : $0) } ?? lastActive
             let topology: SessionTopologyKind = (!r.battleId.isEmpty || children.contains { $0.kind == .battleBranch }) ? .battle
                 : ((swarm != nil || children.contains { $0.kind == .swarmWorker }) ? .swarm
                     : ((children.contains { $0.kind == .workflowStage } || peek.hasWF) ? .dynamicWorkflow
                         : ((!children.isEmpty || peek.hasSub) ? .subagentTree : .solo)))
             let wsPath = !r.workspacePath.isEmpty ? r.workspacePath : wsHint
+            let effectiveSteps = max(r.stepCount, dbPeek?.stepCount ?? 0)
             missions.append(ReplayMissionSummary(
                 id: r.id, title: resolveTitle(id: r.id, dbTitle: r.title, dbPreview: r.preview, swarmTitle: swarm?.title, prompt: peek.prompt),
                 workspaceLabel: wsPath.isEmpty ? "" : SessionLogic.basename(wsPath), topology: topology, startedAt: startedAt, lastActiveAt: lastActive,
-                durationSec: max(0.0, lastActive - startedAt), trackCount: 1 + children.count, stepCount: r.stepCount > 0 ? r.stepCount : (hasTx ? 1 : 0), isLive: isLive
+                durationSec: max(0.0, lastActive - startedAt), trackCount: 1 + children.count,
+                stepCount: effectiveSteps > 0 ? effectiveSteps : ((hasTx || hasPlayableDB) ? 1 : 0), isLive: isLive
             ))
         }
         return missions
@@ -249,7 +276,8 @@ final class SessionReplayService {
         guard alive() else { return nil }
         let records = loadAllConversationRecords(isCurrent: isCurrent)
         let rootRec = records[missionId], prefSurf = rootRec?.appDataDir, rootBrain = locateBrainDir(for: missionId, preferredSurface: prefSurf)
-        guard alive(), rootRec != nil || rootBrain != nil else { return nil }
+        let rootDBLoc = locateConversationDB(for: missionId, preferredSurface: prefSurf)
+        guard alive(), rootRec != nil || rootBrain != nil || rootDBLoc != nil else { return nil }
 
         let rootTxPath = rootBrain.map { AGYLocator.transcriptPath(brainDir: $0, conversationId: missionId) }
         let rootStat = rootTxPath.flatMap(AppFS.stat), (childrenByParent, battleGroups) = indexRelations(records)
@@ -259,28 +287,55 @@ final class SessionReplayService {
         let (allChildren, wsHint) = discoverChildren(rootId: missionId, rootBrainDir: rootBrain, rootRecord: rootRec, records: records, childrenByParent: childrenByParent, battleGroups: battleGroups, preloadedSwarm: swarm?.members)
         guard alive() else { return nil }
 
-        let selected = allChildren.compactMap { child -> (child: DiscoveredChild, txPath: String, stat: AppFS.Stat)? in
-            let paths = AGYLocator.candidateTranscriptPaths(home: homeDir, conversationId: child.conversationId, preferredSurface: records[child.conversationId]?.appDataDir ?? prefSurf, envDataDir: envDataDir)
-            return AppFS.newestExisting(in: paths, requireNonEmpty: true).map { (child, $0.path, $0.stat) }
+        typealias SelectedChild = (child: DiscoveredChild, txPath: String?, txStat: AppFS.Stat?, dbPath: String?, dbStamp: AppFS.DBWalStamp?)
+        let selected = allChildren.compactMap { child -> SelectedChild? in
+            let childSurf = records[child.conversationId]?.appDataDir ?? prefSurf
+            let paths = AGYLocator.candidateTranscriptPaths(home: homeDir, conversationId: child.conversationId, preferredSurface: childSurf, envDataDir: envDataDir)
+            let txHit = AppFS.newestExisting(in: paths, requireNonEmpty: true)
+            let dbHit = locateConversationDB(for: child.conversationId, preferredSurface: childSurf)
+            guard txHit != nil || dbHit != nil else { return nil }
+            return (child, txHit?.path, txHit?.stat, dbHit?.path, dbHit?.stamp)
         }.sorted { a, b in
             if a.child.depth != b.child.depth { return a.child.depth < b.child.depth }
-            let at = max(a.child.lastModifiedSec, a.stat.mtime), bt = max(b.child.lastModifiedSec, b.stat.mtime)
+            let at = max(a.child.lastModifiedSec, a.txStat?.mtime ?? 0, a.dbStamp?.activityMtime ?? 0)
+            let bt = max(b.child.lastModifiedSec, b.txStat?.mtime ?? 0, b.dbStamp?.activityMtime ?? 0)
             if at != bt { return at > bt }
             if a.child.stepCount != b.child.stepCount { return a.child.stepCount > b.child.stepCount }
             return a.child.name != b.child.name ? a.child.name < b.child.name : a.child.conversationId < b.child.conversationId
         }.prefix(Self.maxChildTracks)
 
-        let cacheKey = Self.buildCacheKey(missionId: missionId, rootStat: rootStat, membersStat: membersStat, boardStat: boardStat, childStats: selected.map { ($0.child.conversationId, $0.stat) })
+        let cacheKey = Self.buildCacheKey(
+            missionId: missionId, rootStat: rootStat, rootDBStamp: rootDBLoc?.stamp,
+            membersStat: membersStat, boardStat: boardStat,
+            childStats: selected.map { ($0.child.conversationId, $0.txStat, $0.dbStamp) }
+        )
         if let cached = timelineCache.get(cacheKey) { return alive() ? cached : nil }
 
-        let rootSteps = rootTxPath.flatMap { AppFS.readTailText(at: $0, maxBytes: Self.maxTranscriptBytes) }.map { alive() ? ReplayLogic.parseTranscriptSteps(jsonlText: $0) : [] } ?? []
+        let rootJSONLSteps = rootTxPath.flatMap { AppFS.readTailText(at: $0, maxBytes: Self.maxTranscriptBytes) }.map { alive() ? ReplayLogic.parseTranscriptSteps(jsonlText: $0) : [] } ?? []
+        guard alive() else { return nil }
+        let rootSQLiteData = rootDBLoc.flatMap { Self.readSQLiteTrackData(at: $0.path, isCurrent: isCurrent) }
+        guard alive() else { return nil }
+        let rootSteps: [ReplayRawStep] = {
+            if !rootJSONLSteps.isEmpty { return rootSQLiteData.map { ReplayLogic.mergeRawSteps(rootJSONLSteps, sqliteData: $0) } ?? rootJSONLSteps }
+            if let sq = rootSQLiteData { return ReplayLogic.buildRawSteps(fromSQLite: sq) }
+            return []
+        }()
         let boardEvents = ((boardStat?.size ?? 0) > 0 ? boardPath : nil).flatMap { AppFS.readTailText(at: $0, maxBytes: Self.maxBoardBytes) }.map { alive() ? ReplayLogic.parseSwarmBoard(jsonlText: $0) : [] } ?? []
 
         var childInputs: [ReplayChildInput] = []
+        var childSQLiteData: [String: ReplaySQLiteTrackData] = [:]
         for item in selected {
             guard alive() else { return nil }
-            guard let text = AppFS.readTailText(at: item.txPath, maxBytes: Self.maxTranscriptBytes), alive() else { continue }
-            let steps = ReplayLogic.parseTranscriptSteps(jsonlText: text)
+            let jsonlSteps: [ReplayRawStep] = item.txPath.flatMap { AppFS.readTailText(at: $0, maxBytes: Self.maxTranscriptBytes) }.map { alive() ? ReplayLogic.parseTranscriptSteps(jsonlText: $0) : [] } ?? []
+            guard alive() else { return nil }
+            let sqData = item.dbPath.flatMap { Self.readSQLiteTrackData(at: $0, isCurrent: isCurrent) }
+            guard alive() else { return nil }
+            if let sq = sqData { childSQLiteData[item.child.conversationId] = sq }
+            let steps: [ReplayRawStep] = {
+                if !jsonlSteps.isEmpty { return sqData.map { ReplayLogic.mergeRawSteps(jsonlSteps, sqliteData: $0) } ?? jsonlSteps }
+                if let sq = sqData { return ReplayLogic.buildRawSteps(fromSQLite: sq) }
+                return []
+            }()
             if !steps.isEmpty {
                 childInputs.append(ReplayChildInput(conversationId: item.child.conversationId, name: item.child.name, roleLabel: item.child.roleLabel, kind: item.child.kind, parentId: item.child.parentId, depth: item.child.depth, steps: steps))
             }
@@ -295,7 +350,10 @@ final class SessionReplayService {
             title: resolveTitle(id: missionId, dbTitle: rootRec?.title ?? "", dbPreview: rootRec?.preview ?? "", swarmTitle: swarm?.title, prompt: prompt),
             workspaceLabel: wsPath.isEmpty ? "" : SessionLogic.basename(wsPath), battleId: (bid?.isEmpty == false) ? bid : nil, hasSwarmDir: swarm != nil
         )
-        let timeline = ReplayLogic.buildTimeline(meta: meta, rootSteps: rootSteps, children: childInputs, boardEvents: boardEvents)
+        let timeline = ReplayLogic.buildTimeline(
+            meta: meta, rootSteps: rootSteps, children: childInputs, boardEvents: boardEvents,
+            rootSQLiteData: rootSQLiteData, childSQLiteData: childSQLiteData
+        )
         timelineCache.set(timeline, for: cacheKey)
         return timeline
     }
@@ -464,11 +522,121 @@ final class SessionReplayService {
         return Peek(firstTs: firstTs, lastTs: lastTs ?? firstTs, prompt: prompt, hasWF: hasWF, hasSub: hasSub)
     }
 
-    private static func buildCacheKey(missionId: String, rootStat: AppFS.Stat?, membersStat: AppFS.Stat?, boardStat: AppFS.Stat?, childStats: [(String, AppFS.Stat)]) -> String {
+    private func locateConversationDB(for conversationId: String, preferredSurface: String?) -> (path: String, stamp: AppFS.DBWalStamp)? {
+        guard AGYLocator.isSafeConversationId(conversationId) else { return nil }
+        var paths: [String] = []
+        if let pref = preferredSurface?.trimmingCharacters(in: .whitespacesAndNewlines), let s = AGYSurface(rawValue: pref) {
+            paths.append(AGYLocator.conversationDBPath(surfaceRoot: AGYLocator.surfaceRoot(home: homeDir, surface: s), conversationId: conversationId))
+        }
+        for p in AGYLocator.candidateConversationDBPaths(home: homeDir, conversationId: conversationId, envDataDir: envDataDir) where !paths.contains(p) {
+            paths.append(p)
+        }
+        var best: (path: String, stamp: AppFS.DBWalStamp)?
+        for p in paths {
+            guard let st = AppFS.dbWalStamp(at: p), st.dbSize > 0 else { continue }
+            if best == nil || st.activityMtime > best!.stamp.activityMtime { best = (p, st) }
+        }
+        return best
+    }
+
+    private static func peekConversationDB(at dbPath: String) -> (stepCount: Int, firstTs: Double?, lastTs: Double?) {
+        AppSQLite.withReadOnly(at: dbPath) { db in
+            guard let cols = AppSQLite.tableColumns(in: db, table: "steps"),
+                  cols.contains("idx"), cols.contains("step_type"), cols.contains("status"), cols.contains("metadata") else {
+                return (0, nil, nil)
+            }
+            var count = 0
+            _ = AppSQLite.stepEach(db, sql: "SELECT COUNT(*) FROM steps") { s in
+                count = max(0, Int(sqlite3_column_int(s, 0)))
+            }
+            guard count > 0 else { return (0, nil, nil) }
+
+            func readBoundary(order: String) -> Double? {
+                var ts: Double?
+                _ = AppSQLite.stepEach(db, sql: "SELECT idx, step_type, status, metadata FROM steps ORDER BY idx \(order) LIMIT 1") { s in
+                    guard Int(sqlite3_column_bytes(s, 3)) <= maxSQLiteBlobBytes else { return }
+                    let row = ReplaySQLiteStepRow(
+                        index: Int(sqlite3_column_int(s, 0)),
+                        stepType: Int(sqlite3_column_int(s, 1)),
+                        status: Int(sqlite3_column_int(s, 2)),
+                        metadata: AppSQLite.bytes(s, 3) ?? Data()
+                    )
+                    let dec = ReplayLogic.decodeSQLiteStepRow(row)
+                    ts = (order == "DESC") ? (dec.updatedAt ?? dec.completedAt ?? dec.effectiveTimestamp) : dec.effectiveTimestamp
+                }
+                return ts
+            }
+            let first = readBoundary(order: "ASC")
+            let last = readBoundary(order: "DESC") ?? first
+            return (count, first, last)
+        } ?? (0, nil, nil)
+    }
+
+    private static func readSQLiteTrackData(at dbPath: String, isCurrent: (@Sendable () -> Bool)?) -> ReplaySQLiteTrackData? {
+        let alive = { isCurrent?() ?? true }
+        guard alive() else { return nil }
+        return AppSQLite.withReadOnly(at: dbPath) { db in
+            guard alive(), let stepCols = AppSQLite.tableColumns(in: db, table: "steps"),
+                  stepCols.contains("idx"), stepCols.contains("step_type"), stepCols.contains("status"), stepCols.contains("metadata") else {
+                return nil
+            }
+            let hasErrCol = stepCols.contains("error_details")
+            let stepSQL = "SELECT idx, step_type, status, metadata, \(hasErrCol ? "error_details" : "NULL") FROM steps ORDER BY idx ASC"
+            var decodedSteps: [ReplaySQLiteDecodedStep] = []
+            var cancelled = false, seen = 0
+            _ = AppSQLite.stepEach(db, sql: stepSQL) { s in
+                if cancelled { return }
+                seen += 1
+                if (seen & 63) == 0 && !alive() { cancelled = true; return }
+                let metaBytes = Int(sqlite3_column_bytes(s, 3))
+                let meta: Data = (metaBytes > 0 && metaBytes <= maxSQLiteBlobBytes) ? (AppSQLite.bytes(s, 3) ?? Data()) : Data()
+                let hasErr = hasErrCol && sqlite3_column_bytes(s, 4) > 0
+                let row = ReplaySQLiteStepRow(
+                    index: Int(sqlite3_column_int(s, 0)),
+                    stepType: Int(sqlite3_column_int(s, 1)),
+                    status: Int(sqlite3_column_int(s, 2)),
+                    metadata: meta,
+                    errorDetails: hasErr ? Data([1]) : nil
+                )
+                // Decode immediately per row so large metadata blobs (e.g. ToolCall args_json) are never retained.
+                decodedSteps.append(ReplayLogic.decodeSQLiteStepRow(row))
+            }
+            guard !cancelled, alive() else { return nil }
+
+            var decodedGen: [ReplaySQLiteDecodedGenMeta] = []
+            if let genCols = AppSQLite.tableColumns(in: db, table: "gen_metadata"),
+               genCols.contains("idx"), genCols.contains("data") {
+                var genSeen = 0
+                _ = AppSQLite.stepEach(db, sql: "SELECT idx, data FROM gen_metadata ORDER BY idx ASC") { s in
+                    if cancelled { return }
+                    genSeen += 1
+                    if (genSeen & 63) == 0 && !alive() { cancelled = true; return }
+                    let dataBytes = Int(sqlite3_column_bytes(s, 1))
+                    guard dataBytes > 0 && dataBytes <= maxSQLiteBlobBytes, let data = AppSQLite.bytes(s, 1) else { return }
+                    decodedGen.append(ReplayLogic.decodeSQLiteGenMetaRow(ReplaySQLiteGenMetaRow(
+                        index: Int(sqlite3_column_int(s, 0)),
+                        data: data
+                    )))
+                }
+            }
+            guard !cancelled, alive(), !decodedSteps.isEmpty || !decodedGen.isEmpty else { return nil }
+            return ReplayLogic.assembleSQLiteTrackData(steps: decodedSteps, genMetadata: decodedGen)
+        }
+    }
+
+    private static func buildCacheKey(
+        missionId: String, rootStat: AppFS.Stat?, rootDBStamp: AppFS.DBWalStamp?,
+        membersStat: AppFS.Stat?, boardStat: AppFS.Stat?,
+        childStats: [(String, AppFS.Stat?, AppFS.DBWalStamp?)]
+    ) -> String {
         func ms(_ s: Double) -> Int64 { (s * 1000).isFinite ? Int64(min(max(s * 1000, -Double(Int64.max / 2)), Double(Int64.max / 2))) : 0 }
         var parts = [missionId]
         for (p, st) in [("r", rootStat), ("m", membersStat), ("b", boardStat)] where st != nil { parts.append("\(p):\(ms(st!.mtime)):\(st!.size)") }
-        for (cid, st) in childStats { parts.append("\(cid):\(ms(st.mtime)):\(st.size)") }
+        if let db = rootDBStamp { parts.append("rd:\(ms(db.dbMtime)):\(db.dbSize):\(ms(db.walMtime)):\(db.walSize)") }
+        for (cid, st, db) in childStats {
+            if let st { parts.append("\(cid):\(ms(st.mtime)):\(st.size)") }
+            if let db { parts.append("\(cid)d:\(ms(db.dbMtime)):\(db.dbSize):\(ms(db.walMtime)):\(db.walSize)") }
+        }
         return parts.joined(separator: "|")
     }
 }
