@@ -58,7 +58,7 @@ public enum CacheThermalMachine {
         guard isLive, usedTokens >= minTrackedContextTokens, let lastAt = lastPlannerTurnAt else { return .inactive }
         let rawElapsed = now.timeIntervalSince(lastAt)
         guard rawElapsed.isFinite else { return .inactive }
-        let elapsed = max(0, Int(floor(rawElapsed)))
+        let elapsed = Int(min(max(0.0, floor(rawElapsed)), Double(Int.max / 2)))
         if elapsed < coolingThresholdSeconds { return .hot(remainingTTL: ttlSeconds - elapsed) }
         if elapsed < ttlSeconds { return .cooling(remainingTTL: ttlSeconds - elapsed) }
         return .cold(idleSeconds: elapsed)

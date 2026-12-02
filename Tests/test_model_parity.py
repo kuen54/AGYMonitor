@@ -174,6 +174,14 @@ class TestCrossLanguageParity(unittest.TestCase):
                     msg=f"Format specifier mismatch for key {key!r} in .{loc}: {loc_specs!r} != {en_specs!r}",
                 )
 
+        # Ensure every literal loc("...") call across Sources/*.swift resolves in Localization.swift
+        loc_call_re = re.compile(r'\bloc\("([^"]+)"\)')
+        for p in sorted((REPO_ROOT / "Sources").glob("*.swift")):
+            if p.name == "Localization.swift":
+                continue
+            for key in loc_call_re.findall(p.read_text(encoding="utf-8")):
+                self.assertIn(key, en_map, msg=f"Missing Localization.swift key {key!r} referenced in {p.name}")
+
     def test_app_layer_uses_core_sources_no_split_brain(self) -> None:
         app_sources = "\n".join(
             p.read_text(encoding="utf-8")
@@ -207,9 +215,23 @@ class TestCrossLanguageParity(unittest.TestCase):
             "AcousticEngineLifecycleMachine",
             "BlueprintWallpaperMachine",
             "SpecimenExporterMachine",
+            # Deep Telemetry v2.2 Core machines & decoders (zero split-brain)
+            "cacheThermal",
+            "LiveWaitingToolGate",
+            "ConversationDBStepDecoder",
+            "SessionLogic.resolveLiveSessionDetail",
+            "NotchLiveTelemetryWingResolver",
+            "QuotaBurnProjector",
+            "ActiveTopologyDriver",
+            "AGYQuotaParser.extractUnifiedStateSyncAccessToken",
+            "WorkspaceUsage",
+            "ReplayPhaseAnatomy",
+            "ReplayLogic.assembleSQLiteTrackData",
         ]
         for sym in required_core_calls:
             self.assertIn(sym, app_sources, msg=f"Split-brain check failed: {sym} not wired into app layer")
+        live_core = (REPO_ROOT / "Sources" / "Core_LiveTelemetry.swift").read_text(encoding="utf-8")
+        self.assertIn("CacheThermalMachine.evaluate", live_core)
 
     def test_opus_5_5_calibrated_fallback_and_scan_cache_v2(self) -> None:
         self.assertEqual(au.SCAN_CACHE_FORMAT_VERSION, 2)

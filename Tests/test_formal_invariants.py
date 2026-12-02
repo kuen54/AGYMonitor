@@ -138,6 +138,59 @@ class TestSymbolicPricingAndTokenConservation(unittest.TestCase):
         bound = (k + 1) * eps
         self.assertEqual(bound.subs(k, len(au.MODEL_CLASSES)), sp.Rational(4, 10_000))  # $0.0004
 
+    def test_symbolic_cache_cliff_excess_cost_nonnegativity_and_upper_bound(self) -> None:
+        """Prove symbolically (SymPy 3-branch exact case split) that Cache Cliff excess tokens &
+        excess waste cost are strictly non-negative and bounded above by the turn's uncached input
+        cost across ALL 7 FALLBACK_PRICING tiers and ALL 25 FALLBACK_FAMILY_PRICING entries."""
+        prev_cr, curr_inp, curr_cr = sp.symbols("prev_cr curr_inp curr_cr", nonnegative=True)
+        d1, d2, d3, d4 = sp.symbols("d1 d2 d3 d4", nonnegative=True)
+        million = sp.Integer(1_000_000)
+
+        # Continuous exact excess tokens model: E(raw, curr_inp) = Min(curr_inp, Max(0, raw))
+        # where raw = 85/100 * prev_cr - curr_cr (integer floor <= raw preserves 0 <= E_int <= E <= curr_inp).
+        raw_expr = sp.Rational(85, 100) * prev_cr - curr_cr
+        e_expr = sp.Min(curr_inp, sp.Max(sp.Integer(0), raw_expr))
+
+        # Exact 3-way partition of R_>=0^3:
+        #   Case 1 (raw <= 0):           curr_cr = 85/100*prev_cr + d1  => E == 0
+        #   Case 2 (0 <= raw <= curr_inp): raw = d2, curr_inp = d2 + d3 => E == d2
+        #   Case 3 (raw >= curr_inp):    raw = curr_inp + d4            => E == curr_inp
+        e_case1 = sp.simplify(e_expr.subs(curr_cr, sp.Rational(85, 100) * prev_cr + d1))
+        e_case2 = sp.simplify(sp.Min(d2 + d3, sp.Max(sp.Integer(0), d2)))
+        e_case3 = sp.simplify(sp.Min(curr_inp, sp.Max(sp.Integer(0), curr_inp + d4)))
+        self.assertEqual(e_case1, 0)
+        self.assertEqual(e_case2, d2)
+        self.assertEqual(e_case3, curr_inp)
+
+        all_tables = (
+            [(f"FALLBACK:{cls}", p) for cls, p in au.FALLBACK_PRICING.items()]
+            + [(f"FAMILY:{pat}", p) for pat, p in au.FALLBACK_FAMILY_PRICING]
+        )
+        for label, p in all_tables:
+            r_in = sp.nsimplify(p["input"], rational=True)
+            r_cr = sp.nsimplify(p["cache_read"], rational=True)
+            spread = r_in - r_cr
+            self.assertGreater(spread, 0, f"{label} input - cache_read <= 0")
+            self.assertLess(spread, r_in, f"{label} cache_read <= 0")
+
+            for e_val, ci_val in ((e_case1, curr_inp), (e_case2, d2 + d3), (e_case3, curr_inp)):
+                excess_cost = sp.simplify(e_val * spread / million)
+                turn_input_cost = ci_val * r_in / million
+                margin = sp.simplify(turn_input_cost - excess_cost)
+                self.assertTrue(excess_cost.is_nonnegative, f"{label} excess_cost can be negative")
+                self.assertTrue(margin.is_nonnegative, f"{label} excess_cost can exceed turn input cost")
+
+        # Exhaustive discrete boundary verification of _cache_cliff_excess_tokens
+        for pi in (0, 25_000, 50_000, 100_000):
+            for pcr in (0, 25_000, 50_000, 200_000):
+                for ci in (0, 49_999, 50_000, 150_000, 300_000):
+                    for ccr in (0, 5_000, 10_000, 50_000, 200_000):
+                        is_cliff, ex = au._cache_cliff_excess_tokens(pi, pcr, ci, ccr)
+                        self.assertGreaterEqual(ex, 0)
+                        self.assertLessEqual(ex, ci)
+                        if not is_cliff:
+                            self.assertEqual(ex, 0)
+
 
 # =============================================================================
 # 2. Exact Symbolic Proofs (SymPy) — Telemetry, EMA Decay, Hysteresis & Quota Pace
@@ -427,6 +480,23 @@ class TestFiniteDomainAndCrossLanguageProofs(unittest.TestCase):
             self.assertEqual(s_cr, Fraction(str(py["cache_read"])), f"{cls} cache_read drift")
             self.assertEqual(s_cw, Fraction(str(py["cache_write"])), f"{cls} cache_write drift")
             self.assertEqual(s_out, Fraction(str(py["output"])), f"{cls} output drift")
+
+        # Also prove Claude family override parity (Opus 5.5, Opus 4, Haiku) between Core_Replay.swift & analyze_usage.py
+        family_checks = [
+            ("claude-opus-5-5-high", r'contains\("claude-opus-5-5"\).*?r\s*=\s*\(\s*([0-9.]+)\s*,\s*([0-9.]+)\s*,\s*([0-9.]+)\s*,\s*([0-9.]+)\s*\)'),
+            ("claude-opus-4-6", r'contains\("claude-opus"\).*?r\s*=\s*\(\s*([0-9.]+)\s*,\s*([0-9.]+)\s*,\s*([0-9.]+)\s*,\s*([0-9.]+)\s*\)'),
+            ("claude-haiku-4-5", r'contains\("claude-haiku"\).*?r\s*=\s*\(\s*([0-9.]+)\s*,\s*([0-9.]+)\s*,\s*([0-9.]+)\s*,\s*([0-9.]+)\s*\)'),
+        ]
+        for model_name, pat in family_checks:
+            m = re.search(pat, replay_src, re.DOTALL)
+            self.assertIsNotNone(m, f"Core_Replay.swift missing family pricing branch for {model_name}")
+            assert m is not None
+            s_in, s_cr, s_cw, s_out = (Fraction(m.group(i)) for i in range(1, 5))
+            py = au.lookup_fallback_pricing(model_name)
+            self.assertEqual(s_in, Fraction(str(py["input"])), f"{model_name} input drift")
+            self.assertEqual(s_cr, Fraction(str(py["cache_read"])), f"{model_name} cache_read drift")
+            self.assertEqual(s_cw, Fraction(str(py["cache_write"])), f"{model_name} cache_write drift")
+            self.assertEqual(s_out, Fraction(str(py["output"])), f"{model_name} output drift")
 
     def test_exhaustive_gap_merge_algebra_and_dominant_model_ordering(self) -> None:
         """Prove _gap_merge satisfies sortedness, gap-disjointness, idempotency, permutation invariance

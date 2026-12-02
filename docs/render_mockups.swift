@@ -29,7 +29,15 @@ func period(_ scale: Double) -> PeriodUsage {
     let cost = models.reduce(0) { $0 + $1.cost }
     let msgs = models.reduce(0) { $0 + $1.messages }
     let tk = models.reduce(0) { $0 + $1.totalTokens }
-    return PeriodUsage(cost: cost, models: models, totalMessages: msgs, totalTokens: tk)
+    let workspaces = [
+        WorkspaceUsage(name: "AGYMonitor", cost: cost * 0.62, tokens: Int(Double(tk) * 0.60), sessions: max(1, Int(14 * scale))),
+        WorkspaceUsage(name: "hyperframes", cost: cost * 0.25, tokens: Int(Double(tk) * 0.26), sessions: max(1, Int(8 * scale))),
+        WorkspaceUsage(name: "mia", cost: cost * 0.13, tokens: Int(Double(tk) * 0.14), sessions: max(1, Int(5 * scale))),
+    ]
+    return PeriodUsage(
+        cost: cost, models: models, totalMessages: msgs, totalTokens: tk,
+        cacheCliffs: max(1, Int(14 * scale)), cacheCliffCost: 11.42 * scale, workspaces: workspaces
+    )
 }
 
 func dailyMock(year: Int, month: Int) -> [DailyUsage] {
@@ -53,8 +61,10 @@ func dailyMock(year: Int, month: Int) -> [DailyUsage] {
             m("claude",   "Claude",   v * 0.12, 0, cl.0, cl.1, cl.2),
         ]
         let tot = mm.reduce(0) { $0 + $1.totalTokens }
+        let cliffs = (i % 4 == 0) ? 2 : (i % 3 == 0 ? 1 : 0)
         return DailyUsage(dateString: String(format: "%04d-%02d-%02d", year, month, i + 1),
-                          day: i + 1, cost: v, totalTokens: tot, models: mm)
+                          day: i + 1, cost: v, totalTokens: tot, models: mm,
+                          cacheCliffs: cliffs, cacheCliffCost: Double(cliffs) * 0.85)
     }
 }
 
@@ -127,14 +137,18 @@ func timeMock() -> (TimeData, [String: Int]) {
 }
 
 func sess(_ pid: Int, _ id: String, _ cwd: String, _ status: SessionStatus,
-          waitingFor: String? = nil, agoSec: Double, entrypoint: String = "cli",
+          waitingFor: String? = nil, waitingToolName: String? = nil,
+          hasError: Bool = false, faultReason: String? = nil, swarmWorkerCount: Int = 0,
+          agoSec: Double, entrypoint: String = "cli",
           parentSessionId: String? = nil) -> SessionInfo {
     let now = Date().timeIntervalSince1970 * 1000
     return SessionInfo(pid: pid, sessionId: id, cwd: cwd, status: status,
                        waitingFor: waitingFor, startedAt: now - agoSec * 1000 - 7_200_000,
                        updatedAt: now - agoSec * 1000, statusUpdatedAt: now - agoSec * 1000,
                        version: "1.5.9", kind: nil, entrypoint: entrypoint,
-                       isInternal: parentSessionId != nil, parentSessionId: parentSessionId)
+                       isInternal: parentSessionId != nil, parentSessionId: parentSessionId,
+                       waitingToolName: waitingToolName, hasError: hasError,
+                       faultReason: faultReason, swarmWorkerCount: swarmWorkerCount)
 }
 
 @MainActor
@@ -143,18 +157,19 @@ func populateSessions(_ s: UsageStore) {
     let mia  = "/Users/lijiakun/Developer/mia"
     let hf   = "/Users/lijiakun/Developer/hyperframes"
     s.sessionStore.sessions = [
-        sess(6101, "a1aa0001-0000-0000-0000-000000000001", agym, .busy, agoSec: 38, entrypoint: "cli"),
+        sess(6101, "a1aa0001-0000-0000-0000-000000000001", agym, .busy, swarmWorkerCount: 5, agoSec: 38, entrypoint: "cli"),
         sess(6102, "a1aa0002-0000-0000-0000-000000000002", agym, .idle, agoSec: 5 * 60, entrypoint: "antigravity-ide",
              parentSessionId: "a1aa0001-0000-0000-0000-000000000001"),
         sess(6201, "b2bb0001-0000-0000-0000-000000000001", hf,   .waiting,
-             waitingFor: "permission prompt", agoSec: 2 * 60, entrypoint: "cli"),
-        sess(6202, "b2bb0002-0000-0000-0000-000000000002", hf,   .idle, agoSec: 44 * 60, entrypoint: "antigravity"),
+             waitingFor: "tool confirmation", waitingToolName: "run_command", agoSec: 2 * 60, entrypoint: "cli"),
+        sess(6202, "b2bb0002-0000-0000-0000-000000000002", hf,   .idle,
+             hasError: true, faultReason: "429 RATE LIMIT", agoSec: 44 * 60, entrypoint: "antigravity"),
         sess(6301, "c3cc0001-0000-0000-0000-000000000001", mia,  .idle, agoSec: 9 * 60, entrypoint: "cli"),
         sess(6302, "c3cc0002-0000-0000-0000-000000000002", mia,  .idle, agoSec: 2 * 3600, entrypoint: "antigravity-ide"),
     ]
     s.sessionStore.labels = [agym: "AGYMonitor", mia: "mia", hf: "hyperframes"]
     s.sessionStore.titles = [
-        "a1aa0001-0000-0000-0000-000000000001": "Swarm coordinator: Notch & Plan UI",
+        "a1aa0001-0000-0000-0000-000000000001": "Swarm coordinator: Deep Telemetry v2.2",
         "a1aa0002-0000-0000-0000-000000000002": "SQLite WAL immutable fallback",
         "b2bb0001-0000-0000-0000-000000000001": "Launch film keyframe choreography",
         "b2bb0002-0000-0000-0000-000000000002": "Deterministic GSAP seek adapter",
@@ -162,7 +177,7 @@ func populateSessions(_ s: UsageStore) {
         "c3cc0002-0000-0000-0000-000000000002": "Multi-agent verification workflow",
     ]
     s.sessionStore.instructions = [
-        "a1aa0001-0000-0000-0000-000000000001": "Sync Gemini & Claude rolling 5h quota buckets and AI Credits into the Plan tab",
+        "a1aa0001-0000-0000-0000-000000000001": "Sync live waiting gates, cache cliffs, burn ETA, and SQLite replay anatomy",
         "a1aa0002-0000-0000-0000-000000000002": "Add unit tests for conversation_summaries.db read-only fallback",
         "b2bb0001-0000-0000-0000-000000000001": "Confirm target aspect ratio and 60fps render preset before exporting",
         "b2bb0002-0000-0000-0000-000000000002": "Audit frame-0 initial transforms across sub-compositions",
@@ -174,19 +189,26 @@ func populateSessions(_ s: UsageStore) {
         "c3cc0001-0000-0000-0000-000000000001",
     ]
     s.sessionStore.anyDoneUnseen = true
+    let now = Date()
     s.sessionStore.contextSnapshots = [
         "a1aa0001-0000-0000-0000-000000000001": SessionContextSnapshot.make(
-            model: "gemini-4-carbon", usedTokens: 340_000, cacheHitRatio: 0.84),
+            model: "gemini-4-carbon", usedTokens: 340_000, cacheHitRatio: 0.84,
+            runtimeContextLimit: 512_000, lastPlannerTurnAt: now.addingTimeInterval(-55), now: now, compactionCount: 1),
         "a1aa0002-0000-0000-0000-000000000002": SessionContextSnapshot.make(
-            model: "gemini-4-neon", usedTokens: 185_000, cacheHitRatio: 0.78),
+            model: "gemini-4-neon", usedTokens: 185_000, cacheHitRatio: 0.78,
+            runtimeContextLimit: 512_000, lastPlannerTurnAt: now.addingTimeInterval(-90), now: now),
         "b2bb0001-0000-0000-0000-000000000001": SessionContextSnapshot.make(
-            model: "claude-opus-4-6", usedTokens: 184_000, cacheHitRatio: 0.72),
+            model: "claude-opus-5-5-high", usedTokens: 690_000, cacheHitRatio: 0.72,
+            runtimeContextLimit: 840_000, lastPlannerTurnAt: now.addingTimeInterval(-225), now: now),
         "b2bb0002-0000-0000-0000-000000000002": SessionContextSnapshot.make(
-            model: "gemini-4-hydrogen", usedTokens: 420_000, cacheHitRatio: 0.81),
+            model: "gemini-4-hydrogen", usedTokens: 472_000, cacheHitRatio: 0.81,
+            runtimeContextLimit: 512_000, lastPlannerTurnAt: now.addingTimeInterval(-420), now: now),
         "c3cc0001-0000-0000-0000-000000000001": SessionContextSnapshot.make(
-            model: "gemini-4-carbon", usedTokens: 810_000, cacheHitRatio: 0.88),
+            model: "gemini-4-carbon", usedTokens: 410_000, cacheHitRatio: 0.88,
+            runtimeContextLimit: 512_000, lastPlannerTurnAt: now.addingTimeInterval(-40), now: now),
         "c3cc0002-0000-0000-0000-000000000002": SessionContextSnapshot.make(
-            model: "gemini-3-8-flash", usedTokens: 120_000, cacheHitRatio: 0.75),
+            model: "gemini-3.8-flash", usedTokens: 120_000, cacheHitRatio: 0.75,
+            runtimeContextLimit: 256_000, lastPlannerTurnAt: now.addingTimeInterval(-120), now: now),
     ]
     s.sessionStore.liveTPS = LiveTPSSnapshot(
         currentTPS: 142.6,
@@ -199,7 +221,89 @@ func populateSessions(_ s: UsageStore) {
         isWorking: true,
         shouldShowInNotch: true,
         shouldShowInMenuBar: true,
-        activeSubagentCount: 1
+        activeSubagentCount: 5,
+        activeGeneratingCount: 2,
+        thinkingSessionCount: 0
+    )
+
+    // Populate Black Box Replay mission with SQLite Phase Anatomy (THINK 36%, TTFT/DEC/TOOL, ERR span)
+    let coordAnatomy = ReplayPhaseAnatomy(
+        ttftSec: 64, decodeSec: 112, toolSec: 42, gateWaitSec: 7.3,
+        thinkingTokens: 18_400, responseTokens: 32_600, dominantToolName: "run_command", errorStepCount: 0, checkpointCount: 1
+    )
+    let workerAnatomy = ReplayPhaseAnatomy(
+        ttftSec: 98, decodeSec: 158, toolSec: 96, gateWaitSec: 0,
+        thinkingTokens: 21_200, responseTokens: 37_800, dominantToolName: "edit_file", errorStepCount: 2, checkpointCount: 0
+    )
+    let verifyAnatomy = ReplayPhaseAnatomy(
+        ttftSec: 52, decodeSec: 72, toolSec: 47, gateWaitSec: 0,
+        thinkingTokens: 8_600, responseTokens: 16_400, dominantToolName: "run_command", errorStepCount: 0, checkpointCount: 0
+    )
+    let missionAnatomy = ReplayPhaseAnatomy(
+        ttftSec: 214, decodeSec: 342, toolSec: 185, gateWaitSec: 7.3,
+        thinkingTokens: 48_200, responseTokens: 86_800, dominantToolName: "run_command", errorStepCount: 2, checkpointCount: 1
+    )
+    let tracks: [ReplayTrack] = [
+        ReplayTrack(
+            id: "a1aa0001-0000-0000-0000-000000000001", name: "coordinator", roleLabel: "COORD", kind: .root,
+            parentTrackId: nil, depth: 0, modelClass: .carbon,
+            segments: [
+                ReplaySegment(id: "c::0", kind: .work, startSec: 0, endSec: 95, stepCount: 12, estimatedCostUSD: 3.20, thinkingTokens: 9_200, ttftSec: 32, decodeSec: 54, toolName: "swarm"),
+                ReplaySegment(id: "c::1", kind: .work, startSec: 190, endSec: 310, stepCount: 14, estimatedCostUSD: 4.10, thinkingTokens: 9_200, ttftSec: 32, decodeSec: 58, toolName: "run_command"),
+            ],
+            totalTokens: 1_850_000, outputTokens: 51_000, estimatedCostUSD: 7.30, retryCount: 0, retryWasteUSD: 0, anatomy: coordAnatomy
+        ),
+        ReplayTrack(
+            id: "w-live-sensor", name: "live-sensor", roleLabel: "WORKER", kind: .swarmWorker,
+            parentTrackId: "a1aa0001-0000-0000-0000-000000000001", depth: 1, modelClass: .neon,
+            segments: [
+                ReplaySegment(id: "w1::0", kind: .work, startSec: 20, endSec: 145, stepCount: 18, estimatedCostUSD: 5.40, thinkingTokens: 14_000, ttftSec: 60, decodeSec: 95, toolName: "edit_file"),
+                ReplaySegment(id: "w1::1", kind: .retryLoop, startSec: 148, endSec: 195, stepCount: 3, errorCount: 2, estimatedCostUSD: 1.15, thinkingTokens: 2_800, ttftSec: 18, decodeSec: 22, toolName: "run_command", isError: true),
+                ReplaySegment(id: "w1::2", kind: .work, startSec: 198, endSec: 280, stepCount: 11, estimatedCostUSD: 3.15, thinkingTokens: 4_400, ttftSec: 20, decodeSec: 41, toolName: "edit_file"),
+            ],
+            totalTokens: 2_420_000, outputTokens: 59_000, estimatedCostUSD: 9.70, retryCount: 2, retryWasteUSD: 1.15, anatomy: workerAnatomy
+        ),
+        ReplayTrack(
+            id: "w-verifier", name: "e2e-verifier", roleLabel: "VERIFY", kind: .swarmWorker,
+            parentTrackId: "a1aa0001-0000-0000-0000-000000000001", depth: 1, modelClass: .claude,
+            segments: [
+                ReplaySegment(id: "w2::0", kind: .verify, startSec: 165, endSec: 325, stepCount: 15, estimatedCostUSD: 4.80, thinkingTokens: 8_600, ttftSec: 52, decodeSec: 72, toolName: "run_command"),
+            ],
+            totalTokens: 1_120_000, outputTokens: 25_000, estimatedCostUSD: 4.80, retryCount: 0, retryWasteUSD: 0, anatomy: verifyAnatomy
+        ),
+    ]
+    let beams: [ReplayBeamEvent] = [
+        ReplayBeamEvent(id: "b1", timestampSec: 18, fromTrackId: "a1aa0001-0000-0000-0000-000000000001", toTrackId: "w-live-sensor", kind: .spawn, summary: "spawn live-sensor"),
+        ReplayBeamEvent(id: "b2", timestampSec: 162, fromTrackId: "a1aa0001-0000-0000-0000-000000000001", toTrackId: "w-verifier", kind: .spawn, summary: "spawn e2e-verifier"),
+        ReplayBeamEvent(id: "b3", timestampSec: 282, fromTrackId: "w-live-sensor", toTrackId: "a1aa0001-0000-0000-0000-000000000001", kind: .boardPost, summary: "done"),
+    ]
+    let replayTL = ReplayTimeline(
+        id: "a1aa0001-0000-0000-0000-000000000001",
+        title: "Swarm coordinator: Deep Telemetry v2.2",
+        workspaceLabel: "AGYMonitor",
+        topology: .swarm,
+        dateLabel: "2026-12-02",
+        totalDurationSec: 330,
+        tracks: tracks,
+        beams: beams,
+        totalCostUSD: 21.80,
+        totalTokens: 5_390_000,
+        retryWasteUSD: 1.15,
+        retryWastePercent: 5,
+        humanWaitSec: 0,
+        humanWaitPercent: 0,
+        totalRetryLoops: 1,
+        anatomy: missionAnatomy
+    )
+    let missionSum = ReplayMissionSummary(
+        id: replayTL.id, title: replayTL.title, workspaceLabel: replayTL.workspaceLabel,
+        topology: .swarm, startedAt: now.timeIntervalSince1970 - 330, lastActiveAt: now.timeIntervalSince1970,
+        durationSec: 330, trackCount: tracks.count, stepCount: 73, isLive: true
+    )
+    s.sessionStore.replayState = ReplayStoreState(
+        indexPhase: .loaded([missionSum], loadedAt: now),
+        timelinePhase: .loaded(replayTL),
+        selectedMissionId: replayTL.id
     )
 }
 
@@ -262,6 +366,21 @@ func makeStore(
         time: td
     ))
     s.yearLoadPhase = .loaded(year)
+    let quotaPrev = OAuthUsage(
+        five_hour: OAuthUsageWindow(utilization: max(0, geminiUsed - 18), resets_at: resetIn(2.4), label: "Gemini Models"),
+        seven_day: OAuthUsageWindow(utilization: max(0, claudeUsed - 4), resets_at: resetIn(3.8), label: "Claude & GPT · 5h"),
+        extra_usage: nil,
+        seven_day_sonnet: nil,
+        limits: OAuthLimitList(items: [
+            scopedCap("gemini_weekly", "Gemini · Weekly", used: 38, resetHours: 120),
+            scopedCap("claude_partner_weekly", "Claude & GPT · Weekly", used: 11, resetHours: 144),
+        ]),
+        accountEmail: "jiakun@google-one.demo",
+        planTier: "Google AI Ultra",
+        promptCredits: 1850,
+        flowCredits: 4200,
+        flexCredits: 950
+    )
     let quota = OAuthUsage(
         five_hour: OAuthUsageWindow(utilization: geminiUsed, resets_at: resetIn(2.4), label: "Gemini Models"),
         seven_day: OAuthUsageWindow(utilization: claudeUsed, resets_at: resetIn(3.8), label: "Claude & GPT · 5h"),
@@ -277,8 +396,11 @@ func makeStore(
         flowCredits: 4200,
         flexCredits: 950
     )
+    let nowTs = Date()
     s.subscriptionQuota = quota
-    s.quotaState = .ready(snapshot: quota, source: .live, updatedAt: Date(), notice: .none)
+    s.quotaState = .ready(snapshot: quota, source: .live, updatedAt: nowTs, notice: .none)
+    s.recordLiveQuotaBurnSamples(quotaPrev, at: nowTs.addingTimeInterval(-15 * 60))
+    s.recordLiveQuotaBurnSamples(quota, at: nowTs)
     populateSessions(s)
     return s
 }
@@ -489,25 +611,60 @@ struct DemoNotch: View {
             surface: "CLI",
             needsConfirm: true
         )
-        return VStack(spacing: 5) {
-            Text("LIVE WING // ALERT STATE")
-                .font(.system(size: 8.5, weight: .bold, design: .monospaced))
-                .tracking(0.8)
-                .foregroundColor(.white.opacity(0.75))
-            CompactNotchView(
-                store: store,
-                sessionStore: store.sessionStore,
-                vm: vm,
-                notchWidth: 185,
-                notchHeight: 28
-            )
-            .environment(\.telemetryStaticRender, true)
-            .background(Color.black)
-            .overlay(
-                NotchShape(topCornerRadius: 6, bottomCornerRadius: 11)
-                    .stroke(Color.white.opacity(0.18), lineWidth: 1)
-            )
-            .clipShape(NotchShape(topCornerRadius: 6, bottomCornerRadius: 11))
+        vm.waitingToolName = "run_command"
+
+        let thinkStore = makeStore(tab: .session, notch: true)
+        thinkStore.sessionStore.liveTPS = LiveTPSSnapshot(
+            currentTPS: 0, peakTPS: 0, perSessionTPS: [:], sparkline: [],
+            isWorking: true, shouldShowInNotch: false, shouldShowInMenuBar: false,
+            activeSubagentCount: 2, activeGeneratingCount: 2, thinkingSessionCount: 2
+        )
+        let thinkVM = NotchViewModel()
+        thinkVM.closedNotchSize = CGSize(width: 185, height: 28)
+        thinkVM.activeWing = nil
+
+        return VStack(spacing: 10) {
+            VStack(spacing: 5) {
+                Text("LIVE WING // WAITING TOOL GATE")
+                    .font(.system(size: 8.5, weight: .bold, design: .monospaced))
+                    .tracking(0.8)
+                    .foregroundColor(.white.opacity(0.75))
+                CompactNotchView(
+                    store: store,
+                    sessionStore: store.sessionStore,
+                    vm: vm,
+                    notchWidth: 185,
+                    notchHeight: 28
+                )
+                .environment(\.telemetryStaticRender, true)
+                .background(Color.black)
+                .overlay(
+                    NotchShape(topCornerRadius: 6, bottomCornerRadius: 11)
+                        .stroke(Color.white.opacity(0.18), lineWidth: 1)
+                )
+                .clipShape(NotchShape(topCornerRadius: 6, bottomCornerRadius: 11))
+            }
+
+            VStack(spacing: 5) {
+                Text("LIVE WING // PREFILL THINKING")
+                    .font(.system(size: 8.5, weight: .bold, design: .monospaced))
+                    .tracking(0.8)
+                    .foregroundColor(.white.opacity(0.75))
+                CompactNotchView(
+                    store: thinkStore,
+                    sessionStore: thinkStore.sessionStore,
+                    vm: thinkVM,
+                    notchWidth: 185,
+                    notchHeight: 28
+                )
+                .environment(\.telemetryStaticRender, true)
+                .background(Color.black)
+                .overlay(
+                    NotchShape(topCornerRadius: 6, bottomCornerRadius: 11)
+                        .stroke(Color.white.opacity(0.18), lineWidth: 1)
+                )
+                .clipShape(NotchShape(topCornerRadius: 6, bottomCornerRadius: 11))
+            }
         }
     }
 
@@ -535,18 +692,27 @@ struct DemoNotch: View {
 }
 
 @MainActor
-func render(_ name: String, _ view: some View, to dir: String, scale: CGFloat = 2) {
+@discardableResult
+func render(_ name: String, _ view: some View, to dir: String, scale: CGFloat = 2, maxHeightBudget: Double? = nil) -> CGSize {
     let r = ImageRenderer(content: view)
     r.scale = scale
     guard let img = r.nsImage,
           let tiff = img.tiffRepresentation,
           let rep = NSBitmapImageRep(data: tiff),
           let png = rep.representation(using: .png, properties: [:]) else {
-        print("FAILED \(name)"); return
+        print("FAILED \(name)"); return .zero
     }
     let out = URL(fileURLWithPath: dir).appendingPathComponent("\(name).png")
     try? png.write(to: out)
-    print("wrote \(name).png \(Int(img.size.width))x\(Int(img.size.height))")
+    let budgetNote: String
+    if let budget = maxHeightBudget {
+        let ok = Double(img.size.height) <= budget
+        budgetNote = ok ? " [OK <= \(Int(budget))pt]" : " [OVERFLOW > \(Int(budget))pt]"
+    } else {
+        budgetNote = ""
+    }
+    print("wrote \(name).png \(Int(img.size.width))x\(Int(img.size.height))pt\(budgetNote)")
+    return img.size
 }
 
 @main
@@ -652,6 +818,28 @@ struct RenderApp {
                 render("\(p)-light-plan", DemoPopover(store: makeStore(tab: .subscription, preset: preset, geminiUsed: 11, claudeUsed: 0), loc: loc, dark: false), to: dir)
                 render("\(p)-light-time-year", DemoPopover(store: makeStore(tab: .time, range: .year, preset: preset), loc: loc, dark: false), to: dir)
             }
+            return
+        }
+
+        if let v22Idx = args.firstIndex(of: "--v22-verify"), v22Idx + 1 < args.count {
+            let dir = args[v22Idx + 1]
+            try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+            let mbMax = PanelHeightBudget.menuBarMaxPanelHeight
+            let notchMax = PanelHeightBudget.notchMaxWindowHeight
+            var overflow = false
+            func check(_ name: String, _ view: some View, budget: Double) {
+                let sz = render(name, view, to: dir, maxHeightBudget: budget)
+                if Double(sz.height) > budget || sz.height <= 0 { overflow = true }
+            }
+            check("v22-cost", DemoPopover(store: makeStore(tab: .cost), loc: loc), budget: mbMax)
+            check("v22-tokens", DemoPopover(store: makeStore(tab: .tokens), loc: loc), budget: mbMax)
+            check("v22-plan", DemoPopover(store: makeStore(tab: .subscription, geminiUsed: 42, claudeUsed: 64), loc: loc), budget: mbMax)
+            check("v22-session", DemoPopover(store: makeStore(tab: .session), loc: loc), budget: mbMax)
+            let replayStore = makeStore(tab: .session)
+            replayStore.sessionStore.deckMode = .blackBox
+            check("v22-session-replay", DemoPopover(store: replayStore, loc: loc), budget: mbMax)
+            check("v22-notch", DemoNotch(store: makeStore(tab: .subscription, notch: true, geminiUsed: 42, claudeUsed: 64), loc: loc), budget: notchMax)
+            if overflow { exit(2) }
             return
         }
 

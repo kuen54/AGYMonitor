@@ -990,11 +990,11 @@ private struct ReplayControlBox<Content: View>: View {
 private func replayTrackCountText(topology: SessionTopologyKind, trackCount: Int, loc: Localizer) -> String {
     let c = max(1, trackCount)
     switch topology {
-    case .swarm:           return String(format: loc("replayAgentsFmt"), c)
-    case .dynamicWorkflow: return String(format: loc("replayStagesFmt"), c)
-    case .subagentTree:    return String(format: loc("replaySubagentsFmt"), max(1, c - 1))
-    case .battle:          return String(format: loc("replayBranchesFmt"), max(1, c - 1))
-    case .solo:            return loc("replaySoloUnit")
+    case .swarm:           return String(format: loc("replayAgentsUnitFmt"), c)
+    case .dynamicWorkflow: return String(format: loc("replayStagesUnitFmt"), c)
+    case .subagentTree:    return String(format: loc("replayWorkersUnitFmt"), max(1, c - 1))
+    case .battle:          return String(format: loc("replayBranchesUnitFmt"), max(1, c - 1))
+    case .solo:            return String(format: loc("replayTracksUnitFmt"), 1)
     }
 }
 

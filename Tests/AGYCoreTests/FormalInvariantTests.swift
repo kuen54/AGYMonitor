@@ -3037,6 +3037,662 @@ struct FormalStateMachineProofTests {
         }
         #expect(totalRouterCases == 3_584)
     }
+
+    // -------------------------------------------------------------------------
+    // Domain 12a: SessionLiveStatus + Waiting Gate (status=9) + ERROR_MESSAGE Fault + DoneUnseenState
+    // -------------------------------------------------------------------------
+    @Test("Domain 12a — Live waiting gate precedence & ERROR_MESSAGE (step_type=17, status=3) zero-false-done exhaustive BFS")
+    func proveWaitingGatePrecedenceAndFaultSuppression() {
+        let now: TimeInterval = 1_700_000_200
+        let tsBlob = ProtobufWire.encodeVarintField(1, 1_700_000_180)
+        let toolMetaCmd = ProtobufWire.encodeBytesField(1, tsBlob)
+            + ProtobufWire.encodeBytesField(4, ProtobufWire.encodeStringField(2, "run_command"))
+            + ProtobufWire.encodeBytesField(8, tsBlob)
+        let toolMetaAsk = ProtobufWire.encodeBytesField(1, tsBlob)
+            + ProtobufWire.encodeBytesField(4, ProtobufWire.encodeStringField(2, "ask_question"))
+            + ProtobufWire.encodeBytesField(8, tsBlob)
+        let errDetails = ProtobufWire.encodeStringField(3, "429 RESOURCE_EXHAUSTED")
+        let plannerMeta = ProtobufWire.encodeBytesField(1, tsBlob) + ProtobufWire.encodeBytesField(7, tsBlob)
+
+        enum LiveFeed: Int, CaseIterable {
+            case busyGenerating
+            case waitCmdWhileSwarmBusy
+            case waitAskWhileRunning
+            case cleanIdle
+            case errorMsgStep17Status3
+            case errorStatus7
+            case invalidStatus4
+            case waitCmdOverErrorMsg
+            case absent
+        }
+
+        func buildResolution(_ feed: LiveFeed) -> SessionInfo? {
+            let dbRows: [ConversationDBStepRow]
+            var swarmBusy = false
+            var rawStatus = "CASCADE_RUN_STATUS_IDLE"
+            var notFullyIdle = false
+            switch feed {
+            case .busyGenerating:
+                swarmBusy = true
+                rawStatus = "CASCADE_RUN_STATUS_RUNNING"
+                notFullyIdle = true
+                dbRows = [ConversationDBStepRow(stepIndex: 5, stepType: 15, status: 8, metadata: plannerMeta)]
+            case .waitCmdWhileSwarmBusy:
+                swarmBusy = true
+                rawStatus = "CASCADE_RUN_STATUS_RUNNING"
+                notFullyIdle = true
+                dbRows = [ConversationDBStepRow(stepIndex: 6, stepType: 132, status: 9, metadata: toolMetaCmd)]
+            case .waitAskWhileRunning:
+                rawStatus = "CASCADE_RUN_STATUS_RUNNING"
+                dbRows = [ConversationDBStepRow(stepIndex: 6, stepType: 132, status: 9, metadata: toolMetaAsk)]
+            case .cleanIdle:
+                dbRows = [ConversationDBStepRow(stepIndex: 7, stepType: 15, status: 3, metadata: plannerMeta)]
+            case .errorMsgStep17Status3:
+                // Crucial empirical ground truth: ERROR_MESSAGE carries step_type=17 AND status=3 (DONE)!
+                dbRows = [
+                    ConversationDBStepRow(stepIndex: 7, stepType: 15, status: 3, metadata: plannerMeta),
+                    ConversationDBStepRow(stepIndex: 8, stepType: 17, status: 3, metadata: plannerMeta, errorDetails: errDetails),
+                ]
+            case .errorStatus7:
+                dbRows = [ConversationDBStepRow(stepIndex: 8, stepType: 15, status: 7, metadata: plannerMeta, errorDetails: errDetails)]
+            case .invalidStatus4:
+                dbRows = [ConversationDBStepRow(stepIndex: 8, stepType: 15, status: 4, metadata: plannerMeta)]
+            case .waitCmdOverErrorMsg:
+                dbRows = [
+                    ConversationDBStepRow(stepIndex: 8, stepType: 17, status: 3, metadata: plannerMeta, errorDetails: errDetails),
+                    ConversationDBStepRow(stepIndex: 9, stepType: 132, status: 9, metadata: toolMetaCmd),
+                ]
+            case .absent:
+                return nil
+            }
+            let tel = ConversationDBStepDecoder.decode(rows: dbRows, lastObservedActivityAt: now - 5)
+            let res = SessionLogic.resolveLiveSessionDetail(
+                swarmWorkerBusy: swarmBusy, rawStatus: rawStatus, notFullyIdle: notFullyIdle,
+                transcriptSummary: nil, transcriptFileMtime: nil, dbTelemetry: tel, now: now
+            )
+            return SessionInfo(
+                pid: 42, sessionId: "S1", cwd: "/ws", status: res.status, waitingFor: res.waitingFor,
+                waitingToolName: res.waitingToolName, hasError: res.hasError, faultReason: res.faultReason
+            )
+        }
+
+        struct MonitorProbeState: Equatable {
+            var doneState = DoneUnseenState()
+            var lastSession: SessionInfo? = nil
+            var lastFeed: LiveFeed = .absent
+        }
+        struct Key: Hashable {
+            let prevStatus: SessionStatus?
+            let hasDoneUnseen: Bool
+            let curStatus: SessionStatus?
+            let curHasError: Bool
+            let curTool: String?
+        }
+        enum Ev {
+            case feed(LiveFeed)
+            case markSeen
+            case reset
+        }
+        var allEvents: [(String, Ev)] = LiveFeed.allCases.map { ("feed(\($0))", .feed($0)) }
+        allEvents.append(("markSeen", .markSeen))
+        allEvents.append(("reset", .reset))
+
+        let report = FiniteStateModelChecker.explore(
+            initialStates: [MonitorProbeState()],
+            key: { s in
+                Key(
+                    prevStatus: s.doneState.prevStatuses["S1"],
+                    hasDoneUnseen: s.doneState.ids.contains("S1"),
+                    curStatus: s.lastSession?.status,
+                    curHasError: s.lastSession?.hasError ?? false,
+                    curTool: s.lastSession?.waitingToolName
+                )
+            },
+            eventsFor: { _ in allEvents },
+            step: { state, ev -> [String] in
+                switch ev {
+                case .feed(let f):
+                    state.lastFeed = f
+                    let sess = buildResolution(f)
+                    state.lastSession = sess
+                    state.doneState.step(sessions: sess.map { [$0] } ?? [], now: now)
+                case .markSeen:
+                    _ = state.doneState.markSeen("S1")
+                case .reset:
+                    state.doneState.reset()
+                    state.lastSession = nil
+                    state.lastFeed = .absent
+                }
+                return []
+            },
+            stateInvariant: { (s: MonitorProbeState) -> String? in
+                let inDone = s.doneState.ids.contains("S1")
+                // 1. Faulted session NEVER appears in doneUnseenIds
+                if s.lastSession?.hasError == true && inDone {
+                    return "faulted session present in doneUnseenIds"
+                }
+                // 2. Waiting or busy session NEVER appears in doneUnseenIds
+                if let st = s.lastSession?.status {
+                    if (st == .waiting || st == .busy) && inDone {
+                        return "busy/waiting session present in doneUnseenIds"
+                    }
+                }
+                // 3. anyUnseen strictly agrees with !ids.isEmpty
+                if s.doneState.anyUnseen != !s.doneState.ids.isEmpty {
+                    return "anyUnseen diverged from ids"
+                }
+                return nil
+            },
+            transitionInvariant: { before, ev, after, _ in
+                if case .feed(let f) = ev {
+                    switch f {
+                    case .waitCmdWhileSwarmBusy, .waitCmdOverErrorMsg:
+                        guard let s = after.lastSession, s.status == .waiting,
+                              s.waitingToolName == "run_command", s.waitReason == .needsConfirmation,
+                              !s.hasError, !after.doneState.ids.contains("S1") else {
+                            return "status=9 run_command gate did not win strict precedence on \(f)"
+                        }
+                    case .waitAskWhileRunning:
+                        guard let s = after.lastSession, s.status == .waiting,
+                              s.waitingToolName == "ask_question", s.waitReason == .needsInput,
+                              !s.hasError, !after.doneState.ids.contains("S1") else {
+                            return "status=9 ask_question gate did not classify as .needsInput"
+                        }
+                    case .errorMsgStep17Status3, .errorStatus7, .invalidStatus4:
+                        guard let s = after.lastSession, s.status == .idle, s.hasError,
+                              !after.doneState.ids.contains("S1") else {
+                            return "fault \(f) failed to set hasError or leaked false doneUnseen"
+                        }
+                    case .cleanIdle:
+                        let wasActive = before.doneState.prevStatuses["S1"] == .busy || before.doneState.prevStatuses["S1"] == .waiting
+                        if wasActive && !after.doneState.ids.contains("S1") {
+                            return "clean completion from \(String(describing: before.doneState.prevStatuses["S1"])) missed doneUnseen"
+                        }
+                    case .busyGenerating, .absent:
+                        break
+                    }
+                }
+                return nil
+            },
+            isRecoverableTarget: { $0.lastSession == nil && !$0.doneState.anyUnseen }
+        )
+
+        #expect(!report.truncated)
+        #expect(report.reachableStates == 7) // exact 7-state topology: faulted+doneUnseen is unreachable
+        #expect(report.violations.isEmpty, Comment(rawValue: report.violationSummary))
+        #expect(report.unrecoverableStates == 0)
+    }
+
+    // -------------------------------------------------------------------------
+    // Domain 12b: CacheThermalMachine exhaustive BFS (180s & 300s monotonicity + recoverability)
+    // -------------------------------------------------------------------------
+    @Test("Domain 12b — CacheThermalMachine exhaustive BFS proves 180s/300s monotonic transitions, turn reset & extreme-date totality")
+    func proveCacheThermalMachine() {
+        let base = Date(timeIntervalSince1970: 1_700_000_000)
+        // Representative time offsets tightly bracketing 180s cooling and 300s cold boundaries
+        let offsets = [0, 60, 179, 180, 181, 240, 299, 300, 301, 600]
+
+        struct ThermalState: Equatable, Hashable {
+            var isLive: Bool
+            var hasLargeContext: Bool // >= 32K vs < 32K
+            var elapsedIdx: Int?      // nil => no planner turn yet; index into `offsets`
+        }
+        func evalPhase(_ s: ThermalState) -> CacheThermalPhase {
+            let used = s.hasLargeContext ? 64_000 : 16_000
+            let lastTurn = s.elapsedIdx.map { base.addingTimeInterval(Double(-offsets[$0])) }
+            return CacheThermalMachine.evaluate(usedTokens: used, lastPlannerTurnAt: lastTurn, now: base, isLive: s.isLive)
+        }
+        enum Ev {
+            case tickNext
+            case newPlannerTurn
+            case growContext
+            case shrinkContext
+            case goOffline
+            case goOnline
+        }
+        func phaseRank(_ p: CacheThermalPhase) -> Int {
+            switch p {
+            case .inactive: return 0
+            case .hot: return 1
+            case .cooling: return 2
+            case .cold: return 3
+            }
+        }
+
+        let events: [(String, Ev)] = [
+            ("tickNext", .tickNext),
+            ("newTurn", .newPlannerTurn),
+            ("growCtx", .growContext),
+            ("shrinkCtx", .shrinkContext),
+            ("offline", .goOffline),
+            ("online", .goOnline),
+        ]
+
+        let report = FiniteStateModelChecker.explore(
+            initialStates: [ThermalState(isLive: true, hasLargeContext: true, elapsedIdx: nil)],
+            key: { $0 },
+            eventsFor: { _ in events },
+            step: { (s: inout ThermalState, ev: Ev) -> [CacheThermalPhase] in
+                switch ev {
+                case .tickNext:
+                    if let idx = s.elapsedIdx, idx + 1 < offsets.count { s.elapsedIdx = idx + 1 }
+                case .newPlannerTurn:
+                    s.elapsedIdx = 0
+                case .growContext:
+                    s.hasLargeContext = true
+                case .shrinkContext:
+                    s.hasLargeContext = false
+                case .goOffline:
+                    s.isLive = false
+                case .goOnline:
+                    s.isLive = true
+                }
+                return [evalPhase(s)]
+            },
+            stateInvariant: { (s: ThermalState) -> String? in
+                let p = evalPhase(s)
+                guard s.isLive, s.hasLargeContext, let idx = s.elapsedIdx else {
+                    if p != .inactive || p.badgeText != nil {
+                        return "expected .inactive when !live or <32K or no turn, got \(p)"
+                    }
+                    return nil
+                }
+                let el = offsets[idx]
+                if el < CacheThermalMachine.coolingThresholdSeconds {
+                    guard case .hot(let rem) = p, rem == 300 - el, (121...300).contains(rem), p.badgeText == nil else {
+                        return "el=\(el) expected .hot(\(300 - el)), got \(p)"
+                    }
+                } else if el < CacheThermalMachine.ttlSeconds {
+                    guard case .cooling(let rem) = p, rem == 300 - el, (1...120).contains(rem),
+                          let b = p.badgeText, b.hasPrefix("TTL ") else {
+                        return "el=\(el) expected .cooling(\(300 - el)), got \(p)"
+                    }
+                } else {
+                    guard case .cold(let idle) = p, idle == el, idle >= 300, p.badgeText == "COLD" else {
+                        return "el=\(el) expected .cold(\(el)), got \(p)"
+                    }
+                }
+                return nil
+            },
+            transitionInvariant: { (before: ThermalState, ev: Ev, after: ThermalState, _: [CacheThermalPhase]) -> String? in
+                if case .tickNext = ev, before.isLive, before.hasLargeContext,
+                   let bi = before.elapsedIdx, let ai = after.elapsedIdx, ai > bi {
+                    let bp = evalPhase(before), ap = evalPhase(after)
+                    if phaseRank(ap) < phaseRank(bp) {
+                        return "thermal phase regressed on clock advance: \(bp) -> \(ap)"
+                    }
+                    switch (bp, ap) {
+                    case (.hot(let r1), .hot(let r2)), (.hot(let r1), .cooling(let r2)), (.cooling(let r1), .cooling(let r2)):
+                        if r2 >= r1 { return "remainingTTL did not strictly decrease: \(r1) -> \(r2)" }
+                    case (.cold(let i1), .cold(let i2)):
+                        if i2 <= i1 { return "cold idleSeconds did not strictly increase: \(i1) -> \(i2)" }
+                    default:
+                        break
+                    }
+                }
+                if case .newPlannerTurn = ev, after.isLive, after.hasLargeContext {
+                    let ap = evalPhase(after)
+                    if ap != .hot(remainingTTL: 300) {
+                        return "newPlannerTurn did not reset to .hot(300): \(ap)"
+                    }
+                }
+                return nil
+            },
+            isRecoverableTarget: { s in
+                let p = evalPhase(s)
+                return p == .hot(remainingTTL: 300) || p == .inactive
+            }
+        )
+
+        #expect(!report.truncated)
+        #expect(report.reachableStates == 44) // 2 live × 2 ctx × (nil + 10 offsets)
+        #expect(report.violations.isEmpty, Comment(rawValue: report.violationSummary))
+        #expect(report.unrecoverableStates == 0)
+
+        // Totality & non-trapping boundary proof on extreme adversarial timestamps & tokens
+        let futureTurn = base.addingTimeInterval(120)
+        #expect(CacheThermalMachine.evaluate(usedTokens: 50_000, lastPlannerTurnAt: futureTurn, now: base) == .hot(remainingTTL: 300))
+        let hugeNow = Date(timeIntervalSince1970: 1e20)
+        if case .cold(let idle) = CacheThermalMachine.evaluate(usedTokens: Int.max, lastPlannerTurnAt: base, now: hugeNow) {
+            #expect(idle >= 300)
+        } else {
+            Issue.record("expected .cold for extreme future date")
+        }
+        #expect(CacheThermalMachine.evaluate(usedTokens: 31_999, lastPlannerTurnAt: base, now: base.addingTimeInterval(200)) == .inactive)
+        #expect(CacheThermalMachine.evaluate(usedTokens: Int.min, lastPlannerTurnAt: base, now: base.addingTimeInterval(200)) == .inactive)
+    }
+
+    // -------------------------------------------------------------------------
+    // Domain 12c: QuotaBurnProjector exhaustive BFS (reset-boundary purge + Swarm burst detection)
+    // -------------------------------------------------------------------------
+    @Test("Domain 12c — QuotaBurnProjector exhaustive BFS proves reset-boundary purge, ring bound, spam dedup & Swarm burst ETA")
+    func proveQuotaBurnProjector() {
+        let t0 = Date(timeIntervalSince1970: 1_700_000_000)
+        let r0 = t0.addingTimeInterval(5 * 3600)
+        let r1 = t0.addingTimeInterval(10 * 3600)
+
+        // Small abstract state capturing ring-buffer behavior across two reset epochs
+        struct ProjModel: Equatable {
+            var projector = QuotaBurnProjector()
+            var clockStep = 0 // monotone clock bucket in minutes: 0, 10, 20, 30, 310 (post-reset), 315
+        }
+        let stepSeconds: [TimeInterval] = [0, 600, 1200, 1800, 5 * 3600 + 60, 5 * 3600 + 360]
+
+        struct SampleKey: Hashable {
+            let dtBucket: Int
+            let remInt: Int
+            let resetCode: Int // 0 nil, 1 r0, 2 r1
+        }
+        struct Key: Hashable {
+            let clockStep: Int
+            let samples: [SampleKey]
+        }
+        func encodeSamples(_ xs: [QuotaBurnSample]) -> [SampleKey] {
+            xs.map { s in
+                let rc: Int
+                if s.resetsAt == nil { rc = 0 }
+                else if abs(s.resetsAt!.timeIntervalSince(r0)) < 1 { rc = 1 }
+                else { rc = 2 }
+                return SampleKey(
+                    dtBucket: Int(s.timestamp.timeIntervalSince(t0)),
+                    remInt: Int(s.remainingPercent.rounded()),
+                    resetCode: rc
+                )
+            }
+        }
+
+        enum Ev {
+            case record(rem: Double, resetIdx: Int, advance: Bool)
+            case spamSame5s
+            case resetAll
+        }
+
+        let report = FiniteStateModelChecker.explore(
+            initialStates: [ProjModel()],
+            key: { Key(clockStep: $0.clockStep, samples: encodeSamples($0.projector.samples(for: QuotaBurnProjector.gemini5hKey))) },
+            eventsFor: { s in
+                var evs: [(String, Ev)] = [("resetAll", .resetAll), ("spam5s", .spamSame5s)]
+                let curResetIdx = s.clockStep >= 4 ? 2 : 1
+                if s.clockStep + 1 < stepSeconds.count {
+                    let nextStep = s.clockStep + 1
+                    let nextReset = nextStep >= 4 ? 2 : 1
+                    for rem in [100.0, 60.0, 20.0] {
+                        evs.append(("rec(\(Int(rem)),r\(nextReset),adv)", .record(rem: rem, resetIdx: nextReset, advance: true)))
+                    }
+                    // Explicit jump-up / reset-shift transition without waiting for clock step 4
+                    evs.append(("rec(100,r2,adv)", .record(rem: 100.0, resetIdx: 2, advance: true)))
+                    evs.append(("rec(100,nil,adv)", .record(rem: 100.0, resetIdx: 0, advance: true)))
+                }
+                // Same-step reset shift or jump up
+                evs.append(("rec(100,r\(curResetIdx),stay)", .record(rem: 100.0, resetIdx: curResetIdx, advance: false)))
+                return evs
+            },
+            step: { s, ev -> [Int] in
+                let k = QuotaBurnProjector.gemini5hKey
+                switch ev {
+                case .resetAll:
+                    s.projector.reset()
+                    s.clockStep = 0
+                case .spamSame5s:
+                    guard let last = s.projector.samples(for: k).last else { return [0] }
+                    s.projector.record(trackKey: k, remainingPercent: last.remainingPercent, resetsAt: last.resetsAt, at: last.timestamp.addingTimeInterval(5.0))
+                case .record(let rem, let rIdx, let adv):
+                    if adv && s.clockStep + 1 < stepSeconds.count { s.clockStep += 1 }
+                    let ts = t0.addingTimeInterval(stepSeconds[s.clockStep])
+                    let rst: Date? = rIdx == 0 ? nil : (rIdx == 1 ? r0 : r1)
+                    s.projector.record(trackKey: k, remainingPercent: rem, resetsAt: rst, at: ts)
+                }
+                return []
+            },
+            stateInvariant: { s in
+                let k = QuotaBurnProjector.gemini5hKey
+                let buf = s.projector.samples(for: k)
+                if buf.count > QuotaBurnProjector.maxSamplesPerTrack {
+                    return "ring buffer overflow: \(buf.count)"
+                }
+                if s.projector.tracks.count > QuotaBurnProjector.maxTracks {
+                    return "tracks overflow: \(s.projector.tracks.count)"
+                }
+                // Samples must be strictly non-decreasing in timestamp and within a single reset epoch
+                if buf.count > 1 {
+                    for i in 1..<buf.count {
+                        if buf[i].timestamp < buf[i - 1].timestamp {
+                            return "non-monotonic sample timestamps"
+                        }
+                        if buf[i].remainingPercent - buf[i - 1].remainingPercent > QuotaBurnProjector.remainingIncreaseResetThreshold {
+                            return "unpurged remainingPercent jump inside buffer"
+                        }
+                        if let pr = buf[i - 1].resetsAt, let nr = buf[i].resetsAt,
+                           nr.timeIntervalSince(pr) > QuotaBurnProjector.resetShiftThresholdSeconds {
+                            return "unpurged resetsAt forward shift inside buffer"
+                        }
+                    }
+                }
+                if let p = s.projector.projection(for: k) {
+                    if !p.burnPctPerHour.isFinite || p.burnPctPerHour < 0 {
+                        return "invalid burnPctPerHour \(p.burnPctPerHour)"
+                    }
+                    if let secs = p.secondsToExhaustion, (!secs.isFinite || secs <= 0) {
+                        return "invalid secondsToExhaustion \(secs)"
+                    }
+                    if p.willExhaustBeforeReset {
+                        guard let eta = p.projectedExhaustionAt, let rst = buf.last?.resetsAt, eta < rst else {
+                            return "willExhaustBeforeReset==true without eta < resetsAt"
+                        }
+                    }
+                }
+                return nil
+            },
+            transitionInvariant: { before, ev, after, _ in
+                let k = QuotaBurnProjector.gemini5hKey
+                let bBuf = before.projector.samples(for: k)
+                let aBuf = after.projector.samples(for: k)
+                if case .spamSame5s = ev, !bBuf.isEmpty {
+                    if aBuf != bBuf {
+                        return "spam-refresh within <15s mutated ring buffer"
+                    }
+                }
+                if case .record(let rem, let rIdx, let adv) = ev, let prev = bBuf.last {
+                    let nextStep = adv ? min(before.clockStep + 1, stepSeconds.count - 1) : before.clockStep
+                    let ts = t0.addingTimeInterval(stepSeconds[nextStep])
+                    if ts >= prev.timestamp {
+                        let rst: Date? = rIdx == 0 ? nil : (rIdx == 1 ? r0 : r1)
+                        let resetShifted = prev.resetsAt.flatMap { pr in rst.map { $0.timeIntervalSince(pr) > 60.0 } } ?? false
+                        let jumpedUp = (rem - prev.remainingPercent) > 1.5
+                        let expiredToNil = (prev.resetsAt.map { ts >= $0 } == true) && rst == nil
+                        if resetShifted || jumpedUp || expiredToNil {
+                            if aBuf.count != 1 {
+                                return "reset boundary did not purge pre-reset samples (count=\(aBuf.count))"
+                            }
+                            if after.projector.projection(for: k) != nil {
+                                return "false projection immediately after reset boundary purge"
+                            }
+                        }
+                    }
+                }
+                return nil
+            },
+            isRecoverableTarget: { $0.projector.samples(for: QuotaBurnProjector.gemini5hKey).isEmpty },
+            maxStates: 20_000
+        )
+
+        #expect(!report.truncated)
+        #expect(report.reachableStates >= 40)
+        #expect(report.violations.isEmpty, Comment(rawValue: report.violationSummary))
+        #expect(report.unrecoverableStates == 0)
+
+        // Exact Swarm Burst Theorem: idle 3.5h (70% elapsed) then 40% burned in 20m (used=40% < elapsed=76.7%).
+        // Cumulative QuotaPaceLogic says negative delta (safe!), while QuotaBurnProjector proves exhaustion 60m before reset!
+        var burstProj = QuotaBurnProjector()
+        let burstStart = t0.addingTimeInterval(3.5 * 3600)
+        let burstNow = burstStart.addingTimeInterval(20 * 60)
+        burstProj.record(trackKey: QuotaBurnProjector.gemini5hKey, remainingPercent: 100, resetsAt: r0, at: t0)
+        burstProj.record(trackKey: QuotaBurnProjector.gemini5hKey, remainingPercent: 100, resetsAt: r0, at: burstStart)
+        burstProj.record(trackKey: QuotaBurnProjector.gemini5hKey, remainingPercent: 60, resetsAt: r0, at: burstNow)
+        let cumPace = QuotaPaceLogic.compute(usedPercent: 40, resetAt: r0, windowDurationSeconds: QuotaPaceLogic.fiveHourWindowSeconds, now: burstNow)
+        #expect(cumPace != nil && cumPace!.paceDeltaPercent < 0 && !cumPace!.isOverPaceWarning)
+        let burstEta = burstProj.projection(for: QuotaBurnProjector.gemini5hKey, now: burstNow)
+        #expect(burstEta != nil)
+        #expect(burstEta!.willExhaustBeforeReset)
+        #expect(abs(burstEta!.burnPctPerHour - 120.0) < 1e-6)
+        #expect(abs((burstEta!.secondsToExhaustion ?? 0) - 1800.0) < 1e-6)
+        // Immediately after reset at 5h+1m: remaining jumps to 100% and resetsAt shifts -> pre-reset slope MUST vanish!
+        burstProj.record(trackKey: QuotaBurnProjector.gemini5hKey, remainingPercent: 100, resetsAt: r1, at: r0.addingTimeInterval(60))
+        #expect(burstProj.samples(for: QuotaBurnProjector.gemini5hKey).count == 1)
+        #expect(burstProj.projection(for: QuotaBurnProjector.gemini5hKey, now: r0.addingTimeInterval(60)) == nil)
+    }
+
+    // -------------------------------------------------------------------------
+    // Domain 12d: NotchLiveWingMachine + NotchLiveTelemetryWingResolver strict 5-tier priority BFS
+    // -------------------------------------------------------------------------
+    @Test("Domain 12d — NotchLiveTelemetryWingResolver + NotchLiveWingMachine exhaustive BFS proves strict priority total order")
+    func proveNotchLiveWingTelemetryPriorityOrder() {
+        let t0 = Date(timeIntervalSince1970: 1_700_000_000)
+        let t2 = t0.addingTimeInterval(6.0)
+
+        enum TPSMode: Int, CaseIterable {
+            case idle
+            case streaming
+            case prefillThinking
+            case streamingAndThinking
+            var snapshot: LiveTPSSnapshot {
+                switch self {
+                case .idle:
+                    return .idle
+                case .streaming:
+                    return LiveTPSSnapshot(currentTPS: 84.0, peakTPS: 100.0, perSessionTPS: ["A": 84.0], sparkline: [84.0], isWorking: true, shouldShowInNotch: true, shouldShowInMenuBar: true, activeGeneratingCount: 1, thinkingSessionCount: 0)
+                case .prefillThinking:
+                    return LiveTPSSnapshot(currentTPS: 0.0, peakTPS: 0.0, perSessionTPS: [:], sparkline: [], isWorking: true, shouldShowInNotch: false, shouldShowInMenuBar: false, activeGeneratingCount: 2, thinkingSessionCount: 2)
+                case .streamingAndThinking:
+                    return LiveTPSSnapshot(currentTPS: 62.0, peakTPS: 62.0, perSessionTPS: ["A": 62.0], sparkline: [62.0], isWorking: true, shouldShowInNotch: true, shouldShowInMenuBar: true, activeGeneratingCount: 2, thinkingSessionCount: 1)
+                }
+            }
+        }
+
+        struct ProductState: Equatable {
+            var wing = NotchLiveWingState()
+            var waitingTool: String? = nil
+            var tpsMode: TPSMode = .idle
+            var resolved: NotchCompactRightMode {
+                NotchLiveTelemetryWingResolver.resolve(activeWing: wing.activeWing, waitingToolName: waitingTool, liveTPS: tpsMode.snapshot)
+            }
+        }
+        struct Key: Hashable {
+            let wingCode: Int
+            let hasExpiry: Bool
+            let tool: String?
+            let tpsMode: TPSMode
+            let announced: Set<String>
+            let dismissed: Set<String>
+        }
+        func wingCode(_ w: NotchWingKind?) -> Int {
+            switch w {
+            case nil: return 0
+            case .waiting(let id, _, _, let nc): return id == "A" ? (nc ? 2 : 1) : 3
+            case .done(let id, _, _): return id == "A" ? 4 : 5
+            }
+        }
+
+        enum Ev {
+            case sessions(waitTool: String?, doneA: Bool, atT2: Bool)
+            case setTPS(TPSMode)
+            case dismissA
+            case timerT2
+        }
+        let events: [(String, Ev)] = [
+            ("sess(none,F,t0)", .sessions(waitTool: nil, doneA: false, atT2: false)),
+            ("sess(cmd,F,t0)", .sessions(waitTool: "run_command", doneA: false, atT2: false)),
+            ("sess(longTool,T,t0)", .sessions(waitTool: "very_long_custom_tool_name", doneA: true, atT2: false)),
+            ("sess(none,T,t0)", .sessions(waitTool: nil, doneA: true, atT2: false)),
+            ("sess(none,T,t2)", .sessions(waitTool: nil, doneA: true, atT2: true)),
+            ("tps(idle)", .setTPS(.idle)),
+            ("tps(stream)", .setTPS(.streaming)),
+            ("tps(think)", .setTPS(.prefillThinking)),
+            ("tps(both)", .setTPS(.streamingAndThinking)),
+            ("dismiss(A)", .dismissA),
+            ("timer(t2)", .timerT2),
+        ]
+
+        func checkProductInvariant(_ s: ProductState) -> String? {
+            let mode = s.resolved
+            let tps = s.tpsMode.snapshot
+            // Strict 5-tier total priority order: .waiting > .streaming > .thinking > .done > .fallbackValue
+            if case .waiting = s.wing.activeWing {
+                guard case .waiting(_, _, _, _, let tag) = mode else {
+                    return "waiting wing preempted by \(mode)"
+                }
+                if let t = tag, t.count > 10 {
+                    return "waiting toolTag exceeded 10 chars: \(t)"
+                }
+                if mode.leftWorkspace == nil { return "waiting mode missing leftWorkspace" }
+            } else if tps.shouldShowInNotch {
+                guard case .streaming = mode else {
+                    return "streaming TPS preempted by \(mode)"
+                }
+                if mode.leftWorkspace != nil { return "streaming mode leaked leftWorkspace" }
+            } else if tps.isPrefillThinking {
+                guard case .thinking(let cnt) = mode, cnt >= 1 else {
+                    return "prefill thinking preempted by \(mode)"
+                }
+                if mode.leftWorkspace != nil { return "thinking mode leaked leftWorkspace" }
+            } else if case .done = s.wing.activeWing {
+                guard case .done = mode else {
+                    return "done wing preempted by \(mode)"
+                }
+                if mode.leftWorkspace == nil { return "done mode missing leftWorkspace" }
+            } else {
+                if mode != .fallbackValue {
+                    return "idle state did not resolve to .fallbackValue: \(mode)"
+                }
+                if mode.leftWorkspace != nil { return "fallbackValue leaked leftWorkspace" }
+            }
+            return nil
+        }
+
+        let report = FiniteStateModelChecker.explore(
+            initialStates: [ProductState()],
+            key: { (s: ProductState) -> Key in
+                Key(
+                    wingCode: wingCode(s.wing.activeWing),
+                    hasExpiry: s.wing.doneBannerExpiresAt != nil,
+                    tool: s.waitingTool,
+                    tpsMode: s.tpsMode,
+                    announced: s.wing.announcedDoneIds,
+                    dismissed: s.wing.dismissedWaitingIds
+                )
+            },
+            eventsFor: { _ in events },
+            step: { (s: inout ProductState, ev: Ev) -> [NotchCompactRightMode] in
+                switch ev {
+                case .sessions(let tool, let doneA, let atT2):
+                    let now = atT2 ? t2 : t0
+                    var snaps: [NotchWingSessionSnapshot] = []
+                    if tool != nil {
+                        snaps.append(NotchWingSessionSnapshot(sessionId: "A", workspace: "ws", surface: "cli", isWaiting: true, needsConfirm: true, isDoneUnseen: false))
+                    } else if doneA {
+                        snaps.append(NotchWingSessionSnapshot(sessionId: "A", workspace: "ws", surface: "cli", isWaiting: false, needsConfirm: false, isDoneUnseen: true))
+                    }
+                    _ = NotchLiveWingMachine.reduce(&s.wing, event: .sessionsUpdated(snaps, now: now))
+                    if case .waiting = s.wing.activeWing { s.waitingTool = tool } else { s.waitingTool = nil }
+                case .setTPS(let m):
+                    s.tpsMode = m
+                case .dismissA:
+                    _ = NotchLiveWingMachine.reduce(&s.wing, event: .dismissed(sessionId: "A"))
+                    if s.wing.activeWing == nil { s.waitingTool = nil }
+                case .timerT2:
+                    _ = NotchLiveWingMachine.reduce(&s.wing, event: .doneTimerFired(now: t2))
+                }
+                return [s.resolved]
+            },
+            stateInvariant: checkProductInvariant,
+            isRecoverableTarget: { $0.resolved == .fallbackValue && $0.wing.activeWing == nil && $0.wing.dismissedWaitingIds.isEmpty }
+        )
+
+        #expect(!report.truncated)
+        #expect(report.reachableStates >= 20)
+        #expect(report.violations.isEmpty, Comment(rawValue: report.violationSummary))
+        #expect(report.unrecoverableStates == 0)
+    }
 }
 
 // MARK: - Suite 2: Algorithmic, Calendar, Numerical & Parser Formal Proofs
