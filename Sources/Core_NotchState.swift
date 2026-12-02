@@ -1,266 +1,129 @@
 import Foundation
 
-// MARK: - Notch Hover, Fullscreen Edge-Reveal & Modal-Lock State Machine — pure core
-//
-// Explicit deterministic reducer governing per-display notch transitions so AppKit's
-// NSEvent mouse coordinates, GCD timers, fullscreen Space changes, and modal popups
-// cannot wedge the panel open or drift out of sync.
-//
-// Foundation-only (part of AGYCore); no AppKit/SwiftUI/CoreGraphics/Combine.
-
+// Notch hover, fullscreen edge-reveal, modal-lock, split geometry & multi-display coordinator.
 public enum NotchTiming {
     public static let openDwell: TimeInterval = 0.18
     public static let closeGrace: TimeInterval = 0.12
     public static let rebuildDebounce: TimeInterval = 0.30
-    /// Delay after closing before shrinking `NotchPanel` from `.expanded` back to `.compact`,
-    /// aligned with `NotchAnimations.close` so the collapse spring never clips mid-flight.
     public static let panelShrinkDelay: TimeInterval = 0.42
 }
 
-public enum NotchPanelBackingMode: Equatable, Sendable {
-    case compact
-    case expanded
-}
-
-public enum NotchModalLock: Hashable, Sendable {
-    case languageMenu
-    case optionsMenu
-    case clearArchiveAlert
-    case custom(String)
-}
-
-public enum NotchPhase: Equatable, Sendable {
-    case hidden
-    case closedPill
-    case openingDwell
-    case open
-    case closingGrace
-}
+public enum NotchPanelBackingMode: Equatable, Sendable { case compact, expanded }
+public enum NotchModalLock: Hashable, Sendable { case languageMenu, optionsMenu, clearArchiveAlert, custom(String) }
+public enum NotchPhase: Equatable, Sendable { case hidden, closedPill, openingDwell, open, closingGrace }
 
 public struct NotchPointerSample: Equatable, Sendable {
-    public let onScreen: Bool
-    public let inHoverBand: Bool
-    public let inContentRect: Bool
-    public let inRevealEdge: Bool
-    public let inRevealBand: Bool
-    /// True when the pointer is over a visible closed-state Live Wing action pill.
-    public let inClickableWing: Bool
+    public let onScreen, inHoverBand, inContentRect, inRevealEdge, inRevealBand, inClickableWing: Bool
+    public static let outside = NotchPointerSample(onScreen: false, inHoverBand: false, inContentRect: false, inRevealEdge: false, inRevealBand: false, inClickableWing: false)
 
-    public static let outside = NotchPointerSample(
-        onScreen: false,
-        inHoverBand: false,
-        inContentRect: false,
-        inRevealEdge: false,
-        inRevealBand: false,
-        inClickableWing: false
-    )
-
-    public init(
-        onScreen: Bool,
-        inHoverBand: Bool,
-        inContentRect: Bool,
-        inRevealEdge: Bool,
-        inRevealBand: Bool,
-        inClickableWing: Bool = false
-    ) {
-        self.onScreen = onScreen
-        self.inHoverBand = inHoverBand
-        self.inContentRect = inContentRect
-        self.inRevealEdge = inRevealEdge
-        self.inRevealBand = inRevealBand
-        self.inClickableWing = inClickableWing
+    public init(onScreen: Bool, inHoverBand: Bool, inContentRect: Bool, inRevealEdge: Bool, inRevealBand: Bool, inClickableWing: Bool = false) {
+        (self.onScreen, self.inHoverBand, self.inContentRect, self.inRevealEdge, self.inRevealBand, self.inClickableWing) =
+            (onScreen, inHoverBand, inContentRect, inRevealEdge, inRevealBand, inClickableWing)
     }
 }
 
 public struct NotchState: Equatable, Sendable {
     public var phase: NotchPhase
-    public var isFullscreen: Bool
-    public var revealArmed: Bool
+    public var isFullscreen, revealArmed, awaitingPointerEntry: Bool
     public var modalLocks: Set<NotchModalLock>
-    /// True after an explicit reveal (`⌥⇧A` / reopen) until the pointer enters `contentRect`
-    /// or the notch leaves `.open` / is dismissed. Prevents outside `.pointerMoved` events from
-    /// immediately entering `.closingGrace` while the user moves the cursor toward the notch.
-    public var awaitingPointerEntry: Bool
-    /// Last pointer sample dispatched while this state's phase/fullscreen/reveal/locks were unchanged.
-    /// Automatically invalidated on every non-pointer state transition or geometry change so
-    /// explicit reveals (`⌥⇧A`) and Space switches NEVER swallow subsequent mouse moves.
     public var lastPointerSample: NotchPointerSample?
+    public var isOpen: Bool { phase == .open || phase == .closingGrace }
+    public var isPinnedOpen: Bool { !modalLocks.isEmpty }
+    public var hoverCanOpen: Bool { !isFullscreen || revealArmed }
 
     public init(
-        phase: NotchPhase = .closedPill,
-        isFullscreen: Bool = false,
-        revealArmed: Bool = false,
-        modalLocks: Set<NotchModalLock> = [],
-        awaitingPointerEntry: Bool = false,
-        lastPointerSample: NotchPointerSample? = nil
+        phase: NotchPhase = .closedPill, isFullscreen: Bool = false, revealArmed: Bool = false,
+        modalLocks: Set<NotchModalLock> = [], awaitingPointerEntry: Bool = false, lastPointerSample: NotchPointerSample? = nil
     ) {
-        self.phase = phase
-        self.isFullscreen = isFullscreen
-        self.revealArmed = revealArmed
-        self.modalLocks = modalLocks
-        self.awaitingPointerEntry = awaitingPointerEntry
-        self.lastPointerSample = lastPointerSample
+        (self.phase, self.isFullscreen, self.revealArmed, self.modalLocks, self.awaitingPointerEntry, self.lastPointerSample) =
+            (phase, isFullscreen, revealArmed, modalLocks, awaitingPointerEntry, lastPointerSample)
     }
-
-    /// True while expanded (including closing grace hysteresis before panel collapses).
-    public var isOpen: Bool { phase == .open || phase == .closingGrace }
-
-    /// True while an NSMenu or NSAlert owns focus inside the notch panel.
-    public var isPinnedOpen: Bool { !modalLocks.isEmpty }
-
-    /// Fullscreen suppresses hover until the user pushes the cursor into the top 8pt edge.
-    public var hoverCanOpen: Bool { !isFullscreen || revealArmed }
 }
 
 public enum NotchEvent: Equatable, Sendable {
-    case pointerMoved(NotchPointerSample)
-    case openDwellFired(NotchPointerSample)
-    case closeGraceFired(NotchPointerSample)
-    case fullscreenChanged(Bool)
-    case modalLockAcquired(NotchModalLock)
-    case modalLockReleased(NotchModalLock, pointer: NotchPointerSample)
-    case explicitReveal
-    case explicitClose
-    case explicitToggle
-    case outsideClick
-    case escapePressed
-    /// Clears cached `lastPointerSample` when geometry or wing hit-rects change so
-    /// subsequent pointer updates are never dropped as duplicates.
-    case invalidatePointerSample
+    case pointerMoved(NotchPointerSample), openDwellFired(NotchPointerSample), closeGraceFired(NotchPointerSample)
+    case fullscreenChanged(Bool), modalLockAcquired(NotchModalLock), modalLockReleased(NotchModalLock, pointer: NotchPointerSample)
+    case explicitReveal, explicitClose, explicitToggle, outsideClick, escapePressed, invalidatePointerSample
 }
 
 public enum NotchEffect: Equatable, Sendable {
-    case scheduleOpenDwell
-    case cancelOpenDwell
-    case scheduleCloseGrace
-    case cancelCloseGrace
-    case setInteractive(Bool)
-    case focusPanel
-    case resignKeyIfNeeded
-    case syncSessionMonitor(active: Bool)
-    case refreshUsage
-    case applyPanelPresentation
+    case scheduleOpenDwell, cancelOpenDwell, scheduleCloseGrace, cancelCloseGrace
+    case setInteractive(Bool), focusPanel, resignKeyIfNeeded, syncSessionMonitor(active: Bool), refreshUsage, applyPanelPresentation
 }
 
 public struct NotchPanelPresentation: Equatable, Sendable {
-    public let visible: Bool
-    public let ignoresMouseEvents: Bool
-
-    public init(visible: Bool, ignoresMouseEvents: Bool) {
-        self.visible = visible
-        self.ignoresMouseEvents = ignoresMouseEvents
-    }
+    public let visible, ignoresMouseEvents: Bool
+    public init(visible: Bool, ignoresMouseEvents: Bool) { (self.visible, self.ignoresMouseEvents) = (visible, ignoresMouseEvents) }
 }
 
 public enum NotchMachine {
-
-    private static func restingClosedPhase(for state: NotchState) -> NotchPhase {
-        (state.isFullscreen && !state.revealArmed) ? .hidden : .closedPill
+    private static func restingClosedPhase(for s: NotchState) -> NotchPhase { (s.isFullscreen && !s.revealArmed) ? .hidden : .closedPill }
+    private static func closePanelEffects(_ s: inout NotchState) -> [NotchEffect] {
+        (s.phase, s.awaitingPointerEntry) = (restingClosedPhase(for: s), false)
+        return [.cancelOpenDwell, .cancelCloseGrace, .setInteractive(false), .resignKeyIfNeeded, .syncSessionMonitor(active: false), .applyPanelPresentation]
     }
 
     @discardableResult
     public static func reduce(_ state: inout NotchState, event: NotchEvent) -> [NotchEffect] {
         switch event {
-        case .pointerMoved(let sample):
-            if sample == state.lastPointerSample {
-                return []
-            }
-            state.lastPointerSample = sample
-            if !state.isFullscreen {
-                state.revealArmed = false
-            } else if sample.inRevealEdge {
-                state.revealArmed = true
-            } else if !state.isOpen && sample.onScreen && !sample.inRevealBand {
-                state.revealArmed = false
-            }
+        case .pointerMoved(let s):
+            if s == state.lastPointerSample { return [] }
+            state.lastPointerSample = s
+            if !state.isFullscreen { state.revealArmed = false }
+            else if s.inRevealEdge { state.revealArmed = true }
+            else if !state.isOpen && s.onScreen && !s.inRevealBand { state.revealArmed = false }
 
             var effects: [NotchEffect] = []
             if state.isOpen {
-                if sample.onScreen && sample.inContentRect {
-                    state.awaitingPointerEntry = false
-                }
-                if state.isPinnedOpen {
+                let inside = s.onScreen && s.inContentRect
+                if inside { state.awaitingPointerEntry = false }
+                if state.isPinnedOpen || inside {
                     if state.phase == .closingGrace {
                         state.phase = .open
                         effects.append(.cancelCloseGrace)
                     }
-                } else if !sample.onScreen || !sample.inContentRect {
-                    if state.phase == .open && state.awaitingPointerEntry {
-                        // Hold open after explicit reveal until pointer enters contentRect
-                        // or user dismisses explicitly (Esc, outside click, ⌥⇧A, Space switch).
-                    } else if state.phase != .closingGrace {
-                        state.phase = .closingGrace
-                        state.awaitingPointerEntry = false
-                        effects.append(.scheduleCloseGrace)
-                    }
-                } else if state.phase == .closingGrace {
-                    state.phase = .open
-                    effects.append(.cancelCloseGrace)
+                } else if !(state.phase == .open && state.awaitingPointerEntry) && state.phase != .closingGrace {
+                    (state.phase, state.awaitingPointerEntry) = (.closingGrace, false)
+                    effects.append(.scheduleCloseGrace)
                 }
             } else {
                 state.awaitingPointerEntry = false
-                if sample.onScreen && sample.inHoverBand && state.hoverCanOpen {
+                if s.onScreen && s.inHoverBand && state.hoverCanOpen {
                     if state.phase != .openingDwell {
                         state.phase = .openingDwell
                         effects.append(.scheduleOpenDwell)
                     }
                 } else {
-                    if state.phase == .openingDwell {
-                        effects.append(.cancelOpenDwell)
-                    }
+                    if state.phase == .openingDwell { effects.append(.cancelOpenDwell) }
                     state.phase = restingClosedPhase(for: state)
                 }
             }
-            effects.append(.applyPanelPresentation)
-            return effects
+            return effects + [.applyPanelPresentation]
 
-        case .openDwellFired(let sample):
+        case .openDwellFired(let s):
             guard state.phase == .openingDwell else { return [] }
-            state.lastPointerSample = nil
-            state.awaitingPointerEntry = false
-            guard sample.onScreen && sample.inHoverBand && state.hoverCanOpen else {
+            (state.lastPointerSample, state.awaitingPointerEntry) = (nil, false)
+            guard s.onScreen && s.inHoverBand && state.hoverCanOpen else {
                 state.phase = restingClosedPhase(for: state)
                 return [.applyPanelPresentation]
             }
             state.phase = .open
-            return [
-                .cancelOpenDwell,
-                .cancelCloseGrace,
-                .setInteractive(true),
-                .syncSessionMonitor(active: true),
-                .refreshUsage,
-                .applyPanelPresentation,
-            ]
+            return [.cancelOpenDwell, .cancelCloseGrace, .setInteractive(true), .syncSessionMonitor(active: true), .refreshUsage, .applyPanelPresentation]
 
-        case .closeGraceFired(let sample):
-            guard state.phase == .closingGrace || state.phase == .open else { return [] }
+        case .closeGraceFired(let s):
+            // Never let a stale grace timer close an explicitly revealed notch awaiting pointer entry.
+            guard state.phase == .closingGrace || (state.phase == .open && !state.awaitingPointerEntry) else { return [] }
             state.lastPointerSample = nil
-            if state.isPinnedOpen || (sample.onScreen && sample.inContentRect) {
+            if state.isPinnedOpen || (s.onScreen && s.inContentRect) {
                 state.phase = .open
-                if sample.onScreen && sample.inContentRect {
-                    state.awaitingPointerEntry = false
-                }
+                if s.onScreen && s.inContentRect { state.awaitingPointerEntry = false }
                 return [.cancelCloseGrace, .applyPanelPresentation]
             }
-            state.phase = restingClosedPhase(for: state)
-            state.awaitingPointerEntry = false
-            return [
-                .cancelOpenDwell,
-                .cancelCloseGrace,
-                .setInteractive(false),
-                .resignKeyIfNeeded,
-                .syncSessionMonitor(active: false),
-                .applyPanelPresentation,
-            ]
+            return closePanelEffects(&state)
 
         case .fullscreenChanged(let isFS):
-            let changed = state.isFullscreen != isFS
-            state.isFullscreen = isFS
-            state.lastPointerSample = nil
-            state.awaitingPointerEntry = false
-            if changed {
-                state.revealArmed = false
-            }
+            if state.isFullscreen != isFS { state.revealArmed = false }
+            (state.isFullscreen, state.lastPointerSample, state.awaitingPointerEntry) = (isFS, nil, false)
             var effects: [NotchEffect] = []
             if !state.isOpen {
                 if state.phase == .openingDwell && !state.hoverCanOpen {
@@ -270,40 +133,31 @@ public enum NotchMachine {
                     state.phase = restingClosedPhase(for: state)
                 }
             }
-            effects.append(.applyPanelPresentation)
-            return effects
+            return effects + [.applyPanelPresentation]
 
         case .modalLockAcquired(let lock):
             state.modalLocks.insert(lock)
             state.lastPointerSample = nil
-            var effects: [NotchEffect] = []
             if !state.isOpen {
                 let wasDwell = state.phase == .openingDwell
                 state.phase = .open
-                if wasDwell { effects.append(.cancelOpenDwell) }
-                effects.append(.cancelCloseGrace)
-                effects.append(.setInteractive(true))
-                effects.append(.syncSessionMonitor(active: true))
-                effects.append(.applyPanelPresentation)
-            } else if state.phase == .closingGrace {
-                state.phase = .open
-                effects.append(.cancelCloseGrace)
-                effects.append(.applyPanelPresentation)
-            } else {
-                effects.append(.cancelCloseGrace)
+                return (wasDwell ? [.cancelOpenDwell] : []) + [.cancelCloseGrace, .setInteractive(true), .syncSessionMonitor(active: true), .applyPanelPresentation]
             }
-            return effects
+            if state.phase == .closingGrace {
+                state.phase = .open
+                return [.cancelCloseGrace, .applyPanelPresentation]
+            }
+            return [.cancelCloseGrace]
 
-        case .modalLockReleased(let lock, let pointer):
+        case .modalLockReleased(let lock, let ptr):
             state.modalLocks.remove(lock)
             state.lastPointerSample = nil
             guard state.modalLocks.isEmpty, state.isOpen else { return [] }
-            if !pointer.onScreen || !pointer.inContentRect {
+            state.awaitingPointerEntry = false
+            if !ptr.onScreen || !ptr.inContentRect {
                 state.phase = .closingGrace
-                state.awaitingPointerEntry = false
                 return [.scheduleCloseGrace, .applyPanelPresentation]
             }
-            state.awaitingPointerEntry = false
             if state.phase == .closingGrace {
                 state.phase = .open
                 return [.cancelCloseGrace, .applyPanelPresentation]
@@ -311,36 +165,15 @@ public enum NotchMachine {
             return [.applyPanelPresentation]
 
         case .explicitReveal:
-            state.lastPointerSample = nil
-            state.awaitingPointerEntry = true
-            var effects: [NotchEffect] = [.cancelOpenDwell, .cancelCloseGrace]
-            if !state.isOpen {
-                state.phase = .open
-                effects.append(.setInteractive(true))
-                effects.append(.syncSessionMonitor(active: true))
-                effects.append(.refreshUsage)
-            } else {
-                state.phase = .open
-            }
-            effects.append(.applyPanelPresentation)
-            effects.append(.focusPanel)
-            return effects
+            (state.lastPointerSample, state.awaitingPointerEntry) = (nil, true)
+            let wasOpen = state.isOpen
+            state.phase = .open
+            return [.cancelOpenDwell, .cancelCloseGrace] + (wasOpen ? [] : [.setInteractive(true), .syncSessionMonitor(active: true), .refreshUsage]) + [.applyPanelPresentation, .focusPanel]
 
         case .explicitClose, .outsideClick, .escapePressed:
             guard !state.isPinnedOpen else { return [] }
-            state.awaitingPointerEntry = false
-            state.lastPointerSample = nil
-            if state.isOpen {
-                state.phase = restingClosedPhase(for: state)
-                return [
-                    .cancelOpenDwell,
-                    .cancelCloseGrace,
-                    .setInteractive(false),
-                    .resignKeyIfNeeded,
-                    .syncSessionMonitor(active: false),
-                    .applyPanelPresentation,
-                ]
-            }
+            (state.awaitingPointerEntry, state.lastPointerSample) = (false, nil)
+            if state.isOpen { return closePanelEffects(&state) }
             if state.phase == .openingDwell {
                 state.phase = restingClosedPhase(for: state)
                 return [.cancelOpenDwell, .applyPanelPresentation]
@@ -356,75 +189,29 @@ public enum NotchMachine {
         }
     }
 
-    public static func panelPresentation(
-        for state: NotchState,
-        pointer: NotchPointerSample
-    ) -> NotchPanelPresentation {
-        let visible = !state.isFullscreen
-            || state.isOpen
-            || (state.revealArmed && pointer.inRevealBand)
-        if !visible {
-            return NotchPanelPresentation(visible: false, ignoresMouseEvents: true)
-        }
-        if state.isOpen {
-            return NotchPanelPresentation(visible: true, ignoresMouseEvents: !pointer.inContentRect)
-        }
-        return NotchPanelPresentation(
-            visible: true,
-            ignoresMouseEvents: !(pointer.inHoverBand || pointer.inClickableWing)
-        )
+    public static func panelPresentation(for state: NotchState, pointer: NotchPointerSample) -> NotchPanelPresentation {
+        let visible = !state.isFullscreen || state.isOpen || (state.revealArmed && pointer.inRevealBand)
+        guard visible else { return NotchPanelPresentation(visible: false, ignoresMouseEvents: true) }
+        return NotchPanelPresentation(visible: true, ignoresMouseEvents: !(state.isOpen ? pointer.inContentRect : (pointer.inHoverBand || pointer.inClickableWing)))
     }
 }
 
-// MARK: - Split Closed / Open Notch Geometry State
-
-/// Separates closed-pill and expanded-popover content dimensions so closing the notch
-/// can NEVER feed the expanded 380x600pt rect into `closedWingRect` hit-testing.
-/// Also keeps `compactGapOffset` aligned with `NotchRootView`'s initial wing widths.
 public struct NotchGeometryState: Equatable, Sendable {
-    public var closedWidth: Double
-    public var closedHeight: Double
-    public var openWidth: Double
-    public var openHeight: Double
-    public var leftWingWidth: Double
-    public var rightWingWidth: Double
+    public var closedWidth, closedHeight, openWidth, openHeight, leftWingWidth, rightWingWidth: Double
+    public var compactGapOffset: Double { (rightWingWidth - leftWingWidth) / 2.0 }
 
-    public init(
-        closedWidth: Double = 0,
-        closedHeight: Double = 0,
-        openWidth: Double = 0,
-        openHeight: Double = 0,
-        leftWingWidth: Double = 39,
-        rightWingWidth: Double = 56
-    ) {
-        self.closedWidth = closedWidth
-        self.closedHeight = closedHeight
-        self.openWidth = openWidth
-        self.openHeight = openHeight
-        self.leftWingWidth = leftWingWidth
-        self.rightWingWidth = rightWingWidth
+    public init(closedWidth: Double = 0, closedHeight: Double = 0, openWidth: Double = 0, openHeight: Double = 0, leftWingWidth: Double = 39, rightWingWidth: Double = 56) {
+        (self.closedWidth, self.closedHeight, self.openWidth, self.openHeight, self.leftWingWidth, self.rightWingWidth) =
+            (closedWidth, closedHeight, openWidth, openHeight, leftWingWidth, rightWingWidth)
     }
-
-    public var compactGapOffset: Double {
-        (rightWingWidth - leftWingWidth) / 2.0
-    }
-
     @discardableResult
     public mutating func updateContentSize(width: Double, height: Double, isOpen: Bool) -> Bool {
         guard width > 1, height > 1 else { return false }
-        if isOpen {
-            guard abs(width - openWidth) > 0.5 || abs(height - openHeight) > 0.5 else { return false }
-            openWidth = width
-            openHeight = height
-            return true
-        } else {
-            guard abs(width - closedWidth) > 0.5 || abs(height - closedHeight) > 0.5 else { return false }
-            closedWidth = width
-            closedHeight = height
-            return true
-        }
+        let (curW, curH) = contentSize(isOpen: isOpen)
+        guard abs(width - curW) > 0.5 || abs(height - curH) > 0.5 else { return false }
+        if isOpen { (openWidth, openHeight) = (width, height) } else { (closedWidth, closedHeight) = (width, height) }
+        return true
     }
-
     @discardableResult
     public mutating func updateWingWidths(left: Double? = nil, right: Double? = nil) -> Bool {
         var changed = false
@@ -438,92 +225,41 @@ public struct NotchGeometryState: Equatable, Sendable {
         }
         return changed
     }
-
-    public func contentSize(isOpen: Bool) -> (width: Double, height: Double) {
-        isOpen ? (openWidth, openHeight) : (closedWidth, closedHeight)
-    }
-
-    /// Computes a top-pinned compact `NotchPanel` envelope that fits the closed pill
-    /// plus both asymmetric wings (including Live Wing action pills, TPS sparkline, and
-    /// `compactGapOffset` shift) with zero clipping, while slashing idle Retina GPU backing
-    /// buffer memory compared to the full expanded `600x860` panel footprint.
-    public static func compactWindowSize(
-        maxWidth: Double,
-        closedNotchWidth: Double,
-        closedNotchHeight: Double,
-        leftWingWidth: Double,
-        rightWingWidth: Double,
-        hasActiveWing: Bool
-    ) -> (width: Double, height: Double) {
-        let safeMaxWidth = max(1.0, maxWidth)
-        let safeNotchW = max(0.0, closedNotchWidth)
-        let safeNotchH = max(0.0, closedNotchHeight)
-        let safeLeft = max(0.0, leftWingWidth)
-        let safeRight = max(0.0, rightWingWidth)
-        let symmetricHalfSpan = safeNotchW / 2.0 + max(safeLeft, safeRight) + (hasActiveWing ? 96.0 : 48.0)
-        let width = min(safeMaxWidth, max(safeNotchW + 260.0, ceil(symmetricHalfSpan * 2.0)))
-        let height = max(safeNotchH + 24.0, 60.0)
-        return (width: width, height: height)
+    public func contentSize(isOpen: Bool) -> (width: Double, height: Double) { isOpen ? (openWidth, openHeight) : (closedWidth, closedHeight) }
+    public static func compactWindowSize(maxWidth: Double, closedNotchWidth: Double, closedNotchHeight: Double, leftWingWidth: Double, rightWingWidth: Double, hasActiveWing: Bool) -> (width: Double, height: Double) {
+        let nw = max(0, closedNotchWidth)
+        let halfSpan = nw / 2.0 + max(max(0, leftWingWidth), max(0, rightWingWidth)) + (hasActiveWing ? 96.0 : 48.0)
+        return (min(max(1.0, maxWidth), max(nw + 260.0, ceil(halfSpan * 2.0))), max(max(0, closedNotchHeight) + 24.0, 60.0))
     }
 }
 
-// MARK: - Multi-Display Notch Coordinator State Machine
-
 public struct NotchDisplayDescriptor: Equatable, Sendable {
     public let displayId: UInt32
-    public let isBuiltin: Bool
-    public let isMain: Bool
-    public let isFullscreen: Bool
-
+    public let isBuiltin, isMain, isFullscreen: Bool
     public init(displayId: UInt32, isBuiltin: Bool, isMain: Bool, isFullscreen: Bool) {
-        self.displayId = displayId
-        self.isBuiltin = isBuiltin
-        self.isMain = isMain
-        self.isFullscreen = isFullscreen
+        (self.displayId, self.isBuiltin, self.isMain, self.isFullscreen) = (displayId, isBuiltin, isMain, isFullscreen)
     }
 }
 
 public struct NotchCoordinatorState: Equatable, Sendable {
-    public var isStarted: Bool = false
+    public var isStarted = false
     public var displays: [UInt32: NotchState] = [:]
     public var appliedVisibility: [UInt32: Bool] = [:]
-    public var rebuildGeneration: Int = 0
-
+    public var rebuildGeneration = 0
     public init() {}
-
-    public var anyOpen: Bool {
-        displays.values.contains { $0.isOpen }
-    }
+    public var anyOpen: Bool { displays.values.contains(where: \.isOpen) }
 }
 
 public struct NotchScreenReconcilePlan: Equatable, Sendable {
-    public let removed: [UInt32]
-    public let kept: [UInt32]
+    public let removed, kept: [UInt32]
     public let added: [NotchDisplayDescriptor]
-    /// Per-display effects produced when a surviving display changed fullscreen state
-    /// during reconciliation (e.g. `.cancelOpenDwell`, `.applyPanelPresentation`).
     public let keptEffects: [UInt32: [NotchEffect]]
-
-    public init(
-        removed: [UInt32],
-        kept: [UInt32],
-        added: [NotchDisplayDescriptor],
-        keptEffects: [UInt32: [NotchEffect]] = [:]
-    ) {
-        self.removed = removed
-        self.kept = kept
-        self.added = added
-        self.keptEffects = keptEffects
+    public init(removed: [UInt32], kept: [UInt32], added: [NotchDisplayDescriptor], keptEffects: [UInt32: [NotchEffect]] = [:]) {
+        (self.removed, self.kept, self.added, self.keptEffects) = (removed, kept, added, keptEffects)
     }
 }
 
-/// Pure multi-display coordinator rules for `NotchController`:
-/// - Eliminates raw `isStarted` shadow booleans and destructive full-teardown rebuilds.
-/// - Enforces single-open exclusivity across displays (opening Display B closes Display A).
-/// - Deterministically selects primary display (mouse -> builtin -> main -> lowest ID).
-/// - Diffs target panel visibility so mid-fade mouse moves never restart alpha animations.
 public enum NotchCoordinatorMachine {
-
     @discardableResult
     public static func start(_ state: inout NotchCoordinatorState) -> Bool {
         guard !state.isStarted else { return false }
@@ -531,7 +267,6 @@ public enum NotchCoordinatorMachine {
         state.rebuildGeneration += 1
         return true
     }
-
     @discardableResult
     public static func stop(_ state: inout NotchCoordinatorState) -> [UInt32] {
         guard state.isStarted || !state.displays.isEmpty else { return [] }
@@ -542,110 +277,49 @@ public enum NotchCoordinatorMachine {
         state.rebuildGeneration += 1
         return removed
     }
-
     public static func scheduleRebuild(_ state: inout NotchCoordinatorState) -> Int? {
         guard state.isStarted else { return nil }
         state.rebuildGeneration += 1
         return state.rebuildGeneration
     }
-
     public static func isCurrentRebuild(_ state: NotchCoordinatorState, generation: Int) -> Bool {
         state.isStarted && state.rebuildGeneration == generation
     }
-
-    /// Incrementally reconcile connected displays, preserving open/modal state on surviving displays
-    /// while reconciling any fullscreen transitions and invalidating stale pointer samples.
-    public static func reconcileScreens(
-        _ state: inout NotchCoordinatorState,
-        descriptors: [NotchDisplayDescriptor]
-    ) -> NotchScreenReconcilePlan {
-        let incomingIds = Set(descriptors.map(\.displayId))
-        let existingIds = Set(state.displays.keys)
-
-        let removed = existingIds.subtracting(incomingIds).sorted()
+    public static func reconcileScreens(_ state: inout NotchCoordinatorState, descriptors: [NotchDisplayDescriptor]) -> NotchScreenReconcilePlan {
+        let removed = Set(state.displays.keys).subtracting(descriptors.map(\.displayId)).sorted()
         for id in removed {
             state.displays.removeValue(forKey: id)
             state.appliedVisibility.removeValue(forKey: id)
         }
-
-        var kept: [UInt32] = []
-        var added: [NotchDisplayDescriptor] = []
-        var keptEffects: [UInt32: [NotchEffect]] = [:]
-        for desc in descriptors {
-            if var existing = state.displays[desc.displayId] {
-                if desc.isFullscreen != existing.isFullscreen {
-                    let effects = NotchMachine.reduce(&existing, event: .fullscreenChanged(desc.isFullscreen))
-                    if !effects.isEmpty {
-                        keptEffects[desc.displayId] = effects
-                    }
-                } else {
-                    _ = NotchMachine.reduce(&existing, event: .invalidatePointerSample)
-                }
-                state.displays[desc.displayId] = existing
-                kept.append(desc.displayId)
+        var (kept, added, keptEffects) = ([UInt32](), [NotchDisplayDescriptor](), [UInt32: [NotchEffect]]())
+        for d in descriptors {
+            if var existing = state.displays[d.displayId] {
+                let eff = NotchMachine.reduce(&existing, event: d.isFullscreen != existing.isFullscreen ? .fullscreenChanged(d.isFullscreen) : .invalidatePointerSample)
+                if !eff.isEmpty { keptEffects[d.displayId] = eff }
+                state.displays[d.displayId] = existing
+                kept.append(d.displayId)
             } else {
-                state.displays[desc.displayId] = NotchState(
-                    phase: desc.isFullscreen ? .hidden : .closedPill,
-                    isFullscreen: desc.isFullscreen
-                )
-                added.append(desc)
+                state.displays[d.displayId] = NotchState(phase: d.isFullscreen ? .hidden : .closedPill, isFullscreen: d.isFullscreen)
+                added.append(d)
             }
         }
-        return NotchScreenReconcilePlan(
-            removed: removed,
-            kept: kept,
-            added: added,
-            keptEffects: keptEffects
-        )
+        return NotchScreenReconcilePlan(removed: removed, kept: kept, added: added, keptEffects: keptEffects)
     }
-
-    /// Invalidates cached `lastPointerSample` for `displayId` via `NotchMachine` so
-    /// `NotchController` never mutates `coordinator.displays[id]?.lastPointerSample` directly.
-    public static func invalidatePointerSample(
-        _ state: inout NotchCoordinatorState,
-        displayId: UInt32
-    ) {
-        guard var displayState = state.displays[displayId] else { return }
-        _ = NotchMachine.reduce(&displayState, event: .invalidatePointerSample)
-        state.displays[displayId] = displayState
+    public static func invalidatePointerSample(_ state: inout NotchCoordinatorState, displayId: UInt32) {
+        guard var ds = state.displays[displayId] else { return }
+        _ = NotchMachine.reduce(&ds, event: .invalidatePointerSample)
+        state.displays[displayId] = ds
     }
-
-    /// Returns any OTHER open displays that should close when `activeDisplayId` opens,
-    /// guaranteeing at most one expanded `PopoverView` exists across all monitors.
-    public static func displaysToCloseForExclusivity(
-        _ state: NotchCoordinatorState,
-        openingDisplayId: UInt32
-    ) -> [UInt32] {
-        state.displays
-            .filter { $0.key != openingDisplayId && $0.value.isOpen && !$0.value.isPinnedOpen }
-            .map(\.key)
-            .sorted()
+    public static func displaysToCloseForExclusivity(_ state: NotchCoordinatorState, openingDisplayId: UInt32) -> [UInt32] {
+        state.displays.filter { $0.key != openingDisplayId && $0.value.isOpen && !$0.value.isPinnedOpen }.map(\.key).sorted()
     }
-
-    /// Deterministic primary display selector (never relies on Dictionary hash order).
-    public static func selectPrimaryDisplay(
-        descriptors: [NotchDisplayDescriptor],
-        mouseDisplayId: UInt32?
-    ) -> UInt32? {
-        if let mid = mouseDisplayId, descriptors.contains(where: { $0.displayId == mid }) {
-            return mid
-        }
-        if let builtin = descriptors.filter(\.isBuiltin).min(by: { $0.displayId < $1.displayId }) {
-            return builtin.displayId
-        }
-        if let main = descriptors.filter(\.isMain).min(by: { $0.displayId < $1.displayId }) {
-            return main.displayId
-        }
-        return descriptors.min(by: { $0.displayId < $1.displayId })?.displayId
+    public static func selectPrimaryDisplay(descriptors: [NotchDisplayDescriptor], mouseDisplayId: UInt32?) -> UInt32? {
+        if let mid = mouseDisplayId, descriptors.contains(where: { $0.displayId == mid }) { return mid }
+        return (descriptors.filter(\.isBuiltin).min { $0.displayId < $1.displayId }
+            ?? descriptors.filter(\.isMain).min { $0.displayId < $1.displayId }
+            ?? descriptors.min { $0.displayId < $1.displayId })?.displayId
     }
-
-    /// Returns `(changed: Bool, shouldAnimate: Bool)`. First visibility apply on a freshly
-    /// created panel snaps cleanly without a fade-in blink; subsequent flips animate once.
-    public static func updateVisibility(
-        _ state: inout NotchCoordinatorState,
-        displayId: UInt32,
-        visible: Bool
-    ) -> (changed: Bool, shouldAnimate: Bool) {
+    public static func updateVisibility(_ state: inout NotchCoordinatorState, displayId: UInt32, visible: Bool) -> (changed: Bool, shouldAnimate: Bool) {
         if let prev = state.appliedVisibility[displayId] {
             guard prev != visible else { return (false, false) }
             state.appliedVisibility[displayId] = visible
