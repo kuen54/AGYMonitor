@@ -16,11 +16,30 @@ public struct ArchivedDay: Codable, Equatable, Sendable {
     public var models: [String: ArchivedModel]
     public var timeSeconds: Int
     public var timeIntervals: [ActiveInterval]?
+    public var cacheCliffs: Int
+    public var cacheCliffCost: Double
     public var totalCost: Double { models.values.reduce(0) { $0 + $1.cost } }
     public var totalTokens: Int { models.values.reduce(0) { $0 + $1.totalTokens } }
 
-    public init(models: [String: ArchivedModel] = [:], timeSeconds: Int = 0, timeIntervals: [ActiveInterval]? = nil) {
+    public init(
+        models: [String: ArchivedModel] = [:], timeSeconds: Int = 0, timeIntervals: [ActiveInterval]? = nil,
+        cacheCliffs: Int = 0, cacheCliffCost: Double = 0.0
+    ) {
         (self.models, self.timeSeconds, self.timeIntervals) = (models, timeSeconds, timeIntervals)
+        (self.cacheCliffs, self.cacheCliffCost) = (cacheCliffs, cacheCliffCost)
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case models, timeSeconds, timeIntervals, cacheCliffs, cacheCliffCost
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        models = try c.decodeIfPresent([String: ArchivedModel].self, forKey: .models) ?? [:]
+        timeSeconds = try c.decodeIfPresent(Int.self, forKey: .timeSeconds) ?? 0
+        timeIntervals = try c.decodeIfPresent([ActiveInterval].self, forKey: .timeIntervals)
+        cacheCliffs = try c.decodeIfPresent(Int.self, forKey: .cacheCliffs) ?? 0
+        cacheCliffCost = try c.decodeIfPresent(Double.self, forKey: .cacheCliffCost) ?? 0.0
     }
 }
 
@@ -61,6 +80,13 @@ public enum UsageArchiveLogic {
                 stored.models[key] = merged
                 changed = true
             }
+        }
+        let nextCliffs = max(max(0, stored.cacheCliffs), max(0, day.cacheCliffs))
+        let nextCliffCost = max(CoreKit.nonNeg(stored.cacheCliffCost), CoreKit.nonNeg(day.cacheCliffCost))
+        if nextCliffs != stored.cacheCliffs || nextCliffCost != stored.cacheCliffCost {
+            stored.cacheCliffs = nextCliffs
+            stored.cacheCliffCost = nextCliffCost
+            changed = true
         }
         if changed { data.days[day.dateString] = stored }
         return changed
@@ -115,7 +141,11 @@ public enum UsageArchiveLogic {
                 return ModelUsage(id: cls.rawValue, name: cls.displayName, cost: a.cost, messages: a.messages, inputTokens: a.inputTokens, outputTokens: a.outputTokens, cacheRead: a.cacheRead, cacheWrite: a.cacheWrite)
             }
             guard !models.isEmpty else { return nil }
-            return DailyUsage(dateString: dateStr, day: dayNum, cost: models.reduce(0) { $0 + $1.cost }, totalTokens: models.reduce(0) { $0 + $1.totalTokens }, models: models)
+            return DailyUsage(
+                dateString: dateStr, day: dayNum, cost: models.reduce(0) { $0 + $1.cost },
+                totalTokens: models.reduce(0) { $0 + $1.totalTokens }, models: models,
+                cacheCliffs: max(0, day.cacheCliffs), cacheCliffCost: CoreKit.nonNeg(day.cacheCliffCost)
+            )
         }
     }
 

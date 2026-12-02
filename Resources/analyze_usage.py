@@ -27,7 +27,7 @@ SCAN_CACHE_PATH = DEFAULT_CACHE_DIR / "scan-cache.json"
 DEFAULT_GAP_MINUTES = 10
 _GAP_MINUTES = DEFAULT_GAP_MINUTES
 _TIME_EPOCH_MIN, _TIME_EPOCH_MAX = 0, 253370764800  # 9999-01-01T00:00:00Z
-SCAN_CACHE_FORMAT_VERSION = 1
+SCAN_CACHE_FORMAT_VERSION = 2
 _CACHE_ACTIVE = False
 
 MODEL_CLASSES: Tuple[str, ...] = ("carbon", "argon", "neon", "hydrogen", "flash", "claude", "other")
@@ -61,6 +61,7 @@ FALLBACK_FAMILY_PRICING: List[Tuple[str, Dict[str, float]]] = [
         ("gemini-2.5-flash-lite*", (0.10, 0.40, 0.125, 0.01)), ("gemini-2.5-flash*", (0.30, 2.50, 0.375, 0.03)),
         ("gemini-*-pro*", (2.00, 12.00, 2.50, 0.20)), ("gemini-*-ultra*", (4.00, 20.00, 5.00, 0.20)),
         ("gemini-*-flash-lite*", (0.30, 1.50, 0.375, 0.03)), ("gemini-*-flash*", (0.75, 3.75, 0.9375, 0.075)),
+        ("claude-opus-5-5*", (4.00, 20.00, 5.00, 0.20)),
         ("claude-opus-*", (5.00, 25.00, 6.25, 0.50)), ("claude-sonnet-*", (3.00, 15.00, 3.75, 0.30)),
         ("claude-haiku-*", (1.00, 5.00, 1.25, 0.10)), ("gpt-oss-*", (0.15, 0.60, 0.1875, 0.0375)),
     )
@@ -81,7 +82,7 @@ _SCAN_STAT_KEYS = (
     "raw_usage_lines", "unique_messages", "null_msg_id_lines", "usage_upgraded_lines",
     "skipped_lines", "sentinel_ts_lines", "skipped_encrypted_pb", "sqlite_supplemented_steps",
     "files_failed", "null_ts_lines", "prefiltered_lines", "cache_hit_files",
-    "cache_miss_files", "cache_pruned_files", "time_event_lines",
+    "cache_miss_files", "cache_pruned_files", "time_event_lines", "checkpoint_steps",
 )
 _COMMON_STAT_KEYS = ("skipped_lines", "sentinel_ts_lines", "sqlite_supplemented_steps", "prefiltered_lines", "null_ts_lines", "time_event_lines")
 _SCAN_STATS: Dict[str, int] = {k: 0 for k in _SCAN_STAT_KEYS}
@@ -121,7 +122,11 @@ _JSON_DECODE = json._default_decoder.decode
 _MEM_SCAN_CACHE_KEY: Optional[Tuple[Any, ...]] = None
 _MEM_SCAN_CACHE_FILES: Optional[Dict[str, Any]] = None
 _MEM_PRICING_KEY: Optional[Tuple[Any, ...]] = None
+_MEM_WS_CACHE_KEY: Optional[Tuple[Any, ...]] = None
+_MEM_WS_CACHE_MAP: Optional[Dict[str, str]] = None
 _SERVER_RESP_CACHE: Dict[Tuple[Any, ...], str] = {}
+_CLIFF_MIN_PREV_CONTEXT = 50_000
+_CLIFF_MIN_CURR_INPUT = 50_000
 
 _MODIFIER_SUFFIX_RE = re.compile(r"(?:-(?:tiered|xhigh|high|medium|low|minimal))+$", re.IGNORECASE)
 _VERSION_SUFFIX_RE = re.compile(r"-v\d+:\d+$")
@@ -235,6 +240,15 @@ def _valid_cache_entry(e: Any) -> bool:
         agg = e.get(aggk)
         if type(agg) is not dict or any(type(d) is not str or type(ms) is not dict or any(type(m) is not str or not _is_int_list(s, 5, True) for m, s in ms.items()) for d, ms in agg.items()):
             return False
+    for ck in ("cliffs", "cliffs_no_ts"):
+        cl = e.get(ck)
+        if type(cl) is not dict or any(type(d) is not str or type(ms) is not dict or any(type(m) is not str or not _is_int_list(v, 2, True) for m, v in ms.items()) for d, ms in cl.items()):
+            return False
+    cps, cpbd, cpnt = e.get("cp_steps"), e.get("cp_by_day"), e.get("cp_no_ts")
+    if (type(cps) is not list or any(type(v) is not int or v < 0 for v in cps)
+            or type(cpbd) is not dict or any(type(d) is not str or type(c) is not int or c < 0 for d, c in cpbd.items())
+            or type(cpnt) is not int or cpnt < 0):
+        return False
     steps, unidx, cbd = e.get("steps"), e.get("unindexed"), e.get("counters_by_day")
     if (type(steps) is not dict or any(type(k) is not str or not _valid_step_rec(v) for k, v in steps.items())
             or type(unidx) is not list or any(not _valid_step_rec(u) for u in unidx)
@@ -817,32 +831,223 @@ def resolve_surface_roots(data_dirs: Optional[List[Path]] = None) -> List[Tuple[
             else: _add((d.parent.name if d.name == "brain" and d.parent.name else (d.name or "custom")), d, d.parent / "conversations" if d.name == "brain" else None)
     return roots
 
-def _load_workspace_map(data_dirs: Optional[List[Path]] = None) -> Dict[str, str]:
-    cands: List[Path] = []
+def _decode_summary_workspace_uris(blob: bytes) -> List[str]:
+    """Extract workspace URIs from conversation summary protobuf field 9 (direct string or nested message)."""
+    end = len(blob)
+    if not end: return []
+    out: List[str] = []; pos = 0
+    while pos < end:
+        tag, pos = _read_varint(blob, pos, end)
+        if tag is None or (tag >> 3) <= 0: return out
+        fnum, wtype = tag >> 3, tag & 7
+        if fnum == 9 and wtype == 2:
+            ln, pos = _read_varint(blob, pos, end)
+            if ln is None or pos + ln > end: return out
+            sub_s, sub_e = pos, pos + ln; pos = sub_e
+            direct = _decode_printable_utf8(blob[sub_s:sub_e])
+            if direct.startswith("file://") or direct.startswith("/"):
+                out.append(direct)
+                continue
+            sp = sub_s
+            while sp < sub_e:
+                t2, sp = _read_varint(blob, sp, sub_e)
+                if t2 is None or (t2 >> 3) <= 0: break
+                w2 = t2 & 7
+                if w2 == 2:
+                    l2, sp = _read_varint(blob, sp, sub_e)
+                    if l2 is None or sp + l2 > sub_e: break
+                    cand = _decode_printable_utf8(blob[sp:sp + l2]); sp += l2
+                    if cand.startswith("file://") or cand.startswith("/"):
+                        out.append(cand)
+                else:
+                    nxt2 = _skip_proto_field(blob, sp, sub_e, w2)
+                    if nxt2 is None: break
+                    sp = nxt2
+        else:
+            nxt = _skip_proto_field(blob, pos, end, wtype)
+            if nxt is None: return out
+            pos = nxt
+    return out
+
+def _normalize_workspace_uri(raw: str) -> Optional[str]:
+    s = raw.strip() if isinstance(raw, str) else ""
+    if not s: return None
+    if s.startswith("file://"):
+        u = s[7:]
+        if u.startswith("localhost/"): u = "/" + u[10:]
+        u = _lazy_mod("urllib").parse.unquote(u)
+    else:
+        u = s
+    if len(u) > 1: u = u.rstrip("/") or "/"
+    return u or None
+
+def _pick_best_workspace(uris: List[str], home_s: str) -> Optional[str]:
+    normed = [p for p in (_normalize_workspace_uri(u) for u in uris) if p]
+    if not normed: return None
+    home_clean = home_s.rstrip("/")
+    non_home = [p for p in normed if p != home_clean and p != "~"]
+    best = max(non_home, key=lambda p: (p.count("/"), len(p))) if non_home else "~"
+    if best == home_clean or best == "~": return "~"
+    if home_clean and best.startswith(home_clean + "/"): return "~" + best[len(home_clean):]
+    return best
+
+def _workspace_display_name(project: str, home_clean: str = "") -> str:
+    p = (project or "").strip()
+    if len(p) > 1: p = p.rstrip("/") or "/"
+    if not p: return "unknown"
+    hs = home_clean or str(Path.home()).rstrip("/")
+    if p == hs or p == "~": return "~"
+    if hs and p.startswith(hs + "/"): p = "~" + p[len(hs):]
+    if "/" in p:
+        base = p.rsplit("/", 1)[-1].strip()
+        if base: return base
+    return p
+
+def _read_summaries_db_workspaces(db_path: Path, home_s: str) -> Dict[str, str]:
+    try:
+        with open(db_path, "rb") as f:
+            if f.read(16) != b"SQLite format 3\x00": return {}
+    except OSError: return {}
+    sql, quoted = _lazy_mod("sqlite3"), _lazy_mod("urllib").parse.quote(os.path.realpath(str(db_path)), safe="/:")
+    rows: Optional[List[Tuple[Any, Any, Any]]] = None
+    for uri in (f"file:{quoted}?mode=ro", f"file:{quoted}?mode=ro&immutable=1"):
+        conn = None
+        try:
+            conn = sql.connect(uri, uri=True, timeout=0.5)
+            cols = {r[1] for r in conn.execute("PRAGMA table_info(conversation_summaries)").fetchall() if len(r) > 1}
+            id_col = "conversation_id" if "conversation_id" in cols else ("id" if "id" in cols else None)
+            if id_col is None:
+                conn.close(); conn = None; return {}
+            has_ws = "workspace_uris" in cols
+            blob_col = "raw_summary" if "raw_summary" in cols else ("summary" if "summary" in cols else None)
+            if has_ws and blob_col:
+                sel = f"SELECT {id_col}, workspace_uris, CASE WHEN workspace_uris IS NULL OR workspace_uris = '' OR workspace_uris = '[]' THEN {blob_col} ELSE NULL END FROM conversation_summaries"
+            elif has_ws:
+                sel = f"SELECT {id_col}, workspace_uris, NULL FROM conversation_summaries"
+            elif blob_col:
+                sel = f"SELECT {id_col}, '', {blob_col} FROM conversation_summaries"
+            else:
+                conn.close(); conn = None; return {}
+            rows = conn.execute(sel).fetchall()
+            conn.close(); conn = None; break
+        except sql.Error:
+            if conn is not None:
+                with suppress(Exception): conn.close()
+            rows = None
+    if not rows: return {}
+    out: Dict[str, str] = {}
+    for cid, ws_raw, blob in rows:
+        if type(cid) is not str: continue
+        cid_s = cid.strip()
+        if not cid_s: continue
+        uris: List[str] = []
+        if type(ws_raw) is str and ws_raw:
+            if ws_raw[0] == "[":
+                with suppress(Exception):
+                    parsed = _JSON_DECODE(ws_raw)
+                    if type(parsed) is list: uris = [u for u in parsed if type(u) is str and u]
+            elif ws_raw.startswith("file://") or ws_raw.startswith("/"):
+                uris = [ws_raw]
+        if not uris and blob:
+            uris = _decode_summary_workspace_uris(blob if isinstance(blob, bytes) else bytes(blob))
+        best = _pick_best_workspace(uris, home_s)
+        if best: out[cid_s] = best
+    return out
+
+def _load_workspace_map_with_sig(data_dirs: Optional[List[Path]] = None) -> Tuple[Dict[str, str], Tuple[Any, ...]]:
+    global _MEM_WS_CACHE_KEY, _MEM_WS_CACHE_MAP
+    db_cands: List[Path] = []; json_cands: List[Path] = []
     if data_dirs:
         for d in data_dirs:
             de = d.expanduser()
-            cands.extend([de / "antigravity-cli" / "cache" / "conversation_metadata.json", de / "cache" / "conversation_metadata.json"])
-            if de.name == "brain": cands.append(de.parent / "cache" / "conversation_metadata.json")
+            for sn in SURFACE_NAMES:
+                db_cands.extend([de / sn / "conversation_summaries.db", de / sn / "conversations" / "conversation_summaries.db"])
+                json_cands.append(de / sn / "cache" / "conversation_metadata.json")
+            db_cands.extend([de / "conversation_summaries.db", de / "conversations" / "conversation_summaries.db"])
+            json_cands.append(de / "cache" / "conversation_metadata.json")
+            if de.name == "brain":
+                db_cands.extend([de.parent / "conversation_summaries.db", de.parent / "conversations" / "conversation_summaries.db"])
+                json_cands.append(de.parent / "cache" / "conversation_metadata.json")
     else:
-        cands.append(DEFAULT_GEMINI_ROOT / "antigravity-cli" / "cache" / "conversation_metadata.json")
-    home_s, out = str(Path.home()), {}
-    for cp in cands:
-        if not os.path.isfile(cp): continue
+        for sn in SURFACE_NAMES:
+            db_cands.extend([DEFAULT_GEMINI_ROOT / sn / "conversation_summaries.db", DEFAULT_GEMINI_ROOT / sn / "conversations" / "conversation_summaries.db"])
+            json_cands.append(DEFAULT_GEMINI_ROOT / sn / "cache" / "conversation_metadata.json")
+
+    home_s = str(Path.home())
+    seen_real: Set[str] = set()
+    active_dbs: List[Path] = []; active_jsons: List[Path] = []; sig_parts: List[Any] = [home_s]
+    for dp in db_cands:
+        try: st = os.stat(dp)
+        except OSError: continue
+        if not _stat.S_ISREG(st.st_mode): continue
+        real = os.path.realpath(str(dp))
+        if real in seen_real: continue
+        seen_real.add(real); active_dbs.append(dp)
+        wal_m = wal_s = 0
+        with suppress(OSError):
+            wst = os.stat(str(dp) + "-wal"); wal_m, wal_s = wst.st_mtime_ns, wst.st_size
+        sig_parts.append(("db", real, st.st_mtime_ns, st.st_size, wal_m, wal_s))
+    for cp in json_cands:
+        try: st = os.stat(cp)
+        except OSError: continue
+        if not _stat.S_ISREG(st.st_mode): continue
+        real = os.path.realpath(str(cp))
+        if real in seen_real: continue
+        seen_real.add(real); active_jsons.append(cp)
+        sig_parts.append(("js", real, st.st_mtime_ns, st.st_size))
+
+    sig = tuple(sig_parts)
+    if _MEM_WS_CACHE_KEY == sig and _MEM_WS_CACHE_MAP is not None:
+        return _MEM_WS_CACHE_MAP, sig
+
+    out: Dict[str, str] = {}
+    for dp in active_dbs:
+        for cid, ws in _read_summaries_db_workspaces(dp, home_s).items():
+            if cid not in out: out[cid] = ws
+    for cp in active_jsons:
         with suppress(Exception):
             with open(cp, "rb") as f:
                 meta = _JSON_DECODE(f.read().decode("utf-8", errors="replace"))
             if not isinstance(meta, dict): continue
             convs = meta.get("conversations") if isinstance(meta.get("conversations"), dict) else meta
-            unq = _lazy_mod("urllib").parse.unquote
             for cid, rec in convs.items():
-                if isinstance(cid, str) and isinstance(rec, dict):
+                if isinstance(cid, str) and cid not in out and isinstance(rec, dict):
                     s = rec.get("summary") if isinstance(rec.get("summary"), dict) else rec
                     uris = s.get("WorkspaceURIs") or s.get("workspace_uris") or []
-                    if isinstance(uris, list) and uris and isinstance(uris[0], str):
-                        u = unq(uris[0][7:]) if uris[0].startswith("file://") else uris[0]
-                        out[cid] = ("~" + u[len(home_s):]) if u.startswith(home_s) else u
-    return out
+                    if isinstance(uris, list) and uris:
+                        best = _pick_best_workspace([u for u in uris if isinstance(u, str)], home_s)
+                        if best: out[cid] = best
+    _MEM_WS_CACHE_KEY, _MEM_WS_CACHE_MAP = sig, out
+    return out, sig
+
+def _load_workspace_map(data_dirs: Optional[List[Path]] = None) -> Dict[str, str]:
+    return _load_workspace_map_with_sig(data_dirs)[0]
+
+def _cache_cliff_excess_tokens(prev_inp: int, prev_cr: int, curr_inp: int, curr_cr: int) -> Tuple[bool, int]:
+    """Detect a Cache Cliff between consecutive turns and compute bounded excess uncached tokens."""
+    prev_ctx = prev_inp + prev_cr
+    if prev_ctx < _CLIFF_MIN_PREV_CONTEXT or prev_cr * 2 < prev_ctx: return False, 0
+    if curr_inp < _CLIFF_MIN_CURR_INPUT: return False, 0
+    curr_ctx = curr_inp + curr_cr
+    if curr_ctx * 2 < prev_ctx or curr_cr * 20 >= curr_ctx * 3: return False, 0
+    excess = (prev_cr * 85) // 100 - curr_cr
+    if excess <= 0: return True, 0
+    return True, (curr_inp if excess > curr_inp else excess)
+
+def _compute_cache_cliffs(records: List[List[Any]]) -> Tuple[Dict[str, Dict[str, List[int]]], Dict[str, Dict[str, List[int]]]]:
+    cliffs: Dict[str, Dict[str, List[int]]] = {}; cliffs_no_ts: Dict[str, Dict[str, List[int]]] = {}
+    prev_inp = prev_cr = 0; has_prev = False
+    for r in records:
+        dk, ms, inp, cr, no_ts = r[0], r[1], r[2], r[5], r[6]
+        if has_prev:
+            is_cliff, excess = _cache_cliff_excess_tokens(prev_inp, prev_cr, inp, cr)
+            if is_cliff:
+                b = (cliffs_no_ts if no_ts else cliffs).setdefault(dk, {})
+                s = b.get(ms)
+                if s is None: b[ms] = [1, excess]
+                else: s[0] += 1; s[1] += excess
+        prev_inp, prev_cr, has_prev = inp, cr, True
+    return cliffs, cliffs_no_ts
 
 def _clean_user_snippet(raw: Any) -> str:
     return " ".join(_USER_REQ_TAG_RE.sub("", raw).strip().split())[:60] if (isinstance(raw, str) and raw) else ""
@@ -862,7 +1067,7 @@ def parse_file(path: Path, conv_id: str, db_path: Optional[Path] = None) -> Tupl
     _sync_local_tz_cache()
     db_step_cw, db_step_model = read_sqlite_step_metadata(db_path)
     events: List[int] = []; ev_append = events.append
-    model_events: List[Tuple[int, str]] = []; seen_steps: Dict[int, List[Any]] = {}; unindexed: List[List[Any]] = []
+    model_events: List[Tuple[int, str]] = []; seen_steps: Dict[int, List[Any]] = {}; unindexed: List[List[Any]] = []; cp_unidx_recs: List[Tuple[str, int]] = []
     counters_by_day: Dict[str, List[int]] = {}; counters_no_ts = [0, 0, 0, 0]
     first_msg, last_known_model = "", ""
     first_ts_t: Optional[Tuple[int, int, int]] = None
@@ -926,7 +1131,8 @@ def parse_file(path: Path, conv_id: str, db_path: Optional[Path] = None) -> Tupl
 
             step_type = data.get("type")
             if not first_msg and step_type == "USER_INPUT": first_msg = _clean_user_snippet(data.get("content"))
-            if step_type != "PLANNER_RESPONSE": continue
+            if step_type != "PLANNER_RESPONSE" and step_type != "CHECKPOINT": continue
+            is_cp = 1 if step_type == "CHECKPOINT" else 0
 
             raw_idx = data.get("step_index")
             has_idx = type(raw_idx) is int and raw_idx >= 0
@@ -939,6 +1145,16 @@ def parse_file(path: Path, conv_id: str, db_path: Optional[Path] = None) -> Tupl
             inp, out = _nonneg_int(data.get("input_tokens")), _nonneg_int(data.get("output_tokens"))
             cr = _nonneg_int(data["cache_read_tokens"] if "cache_read_tokens" in data else data.get("cache_read"))
             cw = _nonneg_int(data["cache_write_tokens"] if "cache_write_tokens" in data else data.get("cache_write"))
+            if not (inp or out or cr or cw):
+                mu = data.get("modelUsage") if "modelUsage" in data else data.get("model_usage")
+                if type(mu) is dict:
+                    inp = _nonneg_int(mu["inputTokens"] if "inputTokens" in mu else mu.get("input_tokens"))
+                    out = _nonneg_int(mu["outputTokens"] if "outputTokens" in mu else mu.get("output_tokens"))
+                    cr = _nonneg_int(mu["cacheReadTokens"] if "cacheReadTokens" in mu else (mu["cache_read_tokens"] if "cache_read_tokens" in mu else mu.get("cache_read")))
+                    cw = _nonneg_int(mu["cacheWriteTokens"] if "cacheWriteTokens" in mu else (mu["cache_write_tokens"] if "cache_write_tokens" in mu else mu.get("cache_write")))
+                    if not model_str:
+                        mm = str(mu.get("model") or "").strip()
+                        if mm and not mm.startswith("<"): model_str = last_known_model = mm
             sqlite_supp = 0
             if has_idx and raw_idx in db_step_cw and db_step_cw[raw_idx] > cw: cw = db_step_cw[raw_idx]; sqlite_supp = 1
             if not (inp or out or cr or cw): continue
@@ -967,22 +1183,35 @@ def parse_file(path: Path, conv_id: str, db_path: Optional[Path] = None) -> Tupl
                         if counters_no_ts[1] > 0: counters_no_ts[1] -= 1
                         counters[1] += 1
                     if sqlite_supp: prev[7] = 1
+                    if is_cp: prev[8] = 1
                     continue
-                counters[1] += 1; seen_steps[raw_idx] = [day_key, model_str, inp, out, cw, cr, no_ts, sqlite_supp]
+                counters[1] += 1; seen_steps[raw_idx] = [day_key, model_str, inp, out, cw, cr, no_ts, sqlite_supp, is_cp]
             else:
                 counters[1] += 1; counters[2] += 1; unindexed.append([day_key, model_str, inp, out, cw, cr, no_ts]); sqlite_unidx += sqlite_supp
+                if is_cp: cp_unidx_recs.append((day_key, no_ts))
     except OSError:
         ok = False
 
     agg: Dict[str, Dict[str, List[int]]] = {}; agg_no_ts: Dict[str, Dict[str, List[int]]] = {}; steps_out: Dict[str, List[Any]] = {}
+    ordered_steps: List[List[Any]] = []; cp_steps: List[int] = []; cp_by_day: Dict[str, int] = {}; cp_no_ts = 0
     sqlite_tot = sqlite_unidx
-    for idx_int, r in seen_steps.items():
-        sqlite_tot += r[7]; steps_out[str(idx_int)] = r[:7]
-    for r in list(steps_out.values()) + unindexed:
+    for idx_int in sorted(seen_steps):
+        r = seen_steps[idx_int]
+        sqlite_tot += r[7]; rec7 = r[:7]; steps_out[str(idx_int)] = rec7; ordered_steps.append(rec7)
+        if r[8]:
+            cp_steps.append(idx_int)
+            if r[6]: cp_no_ts += 1
+            else: cp_by_day[r[0]] = cp_by_day.get(r[0], 0) + 1
+    if unindexed: ordered_steps.extend(unindexed)
+    for dk_u, no_ts_u in cp_unidx_recs:
+        if no_ts_u: cp_no_ts += 1
+        else: cp_by_day[dk_u] = cp_by_day.get(dk_u, 0) + 1
+    for r in ordered_steps:
         b = (agg_no_ts if r[6] else agg).setdefault(r[0], {})
         s = b.get(r[1])
         if s is None: b[r[1]] = [r[2], r[3], r[4], r[5], 1]
         else: s[0] += r[2]; s[1] += r[3]; s[2] += r[4]; s[3] += r[5]; s[4] += 1
+    cliffs, cliffs_no_ts = _compute_cache_cliffs(ordered_steps)
 
     time_ivs: List[List[Any]] = []
     if events:
@@ -998,7 +1227,9 @@ def parse_file(path: Path, conv_id: str, db_path: Optional[Path] = None) -> Tupl
     return {
         "conv_id": conv_id, "peek_ts": _format_iso_from_epoch(*peek_ts_t) if peek_ts_t else None,
         "first_msg": first_msg, "first_ts": _format_iso_from_epoch(*first_ts_t) if first_ts_t else None,
-        "agg": agg, "agg_no_ts": agg_no_ts, "steps": steps_out, "unindexed": unindexed,
+        "agg": agg, "agg_no_ts": agg_no_ts, "cliffs": cliffs, "cliffs_no_ts": cliffs_no_ts,
+        "cp_steps": cp_steps, "cp_by_day": cp_by_day, "cp_no_ts": cp_no_ts,
+        "steps": steps_out, "unindexed": unindexed,
         "counters_by_day": counters_by_day, "counters_no_ts": counters_no_ts,
         "skipped_lines": skipped, "sentinel_ts_lines": sentinel, "sqlite_supplemented_steps": sqlite_tot,
         "prefiltered_lines": prefiltered, "null_ts_lines": null_ts, "time": time_ivs, "time_event_lines": time_ev,
@@ -1041,9 +1272,25 @@ def _ingest_entry_meta(sdata: Dict[str, Any], entry: Dict[str, Any], start_str: 
         _SCAN_STATS["null_msg_id_lines"] += null_c; _SCAN_STATS["usage_upgraded_lines"] += upg_c
     return raw_c, null_c, upg_c
 
+def _accumulate_day_cliffs(sdata: Dict[str, Any], day_key: str, model_cliffs: Dict[str, List[int]]) -> None:
+    dmap = sdata["daily_cliffs"]
+    if dmap is None: dmap = {}; sdata["daily_cliffs"] = dmap
+    dc = dmap.get(day_key)
+    if dc is None: dc = [0, 0.0]; dmap[day_key] = dc
+    for model_str, rec in model_cliffs.items():
+        cnt, ex_tok = rec[0], rec[1]
+        if cnt <= 0: continue
+        rates = _RATE_CACHE.get(model_str)
+        if rates is None or len(_LITELLM_RAW) != _RATE_CACHE_LEN: rates = _resolved_rates(model_str)
+        diff = rates[0] - rates[3]
+        cost = (ex_tok * diff) if (ex_tok > 0 and diff > 0.0) else 0.0
+        sdata["cache_cliffs"] += cnt; sdata["cache_cliff_cost"] += cost
+        dc[0] += cnt; dc[1] += cost
+
 def _new_session(finfo: Dict[str, Any]) -> Dict[str, Any]:
     return {"surface": finfo["surface"], "project": finfo["project"], "first_msg": "", "first_ts": None,
-            "models": defaultdict(empty_usage), "daily_models": defaultdict(lambda: defaultdict(empty_usage))}
+            "models": defaultdict(empty_usage), "daily_models": defaultdict(lambda: defaultdict(empty_usage)),
+            "cache_cliffs": 0, "cache_cliff_cost": 0.0, "daily_cliffs": None}
 
 def _merge_single_entry(sessions: Dict[str, Dict[str, Any]], finfo: Dict[str, Any], entry: Dict[str, Any], start_str: str, end_str: str, parse_first_ts: bool = True) -> None:
     sid = finfo["conv_id"]
@@ -1052,15 +1299,33 @@ def _merge_single_entry(sessions: Dict[str, Dict[str, Any]], finfo: Dict[str, An
     _ingest_entry_meta(sdata, entry, start_str, end_str, parse_first_ts, add_unique=True)
     for dk, models in entry["agg"].items():
         if start_str <= dk < end_str: _accumulate_day_models(sdata, dk, models)
-    for dk, models in entry["agg_no_ts"].items():
-        if dk == "unknown" or (start_str <= dk < end_str): _accumulate_day_models(sdata, dk, models)
+    agg_nt = entry["agg_no_ts"]
+    if agg_nt:
+        for dk, models in agg_nt.items():
+            if dk == "unknown" or (start_str <= dk < end_str): _accumulate_day_models(sdata, dk, models)
+    cl = entry.get("cliffs")
+    if cl:
+        for dk, mc in cl.items():
+            if start_str <= dk < end_str: _accumulate_day_cliffs(sdata, dk, mc)
+    cl_nt = entry.get("cliffs_no_ts")
+    if cl_nt:
+        for dk, mc in cl_nt.items():
+            if dk == "unknown" or (start_str <= dk < end_str): _accumulate_day_cliffs(sdata, dk, mc)
+    cp_r = entry.get("cp_no_ts", 0)
+    cpbd = entry.get("cp_by_day")
+    if cpbd:
+        for dk, c in cpbd.items():
+            if start_str <= dk < end_str: cp_r += c
+    if cp_r: _SCAN_STATS["checkpoint_steps"] += cp_r
 
 def _merge_multi_surface_conv(sessions: Dict[str, Dict[str, Any]], items: List[Tuple[Dict[str, Any], Dict[str, Any]]], start_str: str, end_str: str, parse_first_ts: bool = True) -> None:
     sdata = _new_session(items[0][0]); sessions[items[0][0]["conv_id"]] = sdata
-    merged_steps: Dict[str, List[Any]] = {}; unindexed_all: List[List[Any]] = []; raw_r = null_r = upg_r = 0
+    merged_steps: Dict[str, List[Any]] = {}; unindexed_all: List[List[Any]] = []; cp_step_set: Set[int] = set()
+    raw_r = null_r = upg_r = 0
     for _, entry in items:
         rc, nc, uc = _ingest_entry_meta(sdata, entry, start_str, end_str, parse_first_ts, add_unique=False)
         raw_r += rc; null_r += nc; upg_r += uc
+        cp_step_set.update(entry.get("cp_steps", ()))
         for sidx, srec in entry["steps"].items():
             prev = merged_steps.get(sidx)
             if prev is None: merged_steps[sidx] = list(srec)
@@ -1072,14 +1337,25 @@ def _merge_multi_surface_conv(sessions: Dict[str, Dict[str, Any]], items: List[T
                 if not prev[1] and srec[1]: prev[1] = srec[1]
                 if prev[6] and not srec[6]: prev[0], prev[6] = srec[0], 0  # CE-10 fix
         unindexed_all.extend(entry["unindexed"])
+    ordered_merged = [merged_steps[k] for k in sorted(merged_steps, key=lambda x: int(x) if x.isdigit() else 1 << 60)] + unindexed_all
     agg_m: Dict[str, Dict[str, List[int]]] = {}; uniq_r = 0
-    for dk, ms, inp, out, cw, cr, no_ts in list(merged_steps.values()) + unindexed_all:
+    for dk, ms, inp, out, cw, cr, no_ts in ordered_merged:
         if not ((start_str <= dk < end_str) or (no_ts and dk == "unknown")): continue
         uniq_r += 1
         b = agg_m.setdefault(dk, {}); s = b.get(ms)
         if s is None: b[ms] = [inp, out, cw, cr, 1]
         else: s[0] += inp; s[1] += out; s[2] += cw; s[3] += cr; s[4] += 1
     for dk, models in agg_m.items(): _accumulate_day_models(sdata, dk, models)
+    m_cliffs, m_cliffs_no_ts = _compute_cache_cliffs(ordered_merged)
+    for dk, mc in m_cliffs.items():
+        if start_str <= dk < end_str: _accumulate_day_cliffs(sdata, dk, mc)
+    for dk, mc in m_cliffs_no_ts.items():
+        if dk == "unknown" or (start_str <= dk < end_str): _accumulate_day_cliffs(sdata, dk, mc)
+    cp_r = 0
+    for idx_int in cp_step_set:
+        srec = merged_steps.get(str(idx_int))
+        if srec is not None and ((start_str <= srec[0] < end_str) or (srec[6] and srec[0] == "unknown")): cp_r += 1
+    _SCAN_STATS["checkpoint_steps"] += cp_r
     _SCAN_STATS["raw_usage_lines"] += raw_r; _SCAN_STATS["unique_messages"] += uniq_r
     _SCAN_STATS["null_msg_id_lines"] += null_r; _SCAN_STATS["usage_upgraded_lines"] += upg_r
 
@@ -1170,7 +1446,7 @@ def _discover_files(
 
 def scan_sessions(
     start_dt: datetime, end_dt: datetime, project_filter: Optional[str] = None, use_cache: bool = True,
-    data_dirs: Optional[List[Path]] = None, load_workspaces: bool = False, parse_first_ts: bool = True,
+    data_dirs: Optional[List[Path]] = None, load_workspaces: bool = True, parse_first_ts: bool = True,
     _pre: Optional[Tuple[Any, ...]] = None,
 ) -> Tuple[Dict[str, Dict[str, Any]], Dict[str, Dict[str, Any]]]:
     global _CACHE_ACTIVE
@@ -1240,27 +1516,87 @@ def _format_models(mmap: Dict[str, Dict[str, Any]]) -> Tuple[Dict[str, Any], flo
             tot += mu["cost"]; out[mc] = {**mu, "cost": _safe_cost(mu["cost"])}
     return out, tot
 
+def _format_top_workspaces(ws_map: Dict[str, List[Any]], limit: int = 5) -> List[Dict[str, Any]]:
+    ranked = sorted(
+        ((name, rec) for name, rec in ws_map.items() if rec[2] > 0 and (rec[0] > 0.0 or rec[1] > 0)),
+        key=lambda kv: (-kv[1][0], -kv[1][1], -kv[1][2], kv[0]),
+    )
+    return [{"name": name, "cost": _safe_cost(rec[0]), "tokens": rec[1], "sessions": rec[2]} for name, rec in ranked[:limit]]
+
 def build_json_payload(sessions: Dict[str, Dict[str, Any]], include_sessions: bool = True, time_days: Optional[Dict[str, Dict[str, Any]]] = None) -> Dict[str, Any]:
     res: Dict[str, Any] = {
         "script_version": __version__, "pricing_source": _PRICING_SOURCE,
         "model_pricing": {mc: {k: (v if math.isfinite(v) else 0.0) for k, v in p.items()} for mc, p in MODEL_PRICING.items()},
         "totals_by_model": {}, "grand_total_cost": 0.0,
+        "cache_cliffs": 0, "cache_cliff_cost": 0.0, "workspaces": [],
     }
     if include_sessions: res["sessions"] = []
     grand: Dict[str, Dict[str, Any]] = defaultdict(empty_usage)
     days: Dict[str, Dict[str, Dict[str, Any]]] = defaultdict(lambda: defaultdict(empty_usage))
+    day_cliffs: Dict[str, List[Any]] = {}
+    ws_totals: Dict[str, List[Any]] = {}
+    day_ws: Dict[str, Dict[str, List[Any]]] = {}
+    home_clean = str(Path.home()).rstrip("/")
+    ws_name_cache: Dict[str, str] = {}
+    total_cliffs = 0; total_cliff_cost = 0.0
     for sid, sd in sessions.items():
+        proj_raw = sd.get("project", "")
+        ws_name = ws_name_cache.get(proj_raw)
+        if ws_name is None:
+            ws_name = _workspace_display_name(proj_raw, home_clean)
+            ws_name_cache[proj_raw] = ws_name
+        s_cost_acc = 0.0; s_tok_acc = 0
         for dk, dm in sd.get("daily_models", {}).items():
-            for mc, mu in dm.items(): add_usage(days[dk][mc], mu)
-        for mc, mu in sd["models"].items(): add_usage(grand[mc], mu)
+            d_cost = 0.0; d_tok = 0
+            for mc, mu in dm.items():
+                add_usage(days[dk][mc], mu)
+                d_cost += mu["cost"]
+                d_tok += mu["input_tokens"] + mu["output_tokens"] + mu["cache_write"] + mu["cache_read"]
+            if d_tok > 0 or d_cost > 0.0:
+                dmap = day_ws.get(dk)
+                if dmap is None: day_ws[dk] = {ws_name: [d_cost, d_tok, 1]}
+                else:
+                    dw = dmap.get(ws_name)
+                    if dw is None: dmap[ws_name] = [d_cost, d_tok, 1]
+                    else: dw[0] += d_cost; dw[1] += d_tok; dw[2] += 1
+        sdc = sd.get("daily_cliffs")
+        if sdc:
+            for dk, dc in sdc.items():
+                cur_dc = day_cliffs.get(dk)
+                if cur_dc is None: day_cliffs[dk] = [dc[0], dc[1]]
+                else: cur_dc[0] += dc[0]; cur_dc[1] += dc[1]
+        for mc, mu in sd["models"].items():
+            add_usage(grand[mc], mu)
+            s_cost_acc += mu["cost"]
+            s_tok_acc += mu["input_tokens"] + mu["output_tokens"] + mu["cache_write"] + mu["cache_read"]
+        if s_tok_acc > 0 or s_cost_acc > 0.0:
+            wt = ws_totals.get(ws_name)
+            if wt is None: ws_totals[ws_name] = [s_cost_acc, s_tok_acc, 1]
+            else: wt[0] += s_cost_acc; wt[1] += s_tok_acc; wt[2] += 1
+        sc_cnt = sd.get("cache_cliffs", 0); sc_cost = sd.get("cache_cliff_cost", 0.0)
+        total_cliffs += sc_cnt; total_cliff_cost += sc_cost
         if include_sessions:
             s_mods, s_cost = _format_models(sd["models"])
             res["sessions"].append({"session_id": sid, "surface": sd.get("surface", ""), "project": sd["project"],
                                     "first_message": sd["first_msg"], "timestamp": sd["first_ts"].isoformat() if sd["first_ts"] else None,
-                                    "models": s_mods, "total_cost": _safe_cost(s_cost)})
+                                    "models": s_mods, "total_cost": _safe_cost(s_cost),
+                                    "cache_cliffs": sc_cnt, "cache_cliff_cost": _safe_cost(sc_cost)})
     res["totals_by_model"], total_cost = _format_models(grand)
     res["grand_total_cost"] = _safe_cost(total_cost)
-    res["daily_breakdown"] = {dk: (lambda m, c: {"models": m, "total_cost": _safe_cost(c)})(*_format_models(days[dk])) for dk in sorted(days)}
+    res["cache_cliffs"] = total_cliffs
+    res["cache_cliff_cost"] = _safe_cost(total_cliff_cost)
+    res["workspaces"] = _format_top_workspaces(ws_totals)
+    daily_out: Dict[str, Any] = {}
+    for dk in sorted(days):
+        m, c = _format_models(days[dk])
+        dc = day_cliffs.get(dk)
+        daily_out[dk] = {
+            "models": m, "total_cost": _safe_cost(c),
+            "cache_cliffs": dc[0] if dc else 0,
+            "cache_cliff_cost": _safe_cost(dc[1]) if dc else 0.0,
+            "workspaces": _format_top_workspaces(day_ws.get(dk, {})),
+        }
+    res["daily_breakdown"] = daily_out
     if time_days is not None: res["time"] = {"gap_minutes": _GAP_MINUTES, "days": time_days}
     res["diagnostics"] = scan_diagnostics()
     return res
@@ -1372,15 +1708,15 @@ def _handle_server_request(args: Any) -> Optional[str]:
         start_dt, end_dt, need_ws, psig = datetime(args.time_year, 1, 1), datetime(args.time_year + 1, 1, 1), False, None
     else:
         load_pricing(offline=args.offline); start_dt, end_dt = resolve_range(args.range)
-        need_ws, psig = (not args.no_sessions) or bool(args.project), (_PRICING_SOURCE, _MEM_PRICING_KEY, _RATE_CACHE_LEN)
+        need_ws, psig = True, (_PRICING_SOURCE, _MEM_PRICING_KEY, _RATE_CACHE_LEN)
     cache_files = _load_scan_cache() if use_cache else {}
     surfaces = resolve_surface_roots(data_dirs)
-    ws_map = _load_workspace_map(data_dirs) if (need_ws or args.project) else {}
+    ws_map, ws_sig = _load_workspace_map_with_sig(data_dirs) if (need_ws or args.project) else ({}, ())
     all_files, seen_paths, skipped_pb, fs_sig = _discover_files(
         surfaces, start_dt.timestamp(), end_dt.timestamp(), int(end_dt.astimezone(timezone.utc).timestamp()),
         ws_map, args.project.lower() if args.project else "", use_cache, cache_files,
     )
-    rkey = (args.time_year, start_dt.toordinal(), end_dt.toordinal(), args.project, args.no_sessions, use_cache, _GAP_MINUTES, psig, _LOCAL_DAY_CACHE_TZ, tuple(str(p) for p in data_dirs) if data_dirs else None, fs_sig)
+    rkey = (args.time_year, start_dt.toordinal(), end_dt.toordinal(), args.project, args.no_sessions, use_cache, _GAP_MINUTES, psig, _LOCAL_DAY_CACHE_TZ, tuple(str(p) for p in data_dirs) if data_dirs else None, ws_sig, fs_sig)
     if use_cache and all(f["cache_entry"] is not None for f in all_files):
         hit = _SERVER_RESP_CACHE.get(rkey)
         if hit is not None: return hit
@@ -1421,8 +1757,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         print(json.dumps(_year_time_payload(y, td), ensure_ascii=False, allow_nan=False, separators=(",", ":"))); return 0
     load_pricing(offline=args.offline); start_dt, end_dt = resolve_range(args.range)
     rlbl = f"{start_dt.strftime('%Y/%m/%d')} ~ {(end_dt - timedelta(days=1)).strftime('%Y/%m/%d')}"
-    need_ws = (not args.json) or (not args.no_sessions) or bool(args.project)
-    sessions, td = scan_sessions(start_dt, end_dt, project_filter=args.project, use_cache=not args.no_cache, data_dirs=data_dirs, load_workspaces=need_ws, parse_first_ts=need_ws)
+    parse_ts = (not args.json) or (not args.no_sessions)
+    sessions, td = scan_sessions(start_dt, end_dt, project_filter=args.project, use_cache=not args.no_cache, data_dirs=data_dirs, load_workspaces=True, parse_first_ts=parse_ts)
     if not sessions:
         if args.json: print_json({}, include_sessions=not args.no_sessions, time_days=td)
         else:

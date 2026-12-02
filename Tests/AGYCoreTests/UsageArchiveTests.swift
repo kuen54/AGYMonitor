@@ -106,4 +106,51 @@ struct UsageArchiveTests {
         #expect(UsageArchiveLogic.yearSeconds(archive, year: 2026) == ["2026-11-05": 120])
         #expect(UsageArchiveLogic.yearSeconds(archive, year: 9999).isEmpty)
     }
+
+    @Test("ArchivedDay preserves cacheCliffs/cacheCliffCost monotonically and decodes legacy shards losslessly")
+    func archiveCacheCliffsMonotonicAndLegacyDecode() throws {
+        // 1. Legacy v3 archive JSON without cacheCliffs / cacheCliffCost fields decodes with 0 / 0.0 defaults
+        let legacyJSON = """
+        {
+          "schemaVersion": 3,
+          "days": {
+            "2026-11-10": {
+              "models": {
+                "carbon": {
+                  "inputTokens": 1000, "outputTokens": 200, "cacheRead": 5000, "cacheWrite": 0, "messages": 2, "cost": 1.5
+                }
+              },
+              "timeSeconds": 900
+            }
+          }
+        }
+        """
+        var archive = try JSONDecoder().decode(UsageArchiveData.self, from: Data(legacyJSON.utf8))
+        #expect(archive.schemaVersion == UsageArchiveData.currentSchema)
+        #expect(archive.days["2026-11-10"]?.cacheCliffs == 0)
+        #expect(archive.days["2026-11-10"]?.cacheCliffCost == 0.0)
+
+        // 2. Merging a day with cache cliffs updates archive monotonically
+        let cliffDay = DailyUsage(
+            dateString: "2026-11-10", day: 10, cost: 4.0, totalTokens: 200_000,
+            models: [ModelUsage(id: "carbon", name: "Carbon", cost: 4.0, messages: 5, inputTokens: 100_000, outputTokens: 2_000, cacheRead: 98_000)],
+            cacheCliffs: 3, cacheCliffCost: 1.75
+        )
+        #expect(UsageArchiveLogic.mergeDaily([cliffDay], into: &archive) == ["2026-11-10"])
+
+        // 3. Post-cleanup partial scan with 0 cliffs MUST NOT regress stored cliff stats
+        let lowerDay = DailyUsage(
+            dateString: "2026-11-10", day: 10, cost: 1.0, totalTokens: 5_000,
+            models: [ModelUsage(id: "carbon", name: "Carbon", cost: 1.0, messages: 1, inputTokens: 2_000, outputTokens: 500, cacheRead: 2_500)],
+            cacheCliffs: 0, cacheCliffCost: 0.0
+        )
+        #expect(UsageArchiveLogic.mergeDaily([lowerDay], into: &archive).isEmpty)
+
+        // 4. Reconstructed dailyBreakdown preserves cacheCliffs & cacheCliffCost across Codable round-trip
+        let roundTripped = try JSONDecoder().decode(UsageArchiveData.self, from: try JSONEncoder().encode(archive))
+        let days = UsageArchiveLogic.dailyBreakdown(roundTripped, yearMonth: "2026-11")
+        #expect(days.count == 1)
+        #expect(days[0].cacheCliffs == 3)
+        #expect(abs(days[0].cacheCliffCost - 1.75) < 1e-6)
+    }
 }

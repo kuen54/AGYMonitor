@@ -117,28 +117,76 @@ struct UsageHeroHeader: View {
     @Environment(\.localizer) private var loc
     @Environment(\.agyTheme) private var theme
 
+    private static func formatTopWorkspace(workspaces: [WorkspaceUsage], totalCost: Double) -> (label: String, compact: String, tooltip: String)? {
+        guard let top = workspaces.first, !top.name.isEmpty else { return nil }
+        let denom = totalCost > 0 ? totalCost : workspaces.reduce(0.0) { $0 + CoreKit.nonNeg($1.cost) }
+        let pct = denom > 0 ? safeRoundedInt((CoreKit.nonNeg(top.cost) / denom) * 100.0, min: 0, max: 100) : 0
+        let shortFull = top.name.count > 14 ? String(top.name.prefix(13)) + "…" : top.name
+        let shortCompact = top.name.count > 10 ? String(top.name.prefix(9)) + "…" : top.name
+        let tooltip = workspaces.prefix(3).map { ws -> String in
+            let p = denom > 0 ? safeRoundedInt((CoreKit.nonNeg(ws.cost) / denom) * 100.0, min: 0, max: 100) : 0
+            return "\(ws.name): \(formatCostTabular(ws.cost)) (\(p)%)"
+        }.joined(separator: "\n")
+        return (label: "TOP · \(shortFull.uppercased()) \(pct)%", compact: "\(shortCompact.uppercased()) \(pct)%", tooltip: tooltip)
+    }
+
     var body: some View {
         let isCost = (metric == .cost)
         let scopeTitle = loc(scope == .today ? "periodTodayShort" : (scope == .week ? "periodWeekShort" : "periodMonthShort"))
+        let now = Date()
+        let todayKey = AppDate.dayKey(now)
+        let todayEntry: DailyUsage? = (scope == .today) ? dailyBreakdown?.first(where: { $0.dateString == todayKey }) : nil
         let todayDelta: Double? = (isCost && scope == .today)
-            ? dailyBreakdown.flatMap { UsageTelemetryLogic.costDeltaPercent(todayCost: usage.cost, daily: $0, todayDay: AppDate.gregorian.component(.day, from: Date())) }
+            ? dailyBreakdown.flatMap { UsageTelemetryLogic.costDeltaPercent(todayCost: usage.cost, daily: $0, todayDay: AppDate.gregorian.component(.day, from: now)) }
             : nil
         let cacheHit: Double? = !isCost ? UsageTelemetryLogic.cacheHitPercent(input: usage.totalInput, cacheRead: usage.totalCacheRead) : nil
+        let effectiveCliffs = usage.cacheCliffs > 0 ? usage.cacheCliffs : (todayEntry?.cacheCliffs ?? 0)
+        let effectiveCliffCost = usage.cacheCliffs > 0 ? usage.cacheCliffCost : (todayEntry?.cacheCliffCost ?? 0)
+        let effectiveWorkspaces = !usage.workspaces.isEmpty ? usage.workspaces : (todayEntry?.workspaces ?? [])
+        let topWorkspace = isCost ? Self.formatTopWorkspace(workspaces: effectiveWorkspaces, totalCost: usage.cost) : nil
 
         VStack(alignment: .leading, spacing: isInstrument ? 6 : 8) {
             HStack(spacing: isInstrument ? 5 : 6) {
-                if isInstrument { monoText(isCost ? "01." : "02.", 8.5, weight: .semibold, color: theme.accent) }
+                if isInstrument { monoText(isCost ? "01." : "02.", 8.5, weight: .semibold, color: theme.accent).lineLimit(1) }
                 monoText("\(loc(isCost ? "apiEquivTag" : "tokensTag")) // \(scopeTitle.uppercased())",
                          isInstrument ? 8.5 : 9, weight: isInstrument ? .regular : .semibold,
                          color: isInstrument ? theme.inkMuted : theme.inkSecondary, tracking: isInstrument ? 1.0 : 0.8)
+                    .lineLimit(1)
                 Spacer(minLength: 4)
                 if let delta = todayDelta {
-                    monoText(String(format: loc("vs7dAvgFmt"), formatSignedPercent(delta)).uppercased(),
-                             isInstrument ? 8.5 : 9, weight: isInstrument ? .medium : .bold, color: delta > 0 ? theme.accent : theme.accentSecondary)
+                    HStack(spacing: 4) {
+                        if let topWs = topWorkspace {
+                            monoText(topWs.compact, isInstrument ? 8.5 : 9, weight: .medium, color: theme.inkMuted, tabular: isInstrument)
+                                .lineLimit(1)
+                                .help(topWs.tooltip)
+                            monoText("·", isInstrument ? 8.5 : 9, color: theme.inkMuted)
+                        }
+                        monoText(String(format: loc("vs7dAvgFmt"), formatSignedPercent(delta)).uppercased(),
+                                 isInstrument ? 8.5 : 9, weight: isInstrument ? .medium : .bold, color: delta > 0 ? theme.accent : theme.accentSecondary)
+                            .lineLimit(1)
+                    }
+                } else if isCost, let topWs = topWorkspace {
+                    monoText(topWs.label, isInstrument ? 8.5 : 9, weight: isInstrument ? .medium : .semibold, color: theme.accentSecondary, tabular: isInstrument)
+                        .lineLimit(1)
+                        .help(topWs.tooltip)
                 } else if let hit = cacheHit {
                     let txt = String(format: loc("cacheHitFmt"), Int(hit.rounded()))
-                    monoText(isInstrument ? txt.uppercased() : txt, isInstrument ? 8.5 : 9, weight: isInstrument ? .medium : .bold,
-                             color: (isInstrument && theme.isMultiColorSpectrum) ? theme.accentQuaternary : theme.accentSecondary, tabular: isInstrument)
+                    HStack(spacing: 4) {
+                        monoText(isInstrument ? txt.uppercased() : txt, isInstrument ? 8.5 : 9, weight: isInstrument ? .medium : .bold,
+                                 color: (isInstrument && theme.isMultiColorSpectrum) ? theme.accentQuaternary : theme.accentSecondary, tabular: isInstrument)
+                            .lineLimit(1)
+                        if effectiveCliffs > 0 {
+                            let cliffCostStr = formatCostTabular(effectiveCliffCost)
+                            monoText("· CLIFF \(effectiveCliffs) (-\(cliffCostStr))", isInstrument ? 8.5 : 9, weight: isInstrument ? .semibold : .bold, color: theme.signalAmber, tabular: true)
+                                .lineLimit(1)
+                                .help("Cache Cliffs: \(effectiveCliffs) turns · \(cliffCostStr) excess uncached input")
+                        }
+                    }
+                } else if !isCost && effectiveCliffs > 0 {
+                    let cliffCostStr = formatCostTabular(effectiveCliffCost)
+                    monoText("CLIFF \(effectiveCliffs) (-\(cliffCostStr))", isInstrument ? 8.5 : 9, weight: isInstrument ? .semibold : .bold, color: theme.signalAmber, tabular: true)
+                        .lineLimit(1)
+                        .help("Cache Cliffs: \(effectiveCliffs) turns · \(cliffCostStr) excess uncached input")
                 }
             }
 
