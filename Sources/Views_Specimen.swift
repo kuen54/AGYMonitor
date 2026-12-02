@@ -264,7 +264,7 @@ struct ArchivalSpecimenCardView: View {
             var rings = Path(), wk = Path(), we = Path(), hi = Path()
             for i in 0..<7 { rings.addEllipse(in: .centered(at: center, radius: ringR(i))) }
             ctx.stroke(rings, with: .color(theme.hairline.opacity(0.75)), lineWidth: 0.65)
-            let peakArc = snapshot.polarArcs.filter(\.inMonth).max { $0.interval.durationSeconds < $1.interval.durationSeconds }
+            let peakArc = InstrumentMath.peakPolarArc(in: snapshot.polarArcs)
             for arc in snapshot.polarArcs {
                 let r = ringR(arc.dayIndex)
                 if arc.dayKey == snapshot.todayKey || arc == peakArc { hi.addArcSegment(center: center, radius: r, start: arc.startAngle, end: arc.endAngle) }

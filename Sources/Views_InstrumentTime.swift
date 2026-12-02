@@ -246,7 +246,7 @@ struct PolarChronometerWeekChart: View {
         let rendered = TimeLogic.renderedDayKeys(dayKeys, monthPrefix: prefix, days: timeData.days), todayKey = AppDate.dayKey(Date())
         let weekTotal = TimeLogic.totalSeconds(in: timeData.days, dayKeys: rendered)
         let arcs = PolarWeekArcsCache.arcs(dayKeys: dayKeys, days: timeData.days, monthPrefix: prefix)
-        let peakArc = arcs.filter { $0.inMonth && $0.interval.durationSeconds > 0 }.max { $0.interval.durationSeconds < $1.interval.durationSeconds }
+        let peakArc = InstrumentMath.peakPolarArc(in: arcs)
         let symbols = mondayFirstWeekdaySymbols(loc), inScope = inspection.scopeDayKeys.isEmpty || inspection.scopeDayKeys == dayKeys
         let hoveredArc = inScope ? inspection.hoveredArc.flatMap { arcs.contains($0) ? $0 : nil } : nil
         let hoveredDayKey = inScope ? inspection.hoveredDayKey : nil, pinnedDayKey = inScope ? inspection.pinnedDayKey : nil
@@ -455,12 +455,11 @@ struct PolarChronometerWeekChart: View {
             ctx.strokeIfNonEmpty(sepRing, color: theme.hairlineStrong.opacity(theme.isDark ? 0.62 : 0.52), lineWidth: 0.65, dash: [2.2, 2.8])
             ctx.strokeIfNonEmpty(accRings, color: theme.accent.opacity(anyFocus ? (theme.isDark ? 0.58 : 0.48) : (theme.isDark ? 0.52 : 0.42)), lineWidth: 0.9)
 
-            var outMonth = Path(), wk = PolarArcBatch(), we = PolarArcBatch(), pk = PolarArcBatch(), td = PolarArcBatch(), foc = PolarArcBatch()
+            var wk = PolarArcBatch(), we = PolarArcBatch(), pk = PolarArcBatch(), td = PolarArcBatch(), foc = PolarArcBatch()
             var byModel: [ModelClass: PolarArcBatch] = [:]
             for arc in arcs {
                 let r = ringR(arc.dayIndex)
                 if hoveredArc == arc || (hoveredArc == nil && activeUserKey != nil && activeUserKey == arc.dayKey) { foc.append(center: center, radius: r, start: arc.startAngle, end: arc.endAngle, railOffset: railOffset) }
-                else if !arc.inMonth { outMonth.addArcSegment(center: center, radius: r, start: arc.startAngle, end: arc.endAngle) }
                 else if arc.dayKey == todayKey && !anyFocus { td.append(center: center, radius: r, start: arc.startAngle, end: arc.endAngle, railOffset: railOffset) }
                 else if arc == peakArc && !theme.isMultiColorSpectrum { pk.append(center: center, radius: r, start: arc.startAngle, end: arc.endAngle, railOffset: railOffset) }
                 else if theme.isMultiColorSpectrum {
@@ -470,7 +469,6 @@ struct PolarChronometerWeekChart: View {
                 } else if arc.dayIndex >= 5 { we.append(center: center, radius: r, start: arc.startAngle, end: arc.endAngle, railOffset: railOffset) }
                 else { wk.append(center: center, radius: r, start: arc.startAngle, end: arc.endAngle, railOffset: railOffset) }
             }
-            ctx.strokeIfNonEmpty(outMonth, color: theme.inkMuted.opacity(anyFocus ? 0.14 : 0.28), lineWidth: 1.8)
             if theme.isMultiColorSpectrum {
                 for mc in ModelClass.allCases {
                     let c = theme.modelColor(mc)

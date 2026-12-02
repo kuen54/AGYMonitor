@@ -329,6 +329,10 @@ public enum InstrumentMath {
         return out
     }
 
+    public static func peakPolarArc(in arcs: [PolarArc]) -> PolarArc? {
+        arcs.filter { $0.interval.durationSeconds > 0 }.max { $0.interval.durationSeconds < $1.interval.durationSeconds }
+    }
+
     public static func polarRingRadius(dayIndex: Int, outerRadius: Double, ringStep: Double, weekendGap: Double = 0.0) -> Double {
         let base = (outerRadius.isFinite ? outerRadius : 0.0) - Double(dayIndex) * (ringStep.isFinite ? ringStep : 0.0)
         return dayIndex >= 5 ? base - (weekendGap.isFinite ? weekendGap : 0.0) : base

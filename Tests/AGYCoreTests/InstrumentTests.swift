@@ -804,4 +804,22 @@ struct InstrumentTests {
         #expect(InstrumentMath.yearContourCell(x: .nan, y: 10, width: 100, height: 50, padY: 4) == nil)
         #expect(InstrumentMath.yearContourCell(x: .infinity, y: .infinity, width: 100, height: 50, padY: .nan) == nil)
     }
+
+    @Test("peakPolarArc includes cross-month week days and matches TimeLogic.longestIntervalSeconds")
+    func crossMonthWeekPolarPeakMatchesLongest() {
+        let dayKeys = ["2026-11-30", "2026-12-01", "2026-12-02", "2026-12-03", "2026-12-04", "2026-12-05", "2026-12-06"]
+        let monLong = ActiveInterval(startSec: 52_407, endSec: 69_532, model: "neon") // 4.76h on Nov 30 (out-of-month Monday)
+        let wedShorter = ActiveInterval(startSec: 44_400, endSec: 55_980, model: "carbon") // 3.22h on Dec 02
+        let days: [String: DayTimeUsage] = [
+            "2026-11-30": DayTimeUsage(intervals: [monLong], totalSeconds: monLong.durationSeconds),
+            "2026-12-02": DayTimeUsage(intervals: [wedShorter], totalSeconds: wedShorter.durationSeconds),
+        ]
+        let rendered = TimeLogic.renderedDayKeys(dayKeys, monthPrefix: "2026-12-", days: days)
+        let arcs = InstrumentMath.buildPolarWeekArcs(dayKeys: dayKeys, days: days, monthPrefix: "2026-12-")
+        let peak = InstrumentMath.peakPolarArc(in: arcs)
+
+        #expect(arcs.contains { $0.dayKey == "2026-11-30" && $0.dayIndex == 0 && !$0.inMonth })
+        #expect(peak?.dayKey == "2026-11-30")
+        #expect(peak?.interval.durationSeconds == TimeLogic.longestIntervalSeconds(in: days, dayKeys: rendered))
+    }
 }
