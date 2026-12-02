@@ -1,526 +1,183 @@
-import Foundation
 import AppKit
 import Darwin
-
-// MARK: - Session Jumper (app layer)
-//
-// Click-to-jump: focus/raise the terminal window & tab/pane owning an `agy` CLI
-// session (Otty via `otty-cli`, Apple Terminal & iTerm2 via TTY AppleScript,
-// WezTerm via `wezterm cli`, Ghostty/Kitty/Alacritty via app activation), OR
-// activate `Antigravity` / `Antigravity IDE` for Desktop & IDE conversations.
-// App-only — NEVER part of AGYCore.
+import Foundation
 
 enum JumpOutcome: Equatable {
-    case focusedPane               // landed on the exact pane/tab or GUI app
-    case appOnly(JumpReason)       // could only bring the terminal app forward
-    case failed(JumpReason)        // couldn't activate target
+    case focusedPane
+    case appOnly(JumpReason)
+    case failed(JumpReason)
 }
 
 enum JumpReason: String, Equatable {
-    case ambiguous
-    case permissionDenied
-    case unsupported
-    case noTarget
-    case launchFailed
+    case ambiguous, permissionDenied, unsupported, noTarget, launchFailed
 }
 
+/// Click-to-jump: focuses exact terminal pane/tab or raises Desktop/IDE app.
 final class SessionJumper {
-    /// Concurrent queue so rapid clicks genuinely supersede a blocked 30s `osascript`
-    /// TCC prompt via `JumpRequestGate` without queueing behind the stalled request.
-    private let queue = DispatchQueue(
-        label: "com.kuen54.AGYMonitor.jump",
-        qos: .userInitiated,
-        attributes: .concurrent
-    )
+    private let queue = DispatchQueue(label: "com.kuen54.AGYMonitor.jump", qos: .userInitiated, attributes: .concurrent)
     private let gateLock = NSLock()
     private var requestGate = JumpRequestGate()
     private var activeOsascriptPid: pid_t = 0
 
-    func jump(
-        session: SessionInfo,
-        target: SessionTarget,
-        knownTitle: String? = nil,
-        completion: ((JumpOutcome) -> Void)? = nil
-    ) {
-        gateLock.lock()
-        let generation = requestGate.beginRequest()
-        let stalePid = activeOsascriptPid
-        activeOsascriptPid = 0
-        gateLock.unlock()
-
-        if stalePid > 0 {
-            kill(stalePid, SIGTERM)
+    func jump(session: SessionInfo, target: SessionTarget, knownTitle: String? = nil, completion: ((JumpOutcome) -> Void)? = nil) {
+        let (gen, stalePid) = gateLock.withLock { () -> (Int, pid_t) in
+            let g = requestGate.beginRequest(), old = activeOsascriptPid
+            activeOsascriptPid = 0
+            return (g, old)
         }
+        if stalePid > 0 { kill(stalePid, SIGTERM) }
 
         queue.async { [weak self] in
-            guard let self = self else { return }
-            guard self.isLatestRequest(generation) else { return }
-            self.perform(
-                session: session,
-                target: target,
-                knownTitle: knownTitle,
-                generation: generation
-            ) { [weak self] outcome in
-                guard let self = self, self.isLatestRequest(generation) else { return }
-                guard let completion = completion else { return }
-                if Thread.isMainThread {
-                    completion(outcome)
-                } else {
-                    DispatchQueue.main.async { [weak self] in
-                        guard let self = self, self.isLatestRequest(generation) else { return }
-                        completion(outcome)
-                    }
-                }
+            guard let self = self, self.isLatest(gen) else { return }
+            self.perform(session: session, target: target, knownTitle: knownTitle, gen: gen) { [weak self] outcome in
+                guard let self = self, self.isLatest(gen), let completion = completion else { return }
+                if Thread.isMainThread { completion(outcome) }
+                else { DispatchQueue.main.async { [weak self] in if self?.isLatest(gen) == true { completion(outcome) } } }
             }
         }
     }
 
-    private func isLatestRequest(_ generation: Int) -> Bool {
-        gateLock.lock()
-        defer { gateLock.unlock() }
-        return requestGate.isLatest(generation)
-    }
+    private func isLatest(_ gen: Int) -> Bool { gateLock.withLock { requestGate.isLatest(gen) } }
 
-    // MARK: - Dispatch by surface / terminal
-
-    private func perform(
-        session: SessionInfo,
-        target: SessionTarget,
-        knownTitle: String?,
-        generation: Int,
-        completion: @escaping (JumpOutcome) -> Void
-    ) {
-        guard isLatestRequest(generation) else { return }
-
-        if isDesktopOrIDESession(session: session, target: target) {
-            jumpAntigravityApp(
-                session: session,
-                target: target,
-                generation: generation,
-                completion: completion
+    private func perform(session: SessionInfo, target: SessionTarget, knownTitle: String?, gen: Int, completion: @escaping (JumpOutcome) -> Void) {
+        guard isLatest(gen) else { return }
+        let surface = target.surface ?? session.entrypoint ?? ""
+        if surface == "antigravity" || surface == "antigravity-ide" || target.terminal == .antigravity
+            || (target.terminal == .unknown && target.appName?.lowercased().contains("antigravity") == true) {
+            let isIDE = surface == "antigravity-ide" || target.appName?.lowercased().contains("ide") == true
+            activateOrLaunch(
+                pid: target.appPid,
+                bundleIds: [target.bundleId, isIDE ? "com.google.antigravity.ide" : "com.google.antigravity", isIDE ? "com.google.antigravity-ide" : nil].compactMap { $0 },
+                names: isIDE ? ["Antigravity IDE", "Antigravity"] : ["Antigravity", "Antigravity IDE"],
+                appPaths: isIDE ? ["/Applications/Antigravity IDE.app", "/Applications/Antigravity.app"] : ["/Applications/Antigravity.app", "/Applications/Antigravity IDE.app"],
+                bundleId: target.bundleId, appName: target.appName, gen: gen, onSuccess: .focusedPane, completion: completion
             )
             return
         }
-
         switch target.terminal {
-        case .otty:
-            jumpOtty(
-                session: session,
-                target: target,
-                knownTitle: knownTitle,
-                generation: generation,
-                completion: completion
-            )
-        case .appleTerminal:
-            jumpAppleScript(target: target, kind: .appleTerminal, generation: generation, completion: completion)
-        case .iterm2:
-            jumpAppleScript(target: target, kind: .iterm2, generation: generation, completion: completion)
-        case .ghostty:
-            jumpGhostty(target: target, generation: generation, completion: completion)
-        case .wezterm:
-            jumpWezterm(target: target, generation: generation, completion: completion)
-        case .kitty:
-            jumpKitty(target: target, generation: generation, completion: completion)
-        case .alacritty:
-            activateApp(target, reason: .unsupported, generation: generation, completion: completion)
-        case .antigravity:
-            jumpAntigravityApp(
-                session: session,
-                target: target,
-                generation: generation,
-                completion: completion
-            )
-        case .unknown:
-            // Also handle CLI inside Antigravity IDE's integrated terminal cleanly
-            if let appName = target.appName?.lowercased(), appName.contains("antigravity") {
-                jumpAntigravityApp(
-                    session: session,
-                    target: target,
-                    generation: generation,
-                    completion: completion
-                )
-                return
-            }
-            activateApp(
-                target,
-                reason: target.multiplexed ? .ambiguous : .unsupported,
-                generation: generation,
-                completion: completion
-            )
+        case .otty:                   jumpOtty(session: session, target: target, knownTitle: knownTitle, gen: gen, completion: completion)
+        case .appleTerminal, .iterm2: jumpAppleScript(target: target, kind: target.terminal, gen: gen, completion: completion)
+        case .wezterm:                jumpWezterm(target: target, gen: gen, completion: completion)
+        case .ghostty, .kitty:        activateApp(target, reason: .ambiguous, gen: gen, completion: completion)
+        case .alacritty:              activateApp(target, reason: .unsupported, gen: gen, completion: completion)
+        case .antigravity, .unknown:  activateApp(target, reason: target.multiplexed ? .ambiguous : .unsupported, gen: gen, completion: completion)
         }
     }
 
-    private func isDesktopOrIDESession(session: SessionInfo, target: SessionTarget) -> Bool {
-        let surface = target.surface ?? session.entrypoint ?? ""
-        return surface == "antigravity" || surface == "antigravity-ide"
-    }
-
-    // MARK: - Antigravity Desktop & Antigravity IDE Activation
-
-    private func jumpAntigravityApp(
-        session: SessionInfo,
-        target: SessionTarget,
-        generation: Int,
-        completion: @escaping (JumpOutcome) -> Void
-    ) {
-        let surface = target.surface ?? session.entrypoint ?? ""
-        let preferIDE = surface == "antigravity-ide"
-            || (target.appName?.lowercased().contains("ide") == true)
-
-        let candidateBundleIds: [String] = [
-            target.bundleId,
-            preferIDE ? "com.google.antigravity.ide" : "com.google.antigravity",
-            preferIDE ? "com.google.antigravity-ide" : nil,
-        ].compactMap { $0 }
-
-        let targetNames = preferIDE
-            ? ["Antigravity IDE", "Antigravity"]
-            : ["Antigravity", "Antigravity IDE"]
-
-        // 1 & 2. Activate running PID, bundle ID, or localized name asynchronously on main (never `main.sync`).
-        DispatchQueue.main.async { [weak self] in
-            guard let self = self, self.isLatestRequest(generation) else { return }
-
-            if let pid = target.appPid, pid > 0,
-               let running = NSRunningApplication(processIdentifier: pid_t(pid)),
-               self.activateRunningApp(running) {
-                completion(.focusedPane)
-                return
-            }
-
-            for bid in candidateBundleIds {
-                if let running = NSRunningApplication.runningApplications(withBundleIdentifier: bid).first,
-                   self.activateRunningApp(running) {
-                    completion(.focusedPane)
-                    return
-                }
-            }
-
-            for want in targetNames {
-                if let running = NSWorkspace.shared.runningApplications.first(where: {
-                    $0.localizedName?.caseInsensitiveCompare(want) == .orderedSame
-                }), self.activateRunningApp(running) {
-                    completion(.focusedPane)
-                    return
-                }
-            }
-
-            // 3. Launch / bring forward app bundle via `/usr/bin/open` off-main
-            self.queue.async { [weak self] in
-                guard let self = self, self.isLatestRequest(generation) else { return }
-                let appPaths = preferIDE
-                    ? ["/Applications/Antigravity IDE.app", "/Applications/Antigravity.app"]
-                    : ["/Applications/Antigravity.app", "/Applications/Antigravity IDE.app"]
-
-                for appPath in appPaths where FileManager.default.fileExists(atPath: appPath) {
-                    guard self.isLatestRequest(generation) else { return }
-                    if let (s, _) = self.run("/usr/bin/open", ["-a", appPath]), s == 0 {
-                        completion(.focusedPane)
-                        return
-                    }
-                }
-                if let bid = target.bundleId, self.isLatestRequest(generation),
-                   let (s, _) = self.run("/usr/bin/open", ["-b", bid]), s == 0 {
-                    completion(.focusedPane)
-                    return
-                }
-                if let name = target.appName, self.isLatestRequest(generation),
-                   let (s, _) = self.run("/usr/bin/open", ["-a", name]), s == 0 {
-                    completion(.focusedPane)
-                    return
-                }
-                completion(.failed(.launchFailed))
-            }
-        }
-    }
-
-    // MARK: - Otty (zero TCC)
-
-    private func jumpOtty(
-        session: SessionInfo,
-        target: SessionTarget,
-        knownTitle: String?,
-        generation: Int,
-        completion: @escaping (JumpOutcome) -> Void
-    ) {
-        guard let cli = ottyCliPath(target) else {
-            activateApp(target, reason: .unsupported, generation: generation, completion: completion)
+    private func jumpOtty(session: SessionInfo, target: SessionTarget, knownTitle: String?, gen: Int, completion: @escaping (JumpOutcome) -> Void) {
+        let cliPaths = [target.bundleId.flatMap(NSWorkspace.shared.urlForApplication(withBundleIdentifier:))?.appendingPathComponent("Contents/MacOS/otty-cli").path, "/Applications/Otty.app/Contents/MacOS/otty-cli"].compactMap { $0 }
+        guard let cli = cliPaths.first(where: { FileManager.default.isExecutableFile(atPath: $0) }) else {
+            activateApp(target, reason: .unsupported, gen: gen, completion: completion)
             return
         }
-        guard isLatestRequest(generation),
-              let (_, listOut) = run(cli, ["pane", "list", "--json"]),
-              let panes = SessionLogic.parseOttyPanes(listOut) else {
-            guard isLatestRequest(generation) else { return }
-            activateApp(target, reason: .ambiguous, generation: generation, completion: completion)
+        guard isLatest(gen), let (_, out) = run(cli, ["pane", "list", "--json"]),
+              let panes = SessionLogic.parseOttyPanes(out), isLatest(gen) else {
+            if isLatest(gen) { activateApp(target, reason: .ambiguous, gen: gen, completion: completion) }
             return
         }
-        guard isLatestRequest(generation) else { return }
-        let aiTitle = (knownTitle?.isEmpty == false)
-            ? knownTitle
-            : AITitleReader.latestAITitle(sessionId: session.sessionId)
-        switch SessionLogic.matchOttyPane(cwd: session.cwd, title: aiTitle, panes: panes) {
-        case .exact(let paneId):
-            guard isLatestRequest(generation) else { return }
+        let title = (knownTitle?.isEmpty == false) ? knownTitle : AITitleReader.latestAITitle(sessionId: session.sessionId)
+        if case .exact(let paneId) = SessionLogic.matchOttyPane(cwd: session.cwd, title: title, panes: panes) {
+            guard isLatest(gen) else { return }
             _ = run(cli, ["pane", "focus", paneId, "--json"])
-            activatePidAsync(target, generation: generation)
+            activatePidAsync(target.appPid, gen: gen)
             completion(.focusedPane)
-        case .ambiguous, .none:
-            activateApp(target, reason: .ambiguous, generation: generation, completion: completion)
+        } else {
+            activateApp(target, reason: .ambiguous, gen: gen, completion: completion)
         }
     }
 
-    private func ottyCliPath(_ target: SessionTarget) -> String? {
-        var candidates: [String] = []
-        if let id = target.bundleId,
-           let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: id) {
-            candidates.append(url.appendingPathComponent("Contents/MacOS/otty-cli").path)
-        }
-        candidates.append("/Applications/Otty.app/Contents/MacOS/otty-cli")
-        return candidates.first { FileManager.default.isExecutableFile(atPath: $0) }
-    }
-
-    // MARK: - Apple Terminal / iTerm2 (AppleScript, exact by TTY)
-
-    private func jumpAppleScript(
-        target: SessionTarget,
-        kind: TerminalKind,
-        generation: Int,
-        completion: @escaping (JumpOutcome) -> Void
-    ) {
+    private func jumpAppleScript(target: SessionTarget, kind: TerminalKind, gen: Int, completion: @escaping (JumpOutcome) -> Void) {
         guard let dev = SessionLogic.devTTY(target.tty) else {
-            activateApp(target, reason: .noTarget, generation: generation, completion: completion)
+            activateApp(target, reason: .noTarget, gen: gen, completion: completion)
             return
         }
-        let script = kind == .iterm2
-            ? SessionLogic.itermFocusScript(devTTY: dev)
-            : SessionLogic.appleTerminalFocusScript(devTTY: dev)
-        guard let res = runCancellableOsascript(script, generation: generation, timeout: 30.0) else {
-            guard isLatestRequest(generation) else { return }
-            activateApp(target, reason: .unsupported, generation: generation, completion: completion)
-            return
-        }
-        guard isLatestRequest(generation) else { return }
-        if res.timedOut {
-            activateApp(target, reason: .ambiguous, generation: generation, completion: completion)
-            return
-        }
-        let out = res.output.trimmingCharacters(in: .whitespacesAndNewlines)
-        if res.status == 0 {
-            if out == "ok" {
-                completion(.focusedPane)
-                return
+        let script = kind == .iterm2 ? SessionLogic.itermFocusScript(devTTY: dev) : SessionLogic.appleTerminalFocusScript(devTTY: dev)
+        let res = ProcessRunner.runDetailed(
+            "/usr/bin/osascript", ["-e", script], timeout: 30.0,
+            onStart: { [weak self] pid in
+                self?.gateLock.withLock {
+                    guard let self = self, self.requestGate.isLatest(gen) else { return false }
+                    self.activeOsascriptPid = pid
+                    return true
+                } ?? false
+            },
+            onExit: { [weak self] pid in
+                self?.gateLock.withLock { if self?.activeOsascriptPid == pid { self?.activeOsascriptPid = 0 } }
             }
-            activateApp(target, reason: .ambiguous, generation: generation, completion: completion)
+        )
+        guard isLatest(gen) else { return }
+        guard let res = res else {
+            activateApp(target, reason: .unsupported, gen: gen, completion: completion)
             return
         }
-        activateApp(target, reason: .permissionDenied, generation: generation, completion: completion)
-    }
-
-    /// Runs `/usr/bin/osascript -e <script>` while registering its PID under `gateLock`
-    /// so a newer click immediately sends `SIGTERM` and supersedes a blocked TCC prompt.
-    private func runCancellableOsascript(
-        _ script: String,
-        generation: Int,
-        timeout: TimeInterval
-    ) -> (status: Int32, output: String, timedOut: Bool)? {
-        guard isLatestRequest(generation) else { return nil }
-        let task = Process()
-        task.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
-        task.arguments = ["-e", script]
-        let outPipe = Pipe()
-        task.standardOutput = outPipe
-        task.standardError = FileHandle.nullDevice
-        do {
-            try task.run()
-        } catch {
-            return nil
-        }
-
-        let pid = task.processIdentifier
-        gateLock.lock()
-        let stillLatest = requestGate.isLatest(generation)
-        if stillLatest {
-            activeOsascriptPid = pid
-        }
-        gateLock.unlock()
-
-        if !stillLatest {
-            if pid > 0 { kill(pid, SIGTERM) }
-            _ = (try? outPipe.fileHandleForReading.readToEnd()) ?? Data()
-            task.waitUntilExit()
-            return nil
-        }
-
-        let stateLock = NSLock()
-        var finished = false
-        var timedOut = false
-        var killWork: DispatchWorkItem?
-
-        let watchdog = DispatchWorkItem {
-            stateLock.lock()
-            let alreadyDone = finished
-            if !alreadyDone { timedOut = true }
-            stateLock.unlock()
-            guard !alreadyDone, pid > 0 else { return }
-
-            kill(pid, SIGTERM)
-            let escalator = DispatchWorkItem {
-                stateLock.lock()
-                let done = finished
-                stateLock.unlock()
-                if !done && pid > 0 {
-                    kill(pid, SIGKILL)
-                }
-            }
-            stateLock.lock()
-            if !finished {
-                killWork = escalator
-                stateLock.unlock()
-                DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 2.0, execute: escalator)
-            } else {
-                stateLock.unlock()
-            }
-        }
-        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + timeout, execute: watchdog)
-
-        let data = (try? outPipe.fileHandleForReading.readToEnd()) ?? Data()
-        task.waitUntilExit()
-
-        stateLock.lock()
-        finished = true
-        let didTimeout = timedOut
-        let pendingKill = killWork
-        killWork = nil
-        stateLock.unlock()
-
-        watchdog.cancel()
-        pendingKill?.cancel()
-
-        gateLock.lock()
-        if activeOsascriptPid == pid {
-            activeOsascriptPid = 0
-        }
-        gateLock.unlock()
-
-        guard let out = String(data: data, encoding: .utf8) else { return nil }
-        return (task.terminationStatus, out, didTimeout)
-    }
-
-    // MARK: - Ghostty / WezTerm / Kitty
-
-    private func jumpGhostty(
-        target: SessionTarget,
-        generation: Int,
-        completion: @escaping (JumpOutcome) -> Void
-    ) {
-        activateApp(target, reason: .ambiguous, generation: generation, completion: completion)
-    }
-
-    private func jumpWezterm(
-        target: SessionTarget,
-        generation: Int,
-        completion: @escaping (JumpOutcome) -> Void
-    ) {
-        guard let dev = SessionLogic.devTTY(target.tty), let cli = which("wezterm") else {
-            activateApp(
-                target,
-                reason: target.tty == nil ? .noTarget : .unsupported,
-                generation: generation,
-                completion: completion
-            )
-            return
-        }
-        guard isLatestRequest(generation),
-              let (_, listJSON) = run(cli, ["cli", "list", "--format", "json"]) else {
-            guard isLatestRequest(generation) else { return }
-            activateApp(target, reason: .ambiguous, generation: generation, completion: completion)
-            return
-        }
-        guard isLatestRequest(generation) else { return }
-        if let paneId = SessionLogic.matchWeztermPaneId(devTTY: dev, jsonString: listJSON) {
-            _ = run(cli, ["cli", "activate-pane", "--pane-id", paneId])
-            activatePidAsync(target, generation: generation)
+        if !res.timedOut && res.status == 0 && res.output.trimmingCharacters(in: .whitespacesAndNewlines) == "ok" {
             completion(.focusedPane)
+        } else {
+            activateApp(target, reason: (res.timedOut || res.status == 0) ? .ambiguous : .permissionDenied, gen: gen, completion: completion)
+        }
+    }
+
+    private func jumpWezterm(target: SessionTarget, gen: Int, completion: @escaping (JumpOutcome) -> Void) {
+        guard let dev = SessionLogic.devTTY(target.tty), let cli = which("wezterm") else {
+            activateApp(target, reason: target.tty == nil ? .noTarget : .unsupported, gen: gen, completion: completion)
             return
         }
-        activateApp(target, reason: .ambiguous, generation: generation, completion: completion)
+        guard isLatest(gen), let (_, json) = run(cli, ["cli", "list", "--format", "json"]), isLatest(gen) else {
+            if isLatest(gen) { activateApp(target, reason: .ambiguous, gen: gen, completion: completion) }
+            return
+        }
+        if let paneId = SessionLogic.matchWeztermPaneId(devTTY: dev, jsonString: json) {
+            _ = run(cli, ["cli", "activate-pane", "--pane-id", paneId])
+            activatePidAsync(target.appPid, gen: gen)
+            completion(.focusedPane)
+        } else {
+            activateApp(target, reason: .ambiguous, gen: gen, completion: completion)
+        }
     }
 
-    private func jumpKitty(
-        target: SessionTarget,
-        generation: Int,
-        completion: @escaping (JumpOutcome) -> Void
-    ) {
-        activateApp(target, reason: .ambiguous, generation: generation, completion: completion)
+    private func activateApp(_ target: SessionTarget, reason: JumpReason, gen: Int, completion: @escaping (JumpOutcome) -> Void) {
+        activateOrLaunch(pid: target.appPid, bundleIds: [], names: [], appPaths: [], bundleId: target.bundleId, appName: target.appName, gen: gen, onSuccess: .appOnly(reason), completion: completion)
     }
 
-    // MARK: - Universal Fallback: Raise Owning App
-
-    private func activateApp(
-        _ target: SessionTarget,
-        reason: JumpReason,
-        generation: Int,
-        completion: @escaping (JumpOutcome) -> Void
+    private func activateOrLaunch(
+        pid: Int?, bundleIds: [String], names: [String], appPaths: [String],
+        bundleId: String?, appName: String?, gen: Int, onSuccess: JumpOutcome, completion: @escaping (JumpOutcome) -> Void
     ) {
         DispatchQueue.main.async { [weak self] in
-            guard let self = self, self.isLatestRequest(generation) else { return }
-            if let pid = target.appPid, pid > 0,
-               let app = NSRunningApplication(processIdentifier: pid_t(pid)),
-               self.activateRunningApp(app) {
-                completion(.appOnly(reason))
+            guard let self = self, self.isLatest(gen) else { return }
+            let activated = (pid.flatMap { $0 > 0 ? NSRunningApplication(processIdentifier: pid_t($0)) : nil }?.activateCompat() == true)
+                || bundleIds.contains { NSRunningApplication.runningApplications(withBundleIdentifier: $0).first?.activateCompat() == true }
+                || names.contains { w in NSWorkspace.shared.runningApplications.first { $0.localizedName?.caseInsensitiveCompare(w) == .orderedSame }?.activateCompat() == true }
+            if activated {
+                completion(onSuccess)
                 return
             }
             self.queue.async { [weak self] in
-                guard let self = self, self.isLatestRequest(generation) else { return }
-                if let id = target.bundleId, let (s, _) = self.run("/usr/bin/open", ["-b", id]), s == 0 {
-                    completion(.appOnly(reason))
-                    return
-                }
-                if let name = target.appName, self.isLatestRequest(generation),
-                   let (s, _) = self.run("/usr/bin/open", ["-a", name]), s == 0 {
-                    completion(.appOnly(reason))
-                    return
-                }
-                completion(.failed(.launchFailed))
+                guard let self = self else { return }
+                var ok = false
+                for p in appPaths where !ok && AppFS.stat(p) != nil && self.isLatest(gen) { ok = self.run("/usr/bin/open", ["-a", p])?.0 == 0 }
+                if !ok, let bid = bundleId, self.isLatest(gen) { ok = self.run("/usr/bin/open", ["-b", bid])?.0 == 0 }
+                if !ok, let name = appName, self.isLatest(gen) { ok = self.run("/usr/bin/open", ["-a", name])?.0 == 0 }
+                if self.isLatest(gen) { completion(ok ? onSuccess : .failed(.launchFailed)) }
             }
         }
     }
 
-    private func activatePidAsync(_ target: SessionTarget, generation: Int) {
-        guard let pid = target.appPid, pid > 0 else { return }
+    private func activatePidAsync(_ pid: Int?, gen: Int) {
+        guard let pid = pid, pid > 0 else { return }
         DispatchQueue.main.async { [weak self] in
-            guard let self = self, self.isLatestRequest(generation) else { return }
-            if let app = NSRunningApplication(processIdentifier: pid_t(pid)) {
-                self.activateRunningApp(app)
-            }
+            if self?.isLatest(gen) == true { NSRunningApplication(processIdentifier: pid_t(pid))?.activateCompat() }
         }
     }
-
-    @discardableResult
-    private func activateRunningApp(_ app: NSRunningApplication) -> Bool {
-        if #available(macOS 14.0, *) {
-            return app.activate()
-        } else {
-            return app.activate(options: .activateIgnoringOtherApps)
-        }
-    }
-
-    // MARK: - Process Helpers
 
     private func which(_ name: String) -> String? {
-        let common = ["/opt/homebrew/bin/\(name)", "/usr/local/bin/\(name)", "/usr/bin/\(name)"]
-        if let direct = common.first(where: { FileManager.default.isExecutableFile(atPath: $0) }) {
-            return direct
-        }
-        guard let (status, out) = run("/usr/bin/which", [name]), status == 0 else { return nil }
-        let path = out.trimmingCharacters(in: .whitespacesAndNewlines)
-        return path.isEmpty ? nil : path
+        if let d = ["/opt/homebrew/bin/\(name)", "/usr/local/bin/\(name)", "/usr/bin/\(name)"].first(where: { FileManager.default.isExecutableFile(atPath: $0) }) { return d }
+        guard let (status, out) = run("/usr/bin/which", [name]), status == 0, !out.isEmpty else { return nil }
+        return out
     }
 
     @discardableResult
-    private func run(_ launchPath: String, _ args: [String],
-                     timeout: TimeInterval = 5.0) -> (Int32, String)? {
-        guard let r = ProcessRunner.run(launchPath, args, timeout: timeout) else { return nil }
-        return (r.status, r.output.trimmingCharacters(in: .whitespacesAndNewlines))
+    private func run(_ launchPath: String, _ args: [String], timeout: TimeInterval = 5.0) -> (Int32, String)? {
+        ProcessRunner.run(launchPath, args, timeout: timeout).map { ($0.status, $0.output.trimmingCharacters(in: .whitespacesAndNewlines)) }
     }
 }

@@ -2,76 +2,37 @@ import AppKit
 import SwiftUI
 import UniformTypeIdentifiers
 
-// MARK: - Specimen PNG Renderer (@2x ImageRenderer)
-
 enum SpecimenPNGExporter {
-    /// Renders `ArchivalSpecimenCardView` at Retina `@2x` scale (`1200×1500` or `1600×900` px)
-    /// into crisp PNG bytes and an `NSImage`.
     @MainActor
-    static func render(
-        snapshot: SpecimenCardSnapshot,
-        aspect: SpecimenAspect
-    ) -> (pngData: Data, image: NSImage)? {
-        let card = ArchivalSpecimenCardView(snapshot: snapshot, aspect: aspect)
-            .environment(\.telemetryStaticRender, true)
-        let renderer = ImageRenderer(content: card)
+    static func render(snapshot: SpecimenCardSnapshot, aspect: SpecimenAspect) -> (pngData: Data, image: NSImage)? {
+        let renderer = ImageRenderer(content: ArchivalSpecimenCardView(snapshot: snapshot, aspect: aspect).environment(\.telemetryStaticRender, true))
         renderer.scale = 2.0
-        guard let cgImage = renderer.cgImage else { return nil }
-
-        let rep = NSBitmapImageRep(cgImage: cgImage)
-        guard let pngData = rep.representation(using: .png, properties: [:]) else { return nil }
-        let logical = aspect.logicalSize
-        let image = NSImage(cgImage: cgImage, size: NSSize(width: logical.width, height: logical.height))
-        return (pngData, image)
+        guard let cg = renderer.cgImage,
+              let png = NSBitmapImageRep(cgImage: cg).representation(using: .png, properties: [:]) else { return nil }
+        return (png, NSImage(cgImage: cg, size: NSSize(width: aspect.logicalSize.width, height: aspect.logicalSize.height)))
     }
 }
-
-// MARK: - Specimen Exporter Controller Model (backed by SpecimenExporterMachine)
 
 @MainActor
 private final class SpecimenExporterModel: ObservableObject {
     @Published private(set) var state = SpecimenExporterState()
-
     weak var hostWindow: NSWindow?
-
     private var feedbackClearWork: DispatchWorkItem?
-    private var pendingSaveSnapshot: SpecimenCardSnapshot?
-    private var pendingSaveHapticsEnabled: Bool = false
+    private var pendingSave: (snapshot: SpecimenCardSnapshot, haptics: Bool)?
+    static let cursorTokens = ["specimen-aspect", "specimen-appearance", "specimen-copy", "specimen-save", "specimen-close"]
 
-    static let cursorTokens: [String] = [
-        "specimen-aspect",
-        "specimen-appearance",
-        "specimen-copy",
-        "specimen-save",
-        "specimen-close",
-    ]
-
-    func releaseCursorTokens() {
-        for token in Self.cursorTokens {
-            PointingCursorCoordinator.shared.setPointing(false, token: token)
-        }
-    }
+    func releaseCursorTokens() { Self.cursorTokens.forEach { PointingCursorCoordinator.shared.setPointing(false, token: $0) } }
 
     func dispatch(_ event: SpecimenExporterEvent) {
-        let effects = SpecimenExporterMachine.reduce(&state, event: event)
-        for effect in effects {
+        for effect in SpecimenExporterMachine.reduce(&state, event: event) {
             switch effect {
-            case .cancelFeedbackDismiss:
-                feedbackClearWork?.cancel()
-                feedbackClearWork = nil
-
+            case .cancelFeedbackDismiss: feedbackClearWork.cancelAndClear()
             case .scheduleFeedbackDismiss(let token, let delay):
-                feedbackClearWork?.cancel()
-                let work = DispatchWorkItem { [weak self] in
-                    guard let self = self else { return }
-                    self.feedbackClearWork = nil
-                    self.dispatch(.dismissFeedback(token: token))
+                feedbackClearWork.schedule(after: delay) { [weak self] in
+                    self?.feedbackClearWork = nil
+                    self?.dispatch(.dismissFeedback(token: token))
                 }
-                feedbackClearWork = work
-                DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
-
-            case .showSavePanel:
-                presentSavePanel()
+            case .showSavePanel: presentSavePanel()
             }
         }
     }
@@ -81,181 +42,99 @@ private final class SpecimenExporterModel: ObservableObject {
             dispatch(.copyFailed)
             return
         }
-        let pb = NSPasteboard.general
+        let pb = NSPasteboard.general, item = NSPasteboardItem()
         pb.clearContents()
-        let item = NSPasteboardItem()
         item.setData(rendered.pngData, forType: .png)
-        if let tiff = rendered.image.tiffRepresentation {
-            item.setData(tiff, forType: .tiff)
-        }
+        if let tiff = rendered.image.tiffRepresentation { item.setData(tiff, forType: .tiff) }
         if pb.writeObjects([item]) {
             CraftEngine.shared.tickDetent(enabled: hapticsEnabled)
             dispatch(.copySucceeded)
-        } else {
-            dispatch(.copyFailed)
-        }
+        } else { dispatch(.copyFailed) }
     }
 
     func requestSave(snapshot: SpecimenCardSnapshot, hapticsEnabled: Bool) {
         guard state.exportPhase == .idle else { return }
-        pendingSaveSnapshot = snapshot
-        pendingSaveHapticsEnabled = hapticsEnabled
+        pendingSave = (snapshot, hapticsEnabled)
         dispatch(.beginSave)
     }
 
     private func presentSavePanel() {
-        guard let snapshot = pendingSaveSnapshot else {
+        guard let (snapshot, haptics) = pendingSave else {
             dispatch(.saveCancelled)
             return
         }
-        let hapticsEnabled = pendingSaveHapticsEnabled
-        pendingSaveSnapshot = nil
-        pendingSaveHapticsEnabled = false
-
+        pendingSave = nil
         guard let rendered = SpecimenPNGExporter.render(snapshot: snapshot, aspect: state.aspect) else {
             dispatch(.saveCompleted(succeeded: false))
             return
         }
-
         let panel = NSSavePanel()
         panel.allowedContentTypes = [.png]
         panel.canCreateDirectories = true
-        panel.nameFieldStringValue = String(
-            format: "AGY-Specimen-%04d-%02d.png",
-            snapshot.year,
-            snapshot.month
-        )
-
+        panel.nameFieldStringValue = String(format: "AGY-Specimen-%04d-%02d.png", snapshot.year, snapshot.month)
         PointingCursorCoordinator.shared.setPointing(false, token: "specimen-save")
 
         let pngData = rendered.pngData
-        let handleCompletion: (NSApplication.ModalResponse) -> Void = { [weak self] response in
-            let destURL = panel.url
+        let done: (NSApplication.ModalResponse) -> Void = { [weak self] resp in
+            let url = panel.url
             Task { @MainActor [weak self] in
-                self?.handleSaveResponse(
-                    response,
-                    url: destURL,
-                    pngData: pngData,
-                    hapticsEnabled: hapticsEnabled
-                )
+                guard let self = self else { return }
+                guard resp == .OK, let dest = url else {
+                    self.dispatch(.saveCancelled)
+                    return
+                }
+                DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                    let ok = (try? pngData.write(to: dest, options: .atomic)) != nil
+                    Task { @MainActor [weak self] in
+                        if ok { CraftEngine.shared.tickDetent(enabled: haptics) }
+                        self?.dispatch(.saveCompleted(succeeded: ok))
+                    }
+                }
             }
         }
-
-        if let hostWindow = hostWindow, hostWindow.isVisible {
-            panel.beginSheetModal(for: hostWindow, completionHandler: handleCompletion)
+        if let host = hostWindow, host.isVisible {
+            panel.beginSheetModal(for: host, completionHandler: done)
         } else {
             panel.level = .modalPanel
             panel.collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary]
-            panel.begin(completionHandler: handleCompletion)
-        }
-    }
-
-    private func handleSaveResponse(
-        _ response: NSApplication.ModalResponse,
-        url: URL?,
-        pngData: Data,
-        hapticsEnabled: Bool
-    ) {
-        guard response == .OK, let destURL = url else {
-            dispatch(.saveCancelled)
-            return
-        }
-
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            let succeeded: Bool
-            do {
-                try pngData.write(to: destURL, options: .atomic)
-                succeeded = true
-            } catch {
-                succeeded = false
-            }
-            Task { @MainActor [weak self] in
-                guard let self = self else { return }
-                if succeeded {
-                    CraftEngine.shared.tickDetent(enabled: hapticsEnabled)
-                }
-                self.dispatch(.saveCompleted(succeeded: succeeded))
-            }
+            panel.begin(completionHandler: done)
         }
     }
 }
 
-// MARK: - Floating Swiss Telemetry Specimen Window Controller
-
 @MainActor
 final class SpecimenWindowController: NSObject, NSWindowDelegate {
     static let shared = SpecimenWindowController()
-
     private let model = SpecimenExporterModel()
     private var window: NSWindow?
     private weak var observedStore: UsageStore?
+    private override init() { super.init() }
 
-    private override init() {
-        super.init()
-    }
-
-    /// Opens or brings forward the floating Archival Specimen Exporter window.
-    /// Re-pressing `⌘E` while already open dispatches `.present` without replacing
-    /// `existing.contentView` or resetting the user's chosen aspect/appearance.
     func present(store: UsageStore) {
         let storeChanged = (observedStore !== store)
         observedStore = store
-        if store.viewingTimeYear != store.viewingYear || store.yearTimeDays == nil {
-            store.loadYearTime(store.viewingYear)
-        }
-
+        if store.viewingTimeYear != store.viewingYear || store.yearTimeDays == nil { store.loadYearTime(store.viewingYear) }
         model.dispatch(.present)
+        let makeHost = { NSHostingView(rootView: SpecimenExporterHostView(store: store, model: self.model) { [weak self] in self?.window?.close() }) }
 
-        if let existing = window {
-            model.hostWindow = existing
-            if storeChanged {
-                existing.contentView = NSHostingView(
-                    rootView: SpecimenExporterHostView(store: store, model: model) { [weak self] in
-                        self?.window?.close()
-                    }
-                )
-            }
-            if #available(macOS 14.0, *) {
-                NSApp.activate()
-            } else {
-                NSApp.activate(ignoringOtherApps: true)
-            }
-            if existing.isMiniaturized {
-                existing.deminiaturize(nil)
-            }
-            existing.makeKeyAndOrderFront(nil)
-            return
-        }
-
-        let hostView = SpecimenExporterHostView(store: store, model: model) { [weak self] in
-            self?.window?.close()
-        }
-        let hosting = NSHostingView(rootView: hostView)
-
-        let win = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 560, height: 690),
-            styleMask: [.titled, .closable, .miniaturizable, .fullSizeContentView],
-            backing: .buffered,
-            defer: false
-        )
-        win.titlebarAppearsTransparent = true
-        win.titleVisibility = .hidden
-        win.isMovableByWindowBackground = true
-        win.isReleasedWhenClosed = false
-        win.level = .floating
-        win.collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary]
-        win.backgroundColor = .clear
-        win.contentView = hosting
-        win.delegate = self
-        win.center()
-
-        self.window = win
+        let win = window ?? {
+            let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 560, height: 690), styleMask: [.titled, .closable, .miniaturizable, .fullSizeContentView], backing: .buffered, defer: false)
+            w.titlebarAppearsTransparent = true
+            w.titleVisibility = .hidden
+            w.isMovableByWindowBackground = true
+            w.isReleasedWhenClosed = false
+            w.level = .floating
+            w.collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary]
+            w.backgroundColor = .clear
+            w.delegate = self
+            w.center()
+            window = w
+            return w
+        }()
+        if win.contentView == nil || storeChanged { win.contentView = makeHost() }
+        if win.isMiniaturized { win.deminiaturize(nil) }
         model.hostWindow = win
-        if #available(macOS 14.0, *) {
-            NSApp.activate()
-        } else {
-            NSApp.activate(ignoringOtherApps: true)
-        }
+        NSApp.activateCompat()
         win.makeKeyAndOrderFront(nil)
     }
 
@@ -266,311 +145,147 @@ final class SpecimenWindowController: NSObject, NSWindowDelegate {
     }
 }
 
-// MARK: - Specimen Exporter Utility Window Content
-
 private struct SpecimenExporterHostView: View {
     @ObservedObject var store: UsageStore
     @ObservedObject var model: SpecimenExporterModel
     let onClose: () -> Void
-
     @Environment(\.colorScheme) private var systemScheme
 
     private var loc: Localizer { Localizer(language: store.language) }
     private var aspect: SpecimenAspect { model.state.aspect }
-    private var resolvedIsDark: Bool {
-        model.state.appearance.resolvedIsDark(systemIsDark: systemScheme == .dark)
-    }
-    private var isSaving: Bool { model.state.exportPhase == .saving }
-    private var instrumentHapticsEnabled: Bool {
-        store.visualMode == .instrument && store.craftPreferences.hapticsEnabled
-    }
-    private var theme: AGYTheme {
-        AGYTheme(preset: store.themePreset, colorScheme: resolvedIsDark ? .dark : .light, isNotch: false)
-    }
+    private var isDark: Bool { model.state.appearance.resolvedIsDark(systemIsDark: systemScheme == .dark) }
+    private var haptics: Bool { store.visualMode == .instrument && store.craftPreferences.hapticsEnabled }
+    private var theme: AGYTheme { AGYTheme(preset: store.themePreset, colorScheme: isDark ? .dark : .light, isNotch: false) }
 
-    private var feedbackDisplay: (text: String, isError: Bool)? {
-        guard let kind = model.state.feedbackKind else { return nil }
-        switch kind {
-        case .copied:
-            return (loc("specimenCopied"), false)
-        case .saved:
-            return (loc("specimenSaved"), false)
-        case .renderFailed:
-            return (loc("specimenRenderFailed"), true)
-        case .saveFailed:
-            return (loc("specimenSaveFailed"), true)
+    private var feedback: (text: String, isError: Bool)? {
+        switch model.state.feedbackKind {
+        case .copied?: return (loc("specimenCopied"), false)
+        case .saved?: return (loc("specimenSaved"), false)
+        case .renderFailed?: return (loc("specimenRenderFailed"), true)
+        case .saveFailed?: return (loc("specimenSaveFailed"), true)
+        case nil: return nil
         }
     }
 
+    private func closeSheet() {
+        PointingCursorCoordinator.shared.setPointing(false, token: "specimen-close")
+        onClose()
+    }
+
+    private func pick(_ event: SpecimenExporterEvent) {
+        model.dispatch(event)
+        CraftEngine.shared.tickDetent(enabled: haptics)
+    }
+
     var body: some View {
-        let isLoadingYear = ((store.yearTimeDays == nil || store.viewingTimeYear != store.viewingYear) && store.yearLoadPhase.isLoading)
-        let snapshot: SpecimenCardSnapshot? = isLoadingYear
-            ? nil
-            : SpecimenCardSnapshot.from(store: store, isDark: resolvedIsDark)
-        let cardSize = aspect.logicalSize
-        let previewBox = CGSize(width: 512, height: 520)
-        let previewScale = min(previewBox.width / cardSize.width, previewBox.height / cardSize.height)
+        let loadingYear = (store.yearTimeDays == nil || store.viewingTimeYear != store.viewingYear) && store.yearLoadPhase.isLoading
+        let snapshot: SpecimenCardSnapshot? = loadingYear ? nil : SpecimenCardSnapshot.from(store: store, isDark: isDark)
+        let cardSize = aspect.logicalSize, scale = min(512 / cardSize.width, 520 / cardSize.height)
+        let scaledW = cardSize.width * scale, scaledH = cardSize.height * scale
+        let doCopy = { if let s = snapshot { model.copyPNG(snapshot: s, hapticsEnabled: haptics) } }
+        let doSave = { if let s = snapshot { model.requestSave(snapshot: s, hapticsEnabled: haptics) } }
 
         VStack(spacing: 0) {
-            // Sleek Swiss Telemetry utility titlebar
             HStack(spacing: 10) {
-                Spacer()
-                    .frame(width: 62)
-
+                Spacer().frame(width: 62)
                 HStack(spacing: 6) {
-                    LogoShape()
-                        .fill(theme.accent)
-                        .frame(width: 11, height: 11)
-                    Text(loc("specimenWindowTitle").uppercased())
-                        .font(.system(size: 10, weight: .semibold, design: .monospaced))
-                        .tracking(1.3)
-                        .foregroundColor(theme.inkPrimary)
-                        .lineLimit(1)
+                    LogoShape().fill(theme.accent).frame(width: 11, height: 11)
+                    mono(loc("specimenWindowTitle"), size: 10, weight: .semibold, tracking: 1.3, color: theme.inkPrimary)
                 }
-
                 Spacer(minLength: 8)
-
-                // Aspect switcher (4:5 Portrait / 16:9 Wide)
-                HStack(spacing: 0) {
-                    ForEach(SpecimenAspect.allCases, id: \.self) { option in
-                        let selected = (aspect == option)
-                        let optionLabel = option.label(loc)
-                        Text(optionLabel.uppercased())
-                            .font(.system(size: 8.5, weight: selected ? .bold : .medium, design: .monospaced))
-                            .tracking(0.5)
-                            .foregroundColor(selected ? theme.invertedInk : theme.inkSecondary)
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 4)
-                            .background(selected ? theme.invertedBg : Color.clear)
-                            .contentShape(Rectangle())
-                            .accessibilityElement(children: .ignore)
-                            .accessibilityLabel(optionLabel)
-                            .accessibilityAddTraits(selected ? [.isButton, .isSelected] : .isButton)
-                            .onTapGesture {
-                                guard aspect != option else { return }
-                                model.dispatch(.setAspect(option))
-                                CraftEngine.shared.tickDetent(enabled: instrumentHapticsEnabled)
-                            }
-                    }
-                }
-                .overlay(Rectangle().stroke(theme.hairlineStrong, lineWidth: 0.75))
-                .onHover { inside in
-                    PointingCursorCoordinator.shared.setPointing(inside, token: "specimen-aspect")
-                }
-
-                // Light / Dark card appearance switch
-                HStack(spacing: 0) {
-                    appearanceChip(title: loc("specimenLightMode"), choice: .light)
-                    appearanceChip(title: loc("specimenDarkMode"), choice: .dark)
-                }
-                .overlay(Rectangle().stroke(theme.hairlineStrong, lineWidth: 0.75))
-                .onHover { inside in
-                    PointingCursorCoordinator.shared.setPointing(inside, token: "specimen-appearance")
-                }
+                segmented(token: "specimen-aspect", items: SpecimenAspect.allCases.map { opt in
+                    (opt.label(loc), aspect == opt, { pick(.setAspect(opt)) })
+                }, hPad: 8, size: 8.5, tracking: 0.5)
+                segmented(token: "specimen-appearance", items: [
+                    (loc("specimenLightMode"), !isDark, { pick(.setAppearance(.light)) }),
+                    (loc("specimenDarkMode"), isDark, { pick(.setAppearance(.dark)) }),
+                ], hPad: 7, size: 8.2, tracking: 0.4)
             }
-            .padding(.horizontal, 16)
-            .padding(.top, 11)
-            .padding(.bottom, 10)
-            .background(theme.canvas)
+            .padding(.horizontal, 16).padding(.top, 11).padding(.bottom, 10).background(theme.canvas)
+            Rectangle().fill(theme.hairline).frame(height: 1)
 
-            Rectangle()
-                .fill(theme.hairline)
-                .frame(height: 1)
-
-            // Live Specimen Preview Stage
             ZStack {
                 theme.surface
                 if let snapshot = snapshot {
                     ArchivalSpecimenCardView(snapshot: snapshot, aspect: aspect)
-                        .scaleEffect(previewScale)
-                        .frame(width: cardSize.width * previewScale, height: cardSize.height * previewScale)
-                        .shadow(color: Color.black.opacity(resolvedIsDark ? 0.55 : 0.16), radius: 18, x: 0, y: 8)
+                        .scaleEffect(scale).frame(width: scaledW, height: scaledH)
+                        .shadow(color: .black.opacity(isDark ? 0.55 : 0.16), radius: 18, x: 0, y: 8)
                 } else {
                     VStack(spacing: 10) {
-                        ProgressView()
-                            .controlSize(.small)
+                        ProgressView().controlSize(.small)
                         HStack(spacing: 6) {
-                            Rectangle()
-                                .fill(theme.accent)
-                                .frame(width: 4, height: 4)
-                            Text(loc("timeLoadingYear").uppercased())
-                                .font(.system(size: 8.5, weight: .medium, design: .monospaced))
-                                .tracking(0.9)
-                                .foregroundColor(theme.inkSecondary)
+                            Rectangle().fill(theme.accent).frame(width: 4, height: 4)
+                            mono(loc("timeLoadingYear"), size: 8.5, weight: .medium, tracking: 0.9, color: theme.inkSecondary)
                         }
                     }
-                    .frame(width: cardSize.width * previewScale, height: cardSize.height * previewScale)
-                    .background(theme.canvas)
+                    .frame(width: scaledW, height: scaledH).background(theme.canvas)
                     .overlay(Rectangle().stroke(theme.hairlineStrong, lineWidth: 0.85))
-                    .shadow(color: Color.black.opacity(resolvedIsDark ? 0.40 : 0.10), radius: 14, x: 0, y: 6)
+                    .shadow(color: .black.opacity(isDark ? 0.40 : 0.10), radius: 14, x: 0, y: 6)
                 }
             }
-            .frame(maxWidth: .infinity)
-            .frame(height: 556)
+            .frame(maxWidth: .infinity).frame(height: 556)
+            Rectangle().fill(theme.hairline).frame(height: 1)
 
-            Rectangle()
-                .fill(theme.hairline)
-                .frame(height: 1)
-
-            // Action Footer
             HStack(spacing: 10) {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(aspect.exportPixelLabel)
-                        .font(.system(size: 8.5, weight: .semibold, design: .monospaced))
-                        .tracking(0.7)
-                        .foregroundColor(theme.inkSecondary)
-                    if let feedback = feedbackDisplay {
-                        Text(feedback.text.uppercased())
-                            .font(.system(size: 8.5, weight: .bold, design: .monospaced))
-                            .tracking(0.6)
-                            .foregroundColor(feedback.isError ? theme.signalRed : theme.accent)
-                    } else if let snapshot = snapshot {
-                        Text("\(snapshot.periodLabel) · \(snapshot.archetype.kind.localizedTitle(loc).uppercased())")
-                            .font(.system(size: 8.0, weight: .regular, design: .monospaced))
-                            .foregroundColor(theme.inkMuted)
-                            .lineLimit(1)
+                    mono(aspect.exportPixelLabel, size: 8.5, weight: .semibold, tracking: 0.7, color: theme.inkSecondary)
+                    if let fb = feedback {
+                        mono(fb.text, size: 8.5, weight: .bold, tracking: 0.6, color: fb.isError ? theme.signalRed : theme.accent)
                     } else {
-                        Text(loc("timeLoadingYear").uppercased())
-                            .font(.system(size: 8.0, weight: .regular, design: .monospaced))
-                            .foregroundColor(theme.inkMuted)
-                            .lineLimit(1)
+                        mono(snapshot.map { "\($0.periodLabel) · \($0.archetype.kind.localizedTitle(loc))" } ?? loc("timeLoadingYear"), size: 8.0, weight: .regular, tracking: 0, color: theme.inkMuted)
                     }
                 }
-
                 Spacer(minLength: 8)
-
-                actionButton(
-                    title: model.state.feedbackKind == .copied ? loc("specimenCopied") : loc("specimenCopyPng"),
-                    primary: false,
-                    enabled: snapshot != nil,
-                    cursorToken: "specimen-copy"
-                ) {
-                    guard let snapshot = snapshot else { return }
-                    model.copyPNG(snapshot: snapshot, hapticsEnabled: instrumentHapticsEnabled)
-                }
-
-                actionButton(
-                    title: loc("specimenSavePng"),
-                    primary: true,
-                    enabled: !isSaving && snapshot != nil,
-                    cursorToken: "specimen-save"
-                ) {
-                    guard let snapshot = snapshot else { return }
-                    model.requestSave(snapshot: snapshot, hapticsEnabled: instrumentHapticsEnabled)
-                }
+                actionBtn(model.state.feedbackKind == .copied ? loc("specimenCopied") : loc("specimenCopyPng"), primary: false, enabled: snapshot != nil, token: "specimen-copy", action: doCopy)
+                actionBtn(loc("specimenSavePng"), primary: true, enabled: model.state.exportPhase != .saving && snapshot != nil, token: "specimen-save", action: doSave)
             }
-            .padding(.horizontal, 18)
-            .padding(.vertical, 12)
-            .background(theme.canvas)
+            .padding(.horizontal, 18).padding(.vertical, 12).background(theme.canvas)
         }
-        .frame(width: 560, height: 690)
-        .background(theme.canvas)
-        .onChange(of: model.state.exportPhase) { phase in
-            if phase == .saving {
-                PointingCursorCoordinator.shared.setPointing(false, token: "specimen-save")
-            }
+        .frame(width: 560, height: 690).background(theme.canvas)
+        .onChange(of: model.state.exportPhase) { if $0 == .saving { PointingCursorCoordinator.shared.setPointing(false, token: "specimen-save") } }
+        .onChange(of: store.viewingYear) { y in
+            if model.state.isPresented && (store.viewingTimeYear != y || store.yearTimeDays == nil) { store.loadYearTime(y) }
         }
-        .onChange(of: store.viewingYear) { nextYear in
-            guard model.state.isPresented else { return }
-            if store.viewingTimeYear != nextYear || store.yearTimeDays == nil {
-                store.loadYearTime(nextYear)
-            }
-        }
-        .onDisappear {
-            model.releaseCursorTokens()
-        }
+        .onDisappear { model.releaseCursorTokens() }
         .overlay(
             Group {
-                Button(loc("specimenCopyPng")) {
-                    guard let snapshot = snapshot else { return }
-                    model.copyPNG(snapshot: snapshot, hapticsEnabled: instrumentHapticsEnabled)
-                }
-                .accessibilityLabel(loc("specimenCopyPng"))
-                .accessibilityAddTraits(.isButton)
-                .keyboardShortcut("c", modifiers: .command)
-
-                Button(loc("specimenSavePng")) {
-                    guard let snapshot = snapshot else { return }
-                    model.requestSave(snapshot: snapshot, hapticsEnabled: instrumentHapticsEnabled)
-                }
-                .accessibilityLabel(loc("specimenSavePng"))
-                .accessibilityAddTraits(.isButton)
-                .keyboardShortcut("s", modifiers: .command)
-
-                Button(loc("specimenClose")) {
-                    PointingCursorCoordinator.shared.setPointing(false, token: "specimen-close")
-                    onClose()
-                }
-                .accessibilityLabel(loc("specimenClose"))
-                .accessibilityAddTraits(.isButton)
-                .keyboardShortcut(.escape, modifiers: [])
-
-                Button(loc("specimenClose")) {
-                    PointingCursorCoordinator.shared.setPointing(false, token: "specimen-close")
-                    onClose()
-                }
-                .accessibilityLabel(loc("specimenClose"))
-                .accessibilityAddTraits(.isButton)
-                .keyboardShortcut("w", modifiers: .command)
-            }
-            .frame(width: 0, height: 0)
-            .opacity(0)
-            .allowsHitTesting(false)
+                shortcut(loc("specimenCopyPng"), "c", .command, action: doCopy)
+                shortcut(loc("specimenSavePng"), "s", .command, action: doSave)
+                shortcut(loc("specimenClose"), .escape, [], action: closeSheet)
+                shortcut(loc("specimenClose"), "w", .command, action: closeSheet)
+            }.frame(width: 0, height: 0).opacity(0).allowsHitTesting(false)
         )
     }
 
-    private func appearanceChip(title: String, choice: SpecimenAppearanceChoice) -> some View {
-        let isDarkChoice = (choice == .dark)
-        let selected = (resolvedIsDark == isDarkChoice)
-        return Text(title.uppercased())
-            .font(.system(size: 8.2, weight: selected ? .bold : .medium, design: .monospaced))
-            .tracking(0.4)
-            .foregroundColor(selected ? theme.invertedInk : theme.inkSecondary)
-            .padding(.horizontal, 7)
-            .padding(.vertical, 4)
-            .background(selected ? theme.invertedBg : Color.clear)
-            .contentShape(Rectangle())
-            .accessibilityElement(children: .ignore)
-            .accessibilityLabel(title)
-            .accessibilityAddTraits(selected ? [.isButton, .isSelected] : .isButton)
-            .onTapGesture {
-                guard resolvedIsDark != isDarkChoice else { return }
-                model.dispatch(.setAppearance(choice))
-                CraftEngine.shared.tickDetent(enabled: instrumentHapticsEnabled)
-            }
+    private func mono(_ text: String, size: CGFloat, weight: Font.Weight, tracking: CGFloat, color: Color) -> some View {
+        Text(text.uppercased()).font(.system(size: size, weight: weight, design: .monospaced)).tracking(tracking).foregroundColor(color).lineLimit(1)
     }
 
-    private func actionButton(
-        title: String,
-        primary: Bool,
-        enabled: Bool,
-        cursorToken: String,
-        action: @escaping () -> Void
-    ) -> some View {
-        Text(title.uppercased())
-            .font(.system(size: 9.2, weight: .bold, design: .monospaced))
-            .tracking(0.7)
-            .foregroundColor(primary ? theme.invertedInk : theme.inkPrimary)
-            .padding(.horizontal, 14)
-            .padding(.vertical, 7)
-            .background(primary ? theme.accent : theme.surfaceRaised)
-            .overlay(
-                Rectangle().stroke(
-                    primary ? theme.accent : theme.hairlineStrong,
-                    lineWidth: 0.85
-                )
-            )
-            .opacity(enabled ? 1.0 : 0.55)
-            .contentShape(Rectangle())
-            .accessibilityElement(children: .ignore)
-            .accessibilityLabel(title)
-            .accessibilityAddTraits(.isButton)
-            .onHover { inside in
-                PointingCursorCoordinator.shared.setPointing(inside && enabled, token: cursorToken)
+    private func segmented(token: String, items: [(String, Bool, () -> Void)], hPad: CGFloat, size: CGFloat, tracking: CGFloat) -> some View {
+        HStack(spacing: 0) {
+            ForEach(Array(items.enumerated()), id: \.offset) { _, item in
+                mono(item.0, size: size, weight: item.1 ? .bold : .medium, tracking: tracking, color: item.1 ? theme.invertedInk : theme.inkSecondary)
+                    .padding(.horizontal, hPad).padding(.vertical, 4).background(item.1 ? theme.invertedBg : Color.clear).contentShape(Rectangle())
+                    .accessibilityElement(children: .ignore).accessibilityLabel(item.0)
+                    .accessibilityAddTraits(item.1 ? [.isButton, .isSelected] : .isButton)
+                    .onTapGesture { if !item.1 { item.2() } }
             }
-            .onTapGesture {
-                guard enabled else { return }
-                action()
-            }
+        }
+        .overlay(Rectangle().stroke(theme.hairlineStrong, lineWidth: 0.75))
+        .onHover { PointingCursorCoordinator.shared.setPointing($0, token: token) }
+    }
+
+    private func actionBtn(_ title: String, primary: Bool, enabled: Bool, token: String, action: @escaping () -> Void) -> some View {
+        mono(title, size: 9.2, weight: .bold, tracking: 0.7, color: primary ? theme.invertedInk : theme.inkPrimary)
+            .padding(.horizontal, 14).padding(.vertical, 7).background(primary ? theme.accent : theme.surfaceRaised)
+            .overlay(Rectangle().stroke(primary ? theme.accent : theme.hairlineStrong, lineWidth: 0.85))
+            .opacity(enabled ? 1.0 : 0.55).contentShape(Rectangle())
+            .accessibilityElement(children: .ignore).accessibilityLabel(title).accessibilityAddTraits(.isButton)
+            .onHover { PointingCursorCoordinator.shared.setPointing($0 && enabled, token: token) }
+            .onTapGesture { if enabled { action() } }
+    }
+
+    private func shortcut(_ title: String, _ key: KeyEquivalent, _ mods: EventModifiers, action: @escaping () -> Void) -> some View {
+        Button(title, action: action).accessibilityLabel(title).accessibilityAddTraits(.isButton).keyboardShortcut(key, modifiers: mods)
     }
 }
