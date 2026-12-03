@@ -78,21 +78,14 @@ cp "$BUILD_DIR/$APP_NAME"   "$APP_BUNDLE/Contents/MacOS/"
 cp "$SCRIPT_DIR/Info.plist"  "$APP_BUNDLE/Contents/"
 cp "$BUILD_DIR/AppIcon.icns" "$APP_BUNDLE/Contents/Resources/"
 
-# Bundle & syntax-check the local usage analysis script
-REPO_SCRIPT="$SCRIPT_DIR/Resources/analyze_usage.py"
-if [ ! -f "$REPO_SCRIPT" ]; then
-    echo "  ❌ ERROR: Required script not found: $REPO_SCRIPT"
+# Zero-Python bundle guard: fail the build if any .py file slips into the .app bundle
+BUNDLED_PY="$(find "$APP_BUNDLE" -name '*.py' -print)"
+if [ -n "$BUNDLED_PY" ]; then
+    echo "  ❌ ERROR: Unexpected Python file(s) found in app bundle:"
+    printf '%s\n' "$BUNDLED_PY" | sed 's/^/       /'
     exit 1
 fi
-if python3 -m py_compile "$REPO_SCRIPT"; then
-    echo "  ✅ analyze_usage.py syntax OK (py_compile)"
-else
-    echo "  ❌ ERROR: analyze_usage.py failed py_compile: $REPO_SCRIPT"
-    exit 1
-fi
-cp "$REPO_SCRIPT" "$APP_BUNDLE/Contents/Resources/"
-chmod +x "$APP_BUNDLE/Contents/Resources/analyze_usage.py"
-echo "  ✅ Bundled analyze_usage.py"
+echo "  ✅ Zero-Python bundle verified (0 .py files in $APP_NAME.app)"
 
 # Code sign.
 # - When CODESIGN_IDENTITY is set (e.g. Developer ID Application for notarized release),
@@ -174,25 +167,26 @@ Installation:
 
 Requirements:
   - macOS 13+ (Universal binary: Apple Silicon arm64 & Intel x86_64)
-  - Python 3.9+ (included with macOS / Xcode Command Line Tools)
   - Google Antigravity CLI (agy), Desktop, or IDE (data in ~/.gemini/)
 
 Highlights in v$VERSION:
+  - Zero-Python Pure Native Engine (0 background subprocesses): Swift + mmap SWAR
+    JSONL scanner, read-only libsqlite3 WAL reader, and binary v3 incremental cache
+    (< 2 ms warm scans, ultra-low memory footprint, 0% idle CPU)
   - 5-Tab Precision Instrument Mode + Classic fallback (Cmd+I) & 7 Studio Themes (Cmd+T):
-      * Cost:     Borehole Strata & Topographic Ridge daily elevation
+      * Cost:     Borehole Strata, Topographic Ridge daily elevation, inline Top-5
+                  session drill-down drawer & read-only Git commit/diff telemetry
       * Tokens:   Folded Token Stream (model -> channel) & 30-day Density Matrix
       * Time:     24h Polar Chronometer (Week), 30-day Elevation + 24h Diurnal
                   (Month), Marching-Squares Year Contour Field (Year)
       * Sessions: Live Agent Telemetry Radar + Universal 60fps Black Box Replay
-                  across Swarm, Dynamic Workflow, Subagent Tree, Battle & Solo
+                  with redacted Step Digests across Swarm, Workflow, Subagents & Solo
       * Plan:     Dual 270° Orbital Phase Dials with pace vectors + AI Credits
   - Real-time Context Window remaining % & universal Output TPS aggregating main
     sessions plus all CLI/Desktop/IDE/nested/workflow/swarm subagents
   - Archival Specimen Card (Cmd+E, 4:5 & 16:9 @2x PNG), 5-Tab Force Touch haptics,
     harmonic acoustic chimes, and auto-updating Daily Blueprint Contour Wallpaper
   - Notch mode (⋯ -> Display location -> Notch) with Live Activity Wing & TPS pill
-  - Engineered for 0% busy CPU & ~52 MB footprint (native Darwin libproc, GPU
-    Core Animation busy logo, compact closed Notch backing)
   - Durable local monthly archive, built-in update checker, 4 languages
     (English, 简体中文, 繁體中文, 日本語), no Dock icon (LSUIElement=true)
 
