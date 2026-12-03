@@ -193,3 +193,139 @@ public struct TimeData: Codable, Equatable, Sendable {
     public var days: [String: DayTimeUsage]
     public init(gapMinutes: Int, days: [String: DayTimeUsage]) { (self.gapMinutes, self.days) = (gapMinutes, days) }
 }
+
+// MARK: - v2.3.0 Cost Drill-Down, Readable Black Box & Git Outcome Value Models
+
+public struct ReplayToolCallCount: Codable, Equatable, Sendable {
+    public let name: String
+    public let count: Int
+    public init(name: String, count: Int) {
+        self.name = CoreKit.trim(name)
+        self.count = max(0, count)
+    }
+}
+
+public struct ReplayStepDigest: Codable, Equatable, Sendable {
+    public let editedFiles: [String]
+    public let readFiles: [String]
+    public let commands: [String]
+    public let toolCounts: [ReplayToolCallCount]
+    public let errorCategory: String?
+    public let gateToolName: String?
+
+    public init(
+        editedFiles: [String] = [],
+        readFiles: [String] = [],
+        commands: [String] = [],
+        toolCounts: [ReplayToolCallCount] = [],
+        errorCategory: String? = nil,
+        gateToolName: String? = nil
+    ) {
+        self.editedFiles = editedFiles.compactMap(CoreKit.nonEmpty)
+        self.readFiles = readFiles.compactMap(CoreKit.nonEmpty)
+        self.commands = commands.compactMap(CoreKit.nonEmpty)
+        self.toolCounts = toolCounts.filter { !$0.name.isEmpty && $0.count > 0 }
+        self.errorCategory = CoreKit.nonEmpty(errorCategory)
+        self.gateToolName = CoreKit.nonEmpty(gateToolName)
+    }
+
+    public var isEmpty: Bool {
+        editedFiles.isEmpty && readFiles.isEmpty && commands.isEmpty
+            && toolCounts.isEmpty && errorCategory == nil && gateToolName == nil
+    }
+
+    public var totalToolCalls: Int {
+        toolCounts.reduce(0) { $0 + $1.count }
+    }
+}
+
+public struct SessionSummaryDigest: Identifiable, Codable, Equatable, Sendable {
+    public let id: String
+    public let title: String
+    public let workspaceLabel: String
+    public let topology: SessionTopologyKind
+    public let dominantModel: ModelClass
+    public let durationSec: Double
+    public let costUSD: Double
+    public let totalTokens: Int
+    public let startedAt: Double
+    public let isPlayable: Bool
+    public let isLive: Bool
+
+    public init(
+        id: String,
+        title: String,
+        workspaceLabel: String = "",
+        topology: SessionTopologyKind = .solo,
+        dominantModel: ModelClass = .other,
+        durationSec: Double = 0,
+        costUSD: Double = 0,
+        totalTokens: Int = 0,
+        startedAt: Double = 0,
+        isPlayable: Bool = true,
+        isLive: Bool = false
+    ) {
+        self.id = id
+        self.title = CoreKit.nonEmpty(title) ?? "Session \(id.prefix(8))"
+        self.workspaceLabel = workspaceLabel
+        self.topology = topology
+        self.dominantModel = dominantModel
+        self.durationSec = CoreKit.nonNeg(durationSec)
+        self.costUSD = CoreKit.nonNeg(costUSD)
+        self.totalTokens = max(0, totalTokens)
+        self.startedAt = CoreKit.nonNeg(startedAt)
+        self.isPlayable = isPlayable
+        self.isLive = isLive
+    }
+}
+
+public enum SessionDrillDownFilter: Equatable, Hashable, Sendable {
+    case day(String)
+    case workspace(name: String, startEpoch: Double, endEpoch: Double)
+}
+
+public enum WorkspaceGitRepoStatus: String, Codable, Equatable, Sendable {
+    case gitRepo
+    case nonGitDirectory
+    case missingDirectory
+}
+
+public struct WorkspaceGitOutcome: Codable, Equatable, Sendable {
+    public let workspaceName: String
+    public let status: WorkspaceGitRepoStatus
+    public let commitCount: Int
+    public let insertions: Int
+    public let deletions: Int
+    public let hasUncommittedChanges: Bool
+
+    public init(
+        workspaceName: String,
+        status: WorkspaceGitRepoStatus,
+        commitCount: Int = 0,
+        insertions: Int = 0,
+        deletions: Int = 0,
+        hasUncommittedChanges: Bool = false
+    ) {
+        self.workspaceName = workspaceName
+        self.status = status
+        self.commitCount = max(0, commitCount)
+        self.insertions = max(0, insertions)
+        self.deletions = max(0, deletions)
+        self.hasUncommittedChanges = hasUncommittedChanges
+    }
+
+    public var isGitRepo: Bool { status == .gitRepo }
+    public var hasCommits: Bool { status == .gitRepo && commitCount > 0 }
+}
+
+public struct GitOutcomeQueryWindow: Hashable, Equatable, Sendable {
+    public let rangeKey: String
+    public let startDate: Date
+    public let endDate: Date
+
+    public init(rangeKey: String, startDate: Date, endDate: Date) {
+        self.rangeKey = rangeKey
+        self.startDate = startDate
+        self.endDate = endDate
+    }
+}
