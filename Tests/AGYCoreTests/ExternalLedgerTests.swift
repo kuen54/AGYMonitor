@@ -339,5 +339,71 @@ struct ExternalLedgerTests {
         #expect(timeOnly == codexEntry.time)
         let fullDecoded = try #require(mapped.decodeFullEntry(at: 0))
         #expect(fullDecoded == codexEntry)
+
+        // Verify pure emitChunks produces byte-for-byte identical binary to finalize
+        var builder = ExternalCacheBuilder()
+        builder.appendEntry(codexEntry)
+        var streamed = Data()
+        let ok = builder.emitChunks(tzStamp: tzStamp, gapMinutes: 10) { buf in
+            streamed.append(buf)
+            return true
+        }
+        #expect(ok == true)
+        #expect(streamed == bin)
+    }
+
+    @Test("Codex transitive target-slot closure pulls ancestor threads via out-of-window sibling rollout files without touching unrelated sessions")
+    func codexMultiFileOutOfWindowSiblingClosure() throws {
+        let tz = try #require(TimeZone(identifier: "UTC"))
+        let tzStamp = NativeScannerLogic.timeZoneStamp(for: tz)
+
+        // Ancestor session A (Nov)
+        let ancestor = ExternalParsersLogic.parseCodexData(Data("""
+        {"timestamp":"2026-11-10T10:00:00Z","type":"session_meta","payload":{"id":"sid-ancestor","cwd":"/Users/u/Proj"}}
+        {"timestamp":"2026-11-10T10:00:01Z","type":"turn_context","payload":{"turn_id":"ta","model":"gpt-6.2-sol","cwd":"/Users/u/Proj"}}
+        {"timestamp":"2026-11-10T10:00:02Z","type":"token_usage_record","payload":{"thread_id":"sid-ancestor","turn_id":"ta","response_id":"resp-shared","usage":{"input_tokens":5000,"cached_input_tokens":0,"output_tokens":100,"total_tokens":5100}}}
+        """.utf8), path: "/codex/2026/11/a.jsonl", homeDir: "/Users/u")
+
+        // Unrelated session U (Nov) — must NOT be pulled in
+        let unrelated = ExternalParsersLogic.parseCodexData(Data("""
+        {"timestamp":"2026-11-15T10:00:00Z","type":"session_meta","payload":{"id":"sid-unrelated","cwd":"/Users/u/Other"}}
+        {"timestamp":"2026-11-15T10:00:01Z","type":"turn_context","payload":{"turn_id":"tu","model":"gpt-6.2-sol","cwd":"/Users/u/Other"}}
+        {"timestamp":"2026-11-15T10:00:02Z","type":"token_usage_record","payload":{"thread_id":"sid-unrelated","turn_id":"tu","response_id":"resp-u","usage":{"input_tokens":9000,"cached_input_tokens":0,"output_tokens":200,"total_tokens":9200}}}
+        """.utf8), path: "/codex/2026/11/u.jsonl", homeDir: "/Users/u")
+
+        // Fork session B split across two files:
+        //   b1.jsonl (Nov, out of Dec window) carries copied foreign record from sid-ancestor
+        //   b2.jsonl (Dec, in Dec window) has ONLY its own thread_id ("sid-fork", hasForeignCodexThread == false)
+        let forkPart1 = ExternalParsersLogic.parseCodexData(Data("""
+        {"timestamp":"2026-11-29T23:00:00Z","type":"session_meta","payload":{"id":"sid-fork","cwd":"/Users/u/Proj"}}
+        {"timestamp":"2026-11-10T10:00:02Z","type":"token_usage_record","payload":{"thread_id":"sid-ancestor","turn_id":"ta","response_id":"resp-shared","usage":{"input_tokens":5000,"cached_input_tokens":0,"output_tokens":100,"total_tokens":5100}}}
+        """.utf8), path: "/codex/2026/11/b1.jsonl", homeDir: "/Users/u")
+
+        let forkPart2 = ExternalParsersLogic.parseCodexData(Data("""
+        {"timestamp":"2026-12-02T09:00:00Z","type":"session_meta","payload":{"id":"sid-fork","cwd":"/Users/u/Proj"}}
+        {"timestamp":"2026-12-02T09:00:01Z","type":"turn_context","payload":{"turn_id":"tb2","model":"gpt-6.2-sol","cwd":"/Users/u/Proj"}}
+        {"timestamp":"2026-12-02T09:00:02Z","type":"token_usage_record","payload":{"thread_id":"sid-fork","turn_id":"tb2","response_id":"resp-b2","usage":{"input_tokens":2000,"cached_input_tokens":0,"output_tokens":50,"total_tokens":2050}}}
+        """.utf8), path: "/codex/2026/12/b2.jsonl", homeDir: "/Users/u")
+
+        var map: [ExternalCacheKey: ExternalParsedFileEntry] = [:]
+        for e in [ancestor, unrelated, forkPart1, forkPart2] {
+            map[ExternalCacheKey(source: .codex, path: e.path)] = e
+        }
+        let bin = ExternalParsersLogic.encodeExternalCacheBinary(entries: map, tzStamp: tzStamp, gapMinutes: 10)
+        let idx = try #require(ExternalParsersLogic.openMappedCache(bin, expectedTZStamp: tzStamp, expectedGapMinutes: 10))
+
+        let allSlots = Array(0..<idx.headers.count)
+        let decSlot = try #require(idx.byKey[ExternalCacheKey(source: .codex, path: forkPart2.path)])
+        #expect(idx.headers[decSlot].hasForeignCodexThread == false)
+
+        let selected = ExternalParsersLogic.resolveCodexTargetSlots(
+            headers: idx.headers,
+            allSourceIndices: allSlots,
+            matchedIndices: [decSlot],
+            hasWindowFilter: true
+        )
+        let selectedPaths = Set(selected.map { idx.headers[$0].path })
+        #expect(selectedPaths == Set([ancestor.path, forkPart1.path, forkPart2.path]))
+        #expect(!selectedPaths.contains(unrelated.path))
     }
 }

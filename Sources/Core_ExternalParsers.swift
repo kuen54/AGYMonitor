@@ -392,8 +392,12 @@ public struct ExternalCacheBuilder {
         ExternalParsersLogic.finalizeCacheBinary(bodyBytes: body.bytes, pool: pool, entryCount: entryCount, tzStamp: tzStamp, gapMinutes: gapMinutes)
     }
 
-    public func writeAtomically(toPath path: String, tzStamp: String, gapMinutes: Int = NativeScannerLogic.defaultGapMinutes) -> Bool {
-        ExternalParsersLogic.writeCacheBinaryAtomically(bodyBytes: body.bytes, pool: pool, entryCount: entryCount, tzStamp: tzStamp, gapMinutes: gapMinutes, toPath: path)
+    public func emitChunks(
+        tzStamp: String,
+        gapMinutes: Int = NativeScannerLogic.defaultGapMinutes,
+        sink: (UnsafeBufferPointer<UInt8>) -> Bool
+    ) -> Bool {
+        ExternalParsersLogic.emitCacheBinaryChunks(bodyBytes: body.bytes, pool: pool, entryCount: entryCount, tzStamp: tzStamp, gapMinutes: gapMinutes, sink: sink)
     }
 }
 
@@ -5204,13 +5208,13 @@ public enum ExternalParsersLogic {
         return Data(w.bytes)
     }
 
-    fileprivate static func writeCacheBinaryAtomically(
+    fileprivate static func emitCacheBinaryChunks(
         bodyBytes: [UInt8],
         pool: StringInternPool,
         entryCount: Int,
         tzStamp: String,
         gapMinutes: Int,
-        toPath path: String
+        sink: (UnsafeBufferPointer<UInt8>) -> Bool
     ) -> Bool {
         var hdr = BinaryWriter(capacity: pool.strings.count &* 16 &+ 64)
         for b in cacheMagic { hdr.writeUInt8(b) }
@@ -5231,35 +5235,57 @@ public enum ExternalParsersLogic {
             UInt8(truncatingIfNeeded: crc >> 24),
         ]
 
-        let dir = (path as NSString).deletingLastPathComponent
-        try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
-        let tmpPath = "\(path).tmp-\(ProcessInfo.processInfo.processIdentifier)-\(UInt32.random(in: 0...UInt32.max))"
-        let fd = Darwin.open(tmpPath, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0o600)
-        guard fd >= 0 else { return false }
+        return hdr.bytes.withUnsafeBufferPointer(sink)
+            && bodyBytes.withUnsafeBufferPointer(sink)
+            && crcBytes.withUnsafeBufferPointer(sink)
+    }
 
-        func writeAll(_ bytes: [UInt8]) -> Bool {
-            bytes.withUnsafeBufferPointer { buf in
-                guard let base = buf.baseAddress else { return true }
-                var written = 0
-                while written < buf.count {
-                    let n = Darwin.write(fd, base.advanced(by: written), buf.count &- written)
-                    if n < 0 {
-                        if errno == EINTR { continue }
-                        return false
-                    }
-                    written &+= n
-                }
-                return true
+    public static func resolveCodexTargetSlots(
+        headers: [ExternalCacheHeaderSlot],
+        allSourceIndices: [Int],
+        matchedIndices: [Int],
+        hasWindowFilter: Bool
+    ) -> [Int] {
+        guard hasWindowFilter else { return allSourceIndices }
+        guard !matchedIndices.isEmpty else { return [] }
+
+        var matchedSids = Set<String>()
+        for slot in matchedIndices {
+            matchedSids.insert(headers[slot].sessionId)
+        }
+
+        // Seed foreign hashes from ALL files sharing matchedSids (including out-of-window sibling rollout files)
+        var neededHashes = Set<UInt64>()
+        for slot in allSourceIndices where matchedSids.contains(headers[slot].sessionId) {
+            let h = headers[slot]
+            if h.hasForeignCodexThread {
+                if h.hasZeroCodexThreadHash { return allSourceIndices }
+                if h.sessionIdHash != 0 { neededHashes.insert(h.sessionIdHash) }
+                for fh in h.foreignCodexThreadHashes { neededHashes.insert(fh) }
             }
         }
 
-        let ok = writeAll(hdr.bytes) && writeAll(bodyBytes) && writeAll(crcBytes)
-        _ = Darwin.close(fd)
-        guard ok, Darwin.rename(tmpPath, path) == 0 else {
-            _ = Darwin.unlink(tmpPath)
-            return false
+        if neededHashes.isEmpty {
+            return allSourceIndices.filter { matchedSids.contains(headers[$0].sessionId) }
         }
-        return true
+
+        var expanded = true
+        while expanded {
+            expanded = false
+            for slot in allSourceIndices {
+                let h = headers[slot]
+                let hit = matchedSids.contains(h.sessionId)
+                    || (h.sessionIdHash != 0 && neededHashes.contains(h.sessionIdHash))
+                    || h.foreignCodexThreadHashes.contains(where: { neededHashes.contains($0) })
+                if hit {
+                    if h.hasZeroCodexThreadHash { return allSourceIndices }
+                    if matchedSids.insert(h.sessionId).inserted { expanded = true }
+                    if h.sessionIdHash != 0 && neededHashes.insert(h.sessionIdHash).inserted { expanded = true }
+                    for fh in h.foreignCodexThreadHashes where neededHashes.insert(fh).inserted { expanded = true }
+                }
+            }
+        }
+        return allSourceIndices.filter { matchedSids.contains(headers[$0].sessionId) }
     }
 
     public static func encodeExternalCacheBinary(

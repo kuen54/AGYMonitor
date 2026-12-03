@@ -162,6 +162,9 @@ class TestCrossLanguageParity(unittest.TestCase):
             re.MULTILINE,
         )
         cgfloat_tok = re.compile(r"\bCGFloat\b")
+        forbidden_io = re.compile(
+            r"\b(FileManager|UserDefaults|URLSession|NSTask)\b|Darwin\.(open|write|close|rename|unlink)\b"
+        )
         for p in sorted((REPO_ROOT / "Sources").glob("Core_*.swift")):
             lines = p.read_text(encoding="utf-8").splitlines()
             code_only = "\n".join(line.split("//", 1)[0] for line in lines)
@@ -172,6 +175,10 @@ class TestCrossLanguageParity(unittest.TestCase):
             self.assertIsNone(
                 cgfloat_tok.search(code_only),
                 msg=f"{p.name} must use Double, not CGFloat",
+            )
+            self.assertIsNone(
+                forbidden_io.search(code_only),
+                msg=f"{p.name} violates AGENTS.md Core Purity (no FileManager/UserDefaults/URLSession/POSIX file I/O in Core_*.swift)",
             )
 
     def test_localization_key_and_format_parity(self) -> None:

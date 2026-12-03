@@ -1300,7 +1300,7 @@ final class ExternalUsageScanner: @unchecked Sendable {
                     chunkStart = chunkEnd
                 }
 
-                if builder.writeAtomically(toPath: cachePath, tzStamp: tzStamp, gapMinutes: gapMinutes) {
+                if Self.writeCacheChunksAtomically(builder: builder, toPath: cachePath, tzStamp: tzStamp, gapMinutes: gapMinutes) {
                     return loadMappedCacheLocked(cachePath: cachePath, gapMinutes: gapMinutes, tzStamp: tzStamp)
                 }
                 let encoded = builder.finalize(tzStamp: tzStamp, gapMinutes: gapMinutes)
@@ -1312,6 +1312,39 @@ final class ExternalUsageScanner: @unchecked Sendable {
         }
         malloc_zone_pressure_relief(nil, 0)
         return (builtIndex, [])
+    }
+
+    private static func writeCacheChunksAtomically(
+        builder: ExternalCacheBuilder,
+        toPath path: String,
+        tzStamp: String,
+        gapMinutes: Int
+    ) -> Bool {
+        let dir = (path as NSString).deletingLastPathComponent
+        try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+        let tmpPath = "\(path).tmp-\(ProcessInfo.processInfo.processIdentifier)-\(UInt32.random(in: 0...UInt32.max))"
+        let fd = Darwin.open(tmpPath, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0o600)
+        guard fd >= 0 else { return false }
+
+        let wroteOK = builder.emitChunks(tzStamp: tzStamp, gapMinutes: gapMinutes) { buf in
+            guard buf.count > 0, let base = buf.baseAddress else { return true }
+            var written = 0
+            while written < buf.count {
+                let n = Darwin.write(fd, base.advanced(by: written), buf.count &- written)
+                if n < 0 {
+                    if errno == EINTR { continue }
+                    return false
+                }
+                written &+= n
+            }
+            return true
+        }
+        _ = Darwin.close(fd)
+        guard wroteOK, Darwin.rename(tmpPath, path) == 0 else {
+            _ = Darwin.unlink(tmpPath)
+            return false
+        }
+        return true
     }
 
     @inline(__always)
@@ -1335,10 +1368,9 @@ final class ExternalUsageScanner: @unchecked Sendable {
         let synced = ensureSyncedMappedCache(source: source, files: files, gapMinutes: gapMinutes, tzStamp: tzStamp, timeZone: timeZone)
         guard let idx = synced.index else { return (nil, [], [], synced.fallbackEntries) }
 
+        let hasWindow = (startEpoch != nil || endEpoch != nil)
         var matchedIndices: [Int] = []
         var matchedSids = Set<String>()
-        var needFullCodexCorpus = (startEpoch == nil && endEpoch == nil)
-        var neededCodexHashes = Set<UInt64>()
         var allSourceIndices: [Int] = []
         allSourceIndices.reserveCapacity(files.count)
 
@@ -1350,57 +1382,25 @@ final class ExternalUsageScanner: @unchecked Sendable {
             if Self.headerOverlapsWindow(hdr, startEpoch: startEpoch, endEpoch: endEpoch) {
                 matchedIndices.append(slot)
                 matchedSids.insert(hdr.sessionId)
-                if source == .codex && hdr.hasForeignCodexThread {
-                    if hdr.hasZeroCodexThreadHash {
-                        needFullCodexCorpus = true
-                    } else {
-                        if hdr.sessionIdHash != 0 { neededCodexHashes.insert(hdr.sessionIdHash) }
-                        for fh in hdr.foreignCodexThreadHashes { neededCodexHashes.insert(fh) }
-                    }
-                }
             }
         }
 
         let targetIndices: [Int]
-        if source == .codex && needFullCodexCorpus {
-            targetIndices = allSourceIndices
-        } else if startEpoch != nil || endEpoch != nil {
+        if source == .codex {
+            targetIndices = ExternalParsersLogic.resolveCodexTargetSlots(
+                headers: idx.headers,
+                allSourceIndices: allSourceIndices,
+                matchedIndices: matchedIndices,
+                hasWindowFilter: hasWindow
+            )
+        } else if hasWindow {
             if matchedIndices.isEmpty { return (idx, [], [], []) }
-            if source == .codex && !neededCodexHashes.isEmpty {
-                // Transitive equivalence closure over shared thread_id / session_id hashes (pulls ancestor/sibling forks without scanning unrelated sessions).
-                var expanded = true
-                while expanded {
-                    expanded = false
-                    for slot in allSourceIndices {
-                        let h = idx.headers[slot]
-                        let hit = matchedSids.contains(h.sessionId)
-                            || (h.sessionIdHash != 0 && neededCodexHashes.contains(h.sessionIdHash))
-                            || h.foreignCodexThreadHashes.contains(where: { neededCodexHashes.contains($0) })
-                        if hit {
-                            if h.hasZeroCodexThreadHash {
-                                needFullCodexCorpus = true
-                                expanded = false
-                                break
-                            }
-                            if matchedSids.insert(h.sessionId).inserted { expanded = true }
-                            if h.sessionIdHash != 0 && neededCodexHashes.insert(h.sessionIdHash).inserted { expanded = true }
-                            for fh in h.foreignCodexThreadHashes where neededCodexHashes.insert(fh).inserted { expanded = true }
-                        }
-                    }
-                }
-                if needFullCodexCorpus {
-                    targetIndices = allSourceIndices
-                } else {
-                    targetIndices = allSourceIndices.filter { matchedSids.contains(idx.headers[$0].sessionId) }
-                }
-            } else {
-                targetIndices = allSourceIndices.filter { matchedSids.contains(idx.headers[$0].sessionId) }
-            }
+            targetIndices = allSourceIndices.filter { matchedSids.contains(idx.headers[$0].sessionId) }
         } else {
             targetIndices = allSourceIndices
         }
 
-        let timeIndices = (startEpoch != nil || endEpoch != nil) ? matchedIndices : allSourceIndices
+        let timeIndices = hasWindow ? matchedIndices : allSourceIndices
         return (idx, targetIndices, timeIndices, [])
     }
 
