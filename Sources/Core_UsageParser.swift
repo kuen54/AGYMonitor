@@ -184,18 +184,47 @@ public enum UsageParser {
 
     public static func mergeDailyUsages(_ days: [DailyUsage]) -> PeriodUsage {
         guard !days.isEmpty else { return PeriodUsage(cost: 0, models: [], totalMessages: 0, totalTokens: 0) }
-        var totalCost = 0.0, unattrTok = 0, totalCliffs = 0, totalCliffCost = 0.0, slots = ModelSlots()
-        var wsAccum: [String: (cost: Double, tokens: Int, sessions: Int)] = [:]
+        var totalCost = 0.0, totalCostComp = 0.0, unattrTok = 0, totalCliffs = 0, totalCliffCost = 0.0, totalCliffComp = 0.0
+        var slots = ModelSlots()
+        var extAccum: [ExternalModelBucket: ModelAccum] = [:]
+        var wsAccum: [String: (cost: Double, costComp: Double, tokens: Int, sessions: Int)] = [:]
+
+        @inline(__always) func neumaierAdd(_ sum: inout Double, _ comp: inout Double, _ val: Double) {
+            let t = sum + val
+            if abs(sum) >= abs(val) { comp += (sum - t) + val } else { comp += (val - t) + sum }
+            sum = t
+        }
+
         for day in days {
-            totalCost += day.cost
+            neumaierAdd(&totalCost, &totalCostComp, day.cost)
             totalCliffs &+= max(0, day.cacheCliffs)
-            totalCliffCost += CoreKit.nonNeg(day.cacheCliffCost)
-            if day.models.isEmpty { unattrTok &+= day.totalTokens }
-            else { for m in day.models { slots.add(classIndex(resolveClass(m.id)), inp: m.inputTokens, out: m.outputTokens, cr: m.cacheRead, cw: m.cacheWrite, msgs: m.messages, cost: m.cost) } }
+            neumaierAdd(&totalCliffCost, &totalCliffComp, CoreKit.nonNeg(day.cacheCliffCost))
+            if day.models.isEmpty {
+                unattrTok &+= day.totalTokens
+            } else {
+                for m in day.models {
+                    if let bucket = ExternalModelBucket(rawValue: CoreKit.trim(m.id).lowercased()) {
+                        var a = extAccum[bucket] ?? ModelAccum()
+                        a.present = true
+                        a.inp &+= m.inputTokens
+                        a.out &+= m.outputTokens
+                        a.cr &+= m.cacheRead
+                        a.cw &+= m.cacheWrite
+                        a.msgs &+= m.messages
+                        a.cost += m.cost
+                        extAccum[bucket] = a
+                    } else {
+                        slots.add(classIndex(resolveClass(m.id)), inp: m.inputTokens, out: m.outputTokens, cr: m.cacheRead, cw: m.cacheWrite, msgs: m.messages, cost: m.cost)
+                    }
+                }
+            }
             if !day.workspaces.isEmpty {
                 for ws in day.workspaces where !ws.name.isEmpty {
-                    let cur = wsAccum[ws.name] ?? (0.0, 0, 0)
-                    wsAccum[ws.name] = (cur.cost + CoreKit.nonNeg(ws.cost), cur.tokens &+ max(0, ws.tokens), cur.sessions &+ max(0, ws.sessions))
+                    var cur = wsAccum[ws.name] ?? (0.0, 0.0, 0, 0)
+                    neumaierAdd(&cur.cost, &cur.costComp, CoreKit.nonNeg(ws.cost))
+                    cur.tokens &+= max(0, ws.tokens)
+                    cur.sessions &+= max(0, ws.sessions)
+                    wsAccum[ws.name] = cur
                 }
             }
         }
@@ -203,7 +232,9 @@ public enum UsageParser {
         if wsAccum.isEmpty {
             mergedWorkspaces = []
         } else {
-            let sorted = wsAccum.map { WorkspaceUsage(name: $0.key, cost: $0.value.cost, tokens: $0.value.tokens, sessions: $0.value.sessions) }.sorted {
+            let sorted = wsAccum.map {
+                WorkspaceUsage(name: $0.key, cost: $0.value.cost + $0.value.costComp, tokens: $0.value.tokens, sessions: $0.value.sessions)
+            }.sorted {
                 if $0.cost != $1.cost { return $0.cost > $1.cost }
                 if $0.tokens != $1.tokens { return $0.tokens > $1.tokens }
                 if $0.sessions != $1.sessions { return $0.sessions > $1.sessions }
@@ -212,8 +243,26 @@ public enum UsageParser {
             mergedWorkspaces = sorted.count > 5 ? Array(sorted.prefix(5)) : sorted
         }
         let e = slots.emit()
-        return PeriodUsage(cost: totalCost, models: e.models, totalMessages: e.totalMessages, totalTokens: e.totalTokens &+ unattrTok,
-                           cacheCliffs: totalCliffs, cacheCliffCost: totalCliffCost, workspaces: mergedWorkspaces)
+        var mergedModels = e.models
+        var totalMessages = e.totalMessages
+        var totalTokens = e.totalTokens &+ unattrTok
+        if !extAccum.isEmpty {
+            mergedModels.reserveCapacity(mergedModels.count + extAccum.count)
+            for bucket in ExternalModelBucket.allCases {
+                guard let a = extAccum[bucket], a.present else { continue }
+                let mu = ModelUsage(
+                    id: bucket.rawValue, name: bucket.displayName, cost: a.cost, messages: a.msgs,
+                    inputTokens: a.inp, outputTokens: a.out, cacheRead: a.cr, cacheWrite: a.cw
+                )
+                mergedModels.append(mu)
+                totalMessages &+= a.msgs
+                totalTokens &+= mu.totalTokens
+            }
+        }
+        return PeriodUsage(
+            cost: totalCost + totalCostComp, models: mergedModels, totalMessages: totalMessages, totalTokens: totalTokens,
+            cacheCliffs: totalCliffs, cacheCliffCost: totalCliffCost + totalCliffComp, workspaces: mergedWorkspaces
+        )
     }
 
     // MARK: Active time ("time" section / --time-year output, CE-13j guarded)
@@ -223,8 +272,18 @@ public enum UsageParser {
         let model: String?
         if entry.count == 3, let raw = entry[2] as? String, !raw.isEmpty {
             switch raw {
-            case "carbon", "argon", "neon", "hydrogen", "flash", "claude", "other": model = raw
-            default: let t = raw.trimmingCharacters(in: .whitespacesAndNewlines); model = t.isEmpty ? nil : resolveClass(t).rawValue
+            case "carbon", "argon", "neon", "hydrogen", "flash", "claude", "other",
+                 "gpt_astra", "gpt_sol", "gpt_codex", "claude_fable", "claude_opus", "claude_sonnet", "claude_haiku", "external_other":
+                model = raw
+            default:
+                let t = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                if t.isEmpty {
+                    model = nil
+                } else if let ext = ExternalModelBucket(rawValue: t.lowercased()) {
+                    model = ext.rawValue
+                } else {
+                    model = resolveClass(t).rawValue
+                }
             }
         } else { model = nil }
         return ActiveInterval(startSec: s, endSec: e, model: model)
