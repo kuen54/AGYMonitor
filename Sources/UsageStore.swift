@@ -73,7 +73,7 @@ class UsageStore: ObservableObject {
 
     private static let maxYearCache = 6
     private var yearTimeCache: [Int: [String: Int]] = [:]
-    private let scriptClient = UsageScriptClient(), archive = UsageArchive()
+    private let usageScanner = NativeUsageScanner.shared, archive = UsageArchive()
     private lazy var gitOutcomeService = GitOutcomeService()
     private let drillDownGenBox = AtomicIntBox()
     private let gitOutcomeGenBox = AtomicIntBox()
@@ -708,11 +708,12 @@ class UsageStore: ObservableObject {
 
         scriptQueue.async { [weak self] in
             guard let self = self else { return }
-            let json = self.scriptClient.runScript(["--json", "--no-sessions", "--range", "\(startKey):\(todayKey)"])
-            let daily = json.flatMap(UsageParser.parseAllDailyBreakdown), time = json.flatMap(UsageParser.parseTimeSection)
+            let report = self.usageScanner.scanRange("\(startKey):\(todayKey)")
+            let daily = report.map { $0.dailyBreakdown.isEmpty ? nil : $0.dailyBreakdown } ?? nil
+            let time = report?.time
             DispatchQueue.main.async { [weak self] in
-                guard let self = self, self.archiveSweepGate.finish(generation: gen, succeeded: json != nil),
-                      self.archiveHistoryLocally, json != nil else { return }
+                guard let self = self, self.archiveSweepGate.finish(generation: gen, succeeded: report != nil),
+                      self.archiveHistoryLocally, report != nil else { return }
                 self.archive.merge(daily: daily, time: time)
                 UserDefaults.standard.set(todayKey, forKey: "archiveSweptThrough")
             }
@@ -848,10 +849,10 @@ class UsageStore: ObservableObject {
             var w = AppDate.deriveWeek(daily), crossTime: TimeData?
             let weekStart = monday.map(AppDate.dayKey)
             if let monday = monday, let sk = weekStart, AppDate.monthKey(monday) != ym {
-                if let json = self.scriptClient.runScript(["--json", "--no-sessions", "--range", "\(sk):\(AppDate.dayKey(now))"]),
-                   let cw = UsageParser.parsePeriod(json), cw.cost >= w.cost {
-                    w = cw
-                    crossTime = UsageParser.parseTimeSection(json)
+                if let crossReport = self.usageScanner.scanRange("\(sk):\(AppDate.dayKey(now))"),
+                   crossReport.period.cost >= w.cost {
+                    w = crossReport.period
+                    crossTime = crossReport.time
                 } else { fp = nil }
             }
             let res = ScanResults(today: t, week: w, month: validMonth, daily: daily, time: UsageParser.mergeTimeData(base: monthTime, override: crossTime))
@@ -936,7 +937,7 @@ class UsageStore: ObservableObject {
     private func fetchYearTimeOffMain(year: Int, completion: @escaping ((days: [String: Int]?, scriptFailed: Bool)) -> Void) {
         scriptQueue.async { [weak self] in
             guard let self = self else { return }
-            let json = self.scriptClient.runScript(["--time-year", "\(year)"]), parsed = json.flatMap(UsageParser.parseYearTime)
+            let parsed = self.usageScanner.scanYearTime(year: year)
             DispatchQueue.main.async { [weak self] in
                 guard let self = self else { return }
                 if let parsed = parsed, parsed.year == year {
@@ -947,7 +948,7 @@ class UsageStore: ObservableObject {
                     } else { completion((parsed.days, false)) }
                 } else {
                     let archived = self.archiveHistoryLocally ? self.archive.yearSeconds(year: year) : [:]
-                    completion((archived.isEmpty ? nil : archived, json == nil || parsed == nil))
+                    completion((archived.isEmpty ? nil : archived, parsed == nil))
                 }
             }
         }
@@ -998,8 +999,8 @@ class UsageStore: ObservableObject {
     }
 
     private func fetchMonthData(_ range: String, yearMonth: String) -> (PeriodUsage?, [DailyUsage]?, TimeData?) {
-        guard let json = scriptClient.runScript(["--json", "--no-sessions", "--range", range]) else { return (nil, nil, nil) }
-        return (UsageParser.parsePeriod(json), UsageParser.parseDailyBreakdown(json, yearMonth: yearMonth), UsageParser.parseTimeSection(json))
+        guard let report = usageScanner.scanRange(range) else { return (nil, nil, nil) }
+        return (report.period, report.dailyBreakdown(forYearMonth: yearMonth), report.time)
     }
 
     private func computeScanFingerprint(monthKey: String, dayKey: String, weekCrossesMonth: Bool) -> String? {
@@ -1024,6 +1025,6 @@ class UsageStore: ObservableObject {
                 addStat(db + "-wal", 3)
             }
         }
-        return sawAnyRoot ? "\(hasher.finalize())|n=\(count)|\(monthKey)|\(dayKey)|w=\(weekCrossesMonth)|\(scriptClient.scriptPath)" : nil
+        return sawAnyRoot ? "\(hasher.finalize())|n=\(count)|\(monthKey)|\(dayKey)|w=\(weekCrossesMonth)|native-v\(NativeScannerLogic.version)" : nil
     }
 }

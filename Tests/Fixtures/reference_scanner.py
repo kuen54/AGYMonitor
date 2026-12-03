@@ -18,7 +18,7 @@ TYPE_CHECKING = False
 if TYPE_CHECKING:
     from typing import Any, Dict, List, Optional, Set, Tuple
 
-__version__ = "2.3.0"
+__version__ = "3.0.0"
 SURFACE_NAMES: Tuple[str, ...] = ("antigravity-cli", "antigravity", "antigravity-ide")
 DEFAULT_GEMINI_ROOT = Path.home() / ".gemini"
 DEFAULT_CACHE_DIR = Path.home() / "Library" / "Caches" / "AGYMonitor"
