@@ -8,6 +8,7 @@ struct AgentTelemetryRadarView: View {
     @ObservedObject var sessionStore: SessionStore
     var visibleSessionIds: Set<String>? = nil
     var selectedSessionId: String? = nil
+    var showSourceBadges: Bool = false
     @Binding var hoveredSessionId: String?
 
     @Environment(\.localizer) private var loc
@@ -51,7 +52,8 @@ struct AgentTelemetryRadarView: View {
                 Rectangle().fill(theme.hairlineStrong.opacity(0.75)).frame(width: 0.75, height: 8)
             }
             if let hid = hoveredSessionId, let node = layout.nodes.first(where: { $0.id == hid }) {
-                monoText("PID \(node.session.pid) · \(node.workspaceLabel.uppercased())\(node.surfaceCode.map { " · \($0)" } ?? "") ↗",
+                let srcPrefix = showSourceBadges ? "\(node.session.source.badgeCode) · " : ""
+                monoText("\(srcPrefix)PID \(node.session.pid) · \(node.workspaceLabel.uppercased())\(node.surfaceCode.map { " · \($0)" } ?? "") ↗",
                          8, weight: .semibold, color: node.session.status == .waiting ? theme.signalAmber : theme.accent, tabular: true)
                     .lineLimit(1).truncationMode(.tail)
             } else {
@@ -86,6 +88,7 @@ struct AgentTelemetryRadarView: View {
         for n in layout.nodes {
             fnvMix(&acc, n.id)
             fnvMix(&acc, n.session.status.rawValue)
+            fnvMix(&acc, n.session.source.rawValue)
             fnvMix(&acc, n.session.waitReason == .needsConfirmation ? 1 : 0)
             fnvMix(&acc, n.session.waitingToolName ?? "")
             fnvMix(&acc, n.session.hasError ? 1 : 0)
@@ -96,7 +99,7 @@ struct AgentTelemetryRadarView: View {
         }
         for id in (visibleSessionIds?.sorted() ?? ["*"]) { fnvMix(&acc, id) }
         for id in sessionStore.doneUnseen.sorted() { fnvMix(&acc, id) }
-        let artKey = TelemetryArtKey("liveRadar", ints: [layout.nodes.count, showStaticBusy ? 1 : 0, Int(truncatingIfNeeded: acc)],
+        let artKey = TelemetryArtKey("liveRadar", ints: [layout.nodes.count, showStaticBusy ? 1 : 0, showSourceBadges ? 1 : 0, Int(truncatingIfNeeded: acc)],
                                      strings: [confirmTag, inputTag, doneTag], theme: theme.cacheKey)
 
         return GeometryReader { geo in
@@ -255,8 +258,9 @@ struct AgentTelemetryRadarView: View {
                     ctx.fillDiamond(at: np, radius: 3.2, color: amb)
                     if theme.isDark && !isDim { ctx.fillCircle(at: np, radius: 1, color: theme.inkPrimary.opacity(0.88)) }
                     if !isDim {
-                        let tag = node.session.waitingToolName.map { "WAIT · \(LiveWaitingToolGate.abbreviateToolName($0))" }
+                        let baseTag = node.session.waitingToolName.map { "WAIT · \(LiveWaitingToolGate.abbreviateToolName($0))" }
                             ?? (node.session.waitReason == .needsConfirmation ? confirmTag : inputTag)
+                        let tag = showSourceBadges ? "\(node.session.source.badgeCode) · \(baseTag)" : baseTag
                         let pillW = max(36, CGFloat(tag.count) * 4.8 + 10)
                         let pl = placeRadarLabelBox(near: np, awayFrom: hp, boxSize: CGSize(width: max(pillW, 48), height: 21), reticleGap: 14, bounds: size, occupied: occupied)
                         occupied.append(pl.rect.insetBy(dx: -2, dy: -1.5))
@@ -277,7 +281,7 @@ struct AgentTelemetryRadarView: View {
                     if theme.isDark && !isDim { ctx.fillCircle(at: np, radius: 1, color: theme.inkPrimary.opacity(0.92)) }
                     if showStaticBusyRing { ctx.strokeCircle(at: np, radius: 8.2, color: theme.accent.opacity(0.38 * alpha), lineWidth: 0.85) }
                     if !isDim {
-                        let pidStr = "PID·\(node.session.pid)"
+                        let pidStr = showSourceBadges ? "\(node.session.source.badgeCode) · PID \(node.session.pid)" : "PID·\(node.session.pid)"
                         let pl = placeRadarLabelBox(near: np, awayFrom: hp, boxSize: CGSize(width: max(48, CGFloat(pidStr.count) * 4.4 + 4), height: 17.5),
                                                     reticleGap: 11.5, bounds: size, occupied: occupied)
                         occupied.append(pl.rect.insetBy(dx: -2, dy: -1.5))
@@ -302,8 +306,9 @@ struct AgentTelemetryRadarView: View {
                         ctx.strokeCircle(at: np, radius: 2.1, color: sb.opacity(0.75), lineWidth: 0.7)
                     }
                     if !isDim {
-                        let tagStr = isErr ? (node.surfaceCode.map { "\($0)·ERR" } ?? "ERR")
+                        let baseTag = isErr ? (node.surfaceCode.map { "\($0)·ERR" } ?? "ERR")
                             : (isDone ? (node.surfaceCode.map { "\($0)·\(doneTag)" } ?? doneTag) : (node.surfaceCode ?? "IDLE"))
+                        let tagStr = showSourceBadges ? "\(node.session.source.badgeCode) · \(baseTag)" : baseTag
                         let compW = max(24, CGFloat(tagStr.count) * 4.5 + 4)
                         let two = placeRadarLabelBox(near: np, awayFrom: hp, boxSize: CGSize(width: max(compW, 46), height: 16.5), reticleGap: 9.5, bounds: size, occupied: occupied)
                         let useTwo = two.overlapArea < 18

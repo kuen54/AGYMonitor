@@ -132,7 +132,8 @@ struct CompactNotchView: View {
     private func rightBlock(mode: NotchCompactRightMode) -> some View {
         switch mode {
         case .waiting(let sessionId, _, let surface, let needsConfirm, let toolTag):
-            let prefix = toolTag.map { "▲ WAIT · \($0)" } ?? "▲ \(needsConfirm ? loc("badgeConfirm") : loc("badgeInput"))"
+            let srcPrefix = externalSourcePrefix(for: sessionId)
+            let prefix = toolTag.map { "▲ \(srcPrefix)WAIT · \($0)" } ?? "▲ \(srcPrefix)\(needsConfirm ? loc("badgeConfirm") : loc("badgeInput"))"
             let surf = surface.map { " · \($0.uppercased())" } ?? ""
             monoText(prefix + surf + " ↗", 9, weight: .bold, color: .black)
                 .lineLimit(1).padding(.horizontal, 6).padding(.vertical, 2)
@@ -158,8 +159,9 @@ struct CompactNotchView: View {
             }
             .fixedSize()
         case .done(let sessionId, _, let surface):
+            let srcPrefix = externalSourcePrefix(for: sessionId)
             let surf = surface.map { " · \($0.uppercased())" } ?? ""
-            monoText("● \(loc("badgeDone"))" + surf + " ↗", 9, weight: .bold, color: .black)
+            monoText("● \(srcPrefix)\(loc("badgeDone"))" + surf + " ↗", 9, weight: .bold, color: .black)
                 .lineLimit(1).padding(.horizontal, 6).padding(.vertical, 2)
                 .background(darkTheme.signalGreen)
                 .fixedSize().contentShape(Rectangle())
@@ -169,6 +171,13 @@ struct CompactNotchView: View {
                      color: sessionStore.anyWaiting ? darkTheme.signalAmber : darkTheme.inkPrimary, tabular: true)
                 .lineLimit(1).fixedSize()
         }
+    }
+
+    private func externalSourcePrefix(for sessionId: String) -> String {
+        guard store.dataSources.hasMultipleSources,
+              let src = sessionStore.sessions.first(where: { $0.sessionId == sessionId })?.source,
+              src != .antigravity else { return "" }
+        return "\(src.badgeCode) · "
     }
 }
 

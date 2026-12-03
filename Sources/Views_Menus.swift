@@ -228,6 +228,11 @@ struct OptionsMenu: NSViewRepresentable {
 
         private func makeDataSubmenu() -> NSMenu {
             let menu = makeMenu()
+            menu.addItem(makeItem(loc("additionalSourcesHeader"), enabled: false))
+            menu.addItem(makeItem("Antigravity (~/.gemini)", checked: true, enabled: false))
+            menu.addItem(makeItem("Codex (~/.codex)", checked: store.isSourceEnabled(.codex)) { [self] in store.toggleDataSource(.codex) })
+            menu.addItem(makeItem("Claude Code (~/.claude)", checked: store.isSourceEnabled(.claudeCode)) { [self] in store.toggleDataSource(.claudeCode) })
+            menu.addItem(.separator())
             menu.addItem(makeItem(loc("hotkeyToggle"), checked: store.globalHotkeyEnabled) { [self] in store.setGlobalHotkeyEnabled(!store.globalHotkeyEnabled) })
             menu.addItem(.separator())
             menu.addItem(makeItem(loc("archiveToggle"), checked: store.archiveHistoryLocally) { [self] in store.setArchiveHistoryLocally(!store.archiveHistoryLocally) })

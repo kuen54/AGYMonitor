@@ -19,6 +19,7 @@ struct SessionTabView: View {
     @ObservedObject var sessionStore: SessionStore
     var visualMode: TelemetryVisualMode = .instrument
     var isActiveTab: Bool = true
+    var showSourceBadges: Bool = false
     var onClose: (() -> Void)? = nil
     var onFilterChange: ((SessionStatusFilter) -> Void)? = nil
 
@@ -38,11 +39,13 @@ struct SessionTabView: View {
 
     init(
         sessionStore: SessionStore, visualMode: TelemetryVisualMode = .instrument,
-        isActiveTab: Bool = true, onClose: (() -> Void)? = nil, onFilterChange: ((SessionStatusFilter) -> Void)? = nil
+        isActiveTab: Bool = true, showSourceBadges: Bool = false,
+        onClose: (() -> Void)? = nil, onFilterChange: ((SessionStatusFilter) -> Void)? = nil
     ) {
         self.sessionStore = sessionStore
         self.visualMode = visualMode
         self.isActiveTab = isActiveTab
+        self.showSourceBadges = showSourceBadges
         self.onClose = onClose
         self.onFilterChange = onFilterChange
         _deck = State(initialValue: SessionDeckState(mode: sessionStore.deckMode))
@@ -122,14 +125,14 @@ struct SessionTabView: View {
                     keyboardTrigger: replayKeyTrigger
                 )
             } else if allSessions.isEmpty {
-                TelemetryStateBox(icon: "bubble.left.and.bubble.right", tint: theme.inkMuted, text: loc("sessionEmpty"), height: 130)
+                TelemetryStateBox(icon: "bubble.left.and.bubble.right", tint: theme.inkMuted, text: loc(showSourceBadges ? "sessionEmptyMulti" : "sessionEmpty"), height: 130)
                 HairlineRule(showCrosshairs: false)
                 SpecimenColophon(note: loc("navKeyHint"), figure: "FIG. 04", plate: "Plate IV", isNoteMonospaced: true)
             } else {
                 if visualMode == .instrument {
                     AgentTelemetryRadarView(
                         sessions: allSessions, sessionStore: sessionStore, visibleSessionIds: Set(orderedVisibleSessionIds),
-                        selectedSessionId: deck.selectedSessionId,
+                        selectedSessionId: deck.selectedSessionId, showSourceBadges: showSourceBadges,
                         hoveredSessionId: Binding(get: { deck.hoveredSessionId }, set: { dispatchDeck(.setHoveredSession($0, visibleIds: orderedVisibleSessionIds)) })
                     )
                     HairlineRule(showCrosshairs: true)
@@ -319,6 +322,7 @@ struct SessionTabView: View {
                     session: session, sessionStore: sessionStore, rowIndex: idx + 1,
                     workspacePrefix: showWorkspace ? (sessionStore.labels[session.cwd] ?? SessionLogic.basename(session.cwd)) : nil,
                     isSelected: deck.selectedSessionId == session.sessionId || deck.hoveredSessionId == session.sessionId,
+                    showSourceBadge: showSourceBadges,
                     onOpenReplay: openSessionReplay
                 )
                 if idx < sessions.count - 1 { Rectangle().fill(dividerColor).frame(height: 0.5).padding(.leading, 22) }
@@ -366,6 +370,7 @@ private struct SessionRow: View {
     var rowIndex: Int? = nil
     var workspacePrefix: String? = nil
     var isSelected: Bool = false
+    var showSourceBadge: Bool = false
     var onOpenReplay: ((String) -> Void)? = nil
 
     @Environment(\.localizer) private var loc
@@ -423,6 +428,9 @@ private struct SessionRow: View {
 
             VStack(alignment: .leading, spacing: 2.5) {
                 HStack(spacing: 5.5) {
+                    if showSourceBadge {
+                        AgentSourceMicroBadge(source: session.source, fontSize: 6.8).fixedSize()
+                    }
                     Text(titleText).font(.system(size: 11, weight: isWaiting ? .medium : .regular))
                         .foregroundColor(active || isWaiting ? theme.inkPrimary : theme.inkPrimary.opacity(0.90))
                         .lineLimit(1).truncationMode(.tail)
@@ -487,7 +495,7 @@ private struct SessionRow: View {
                 NSPasteboard.general.clearContents()
                 NSPasteboard.general.setString("/compact", forType: .string)
             }
-            if surfaceBadge == .desktop {
+            if session.source == .antigravity && surfaceBadge == .desktop {
                 Button(loc("contextMenuNewDesktopSession")) {
                     sessionStore.createNewDesktopSession()
                 }
