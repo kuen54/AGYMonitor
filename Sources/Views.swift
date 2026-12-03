@@ -405,12 +405,15 @@ struct PopoverView: View {
             } else { monthStepper }
         case .session: LiveHeaderCountView(sessionStore: store.sessionStore)
         case .subscription:
+            let activePlanSrc: AgentSource = store.dataSources.hasMultipleSources ? store.dataSources.selectedPlanSource : .antigravity
             let tier = store.activePlanQuotaPhase.snapshot?.planTier
-                ?? (store.dataSources.selectedPlanSource == .antigravity ? store.subscriptionQuota?.planTier : nil)
+                ?? (activePlanSrc == .antigravity ? store.subscriptionQuota?.planTier : nil)
             if let badge = formatPlanTierBadge(tier) {
                 let c = theme.isMultiColorSpectrum ? theme.accent : theme.accentSecondary
                 HStack(spacing: 4) {
-                    LogoShape().fill(c).frame(width: 8, height: 8)
+                    if activePlanSrc == .antigravity {
+                        LogoShape().fill(c).frame(width: 8, height: 8)
+                    }
                     monoText(badge, 9.5, weight: .bold, color: c).lineLimit(1)
                 }
             }

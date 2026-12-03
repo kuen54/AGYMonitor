@@ -4,6 +4,33 @@ import AppKit
 // Cost Tab Instrument & Shared Cost/Tokens Specimen Primitives:
 // - InstrumentUsageShell, TopographicSignalPlot, BoreholeModelSection, TopWorkspacesSection, CostDrillDownDrawerView
 
+func capDisplayModels(_ raw: [ModelUsage], maxRows: Int = 6, byCost: Bool = true) -> [ModelUsage] {
+    guard maxRows >= 2, raw.count > maxRows else { return raw }
+    let sorted = raw.sorted {
+        if byCost {
+            if $0.cost != $1.cost { return $0.cost > $1.cost }
+            if $0.totalTokens != $1.totalTokens { return $0.totalTokens > $1.totalTokens }
+        } else {
+            if $0.totalTokens != $1.totalTokens { return $0.totalTokens > $1.totalTokens }
+            if $0.cost != $1.cost { return $0.cost > $1.cost }
+        }
+        return $0.id < $1.id
+    }
+    let head = Array(sorted.prefix(maxRows - 1))
+    let tail = sorted.dropFirst(maxRows - 1)
+    let other = ModelUsage(
+        id: head.contains(where: { $0.id == "other" }) ? "other_strata" : "other",
+        name: "Other",
+        cost: tail.reduce(0) { $0 + $1.cost },
+        messages: tail.reduce(0) { $0 + $1.messages },
+        inputTokens: tail.reduce(0) { $0 + $1.inputTokens },
+        outputTokens: tail.reduce(0) { $0 + $1.outputTokens },
+        cacheRead: tail.reduce(0) { $0 + $1.cacheRead },
+        cacheWrite: tail.reduce(0) { $0 + $1.cacheWrite }
+    )
+    return head + [other]
+}
+
 func resolveEffectiveWorkspaces(usage: PeriodUsage, scope: UsagePeriodScope, daily: [DailyUsage]?) -> [WorkspaceUsage] {
     if !usage.workspaces.isEmpty { return usage.workspaces }
     guard scope == .today else { return [] }
@@ -68,6 +95,7 @@ struct CostInstrumentView: View {
                     month: month,
                     focusedModelId: focusedModelId,
                     selectedDay: drillDownPhase.activeDay,
+                    plotHeightOverride: (showSourceBadge && drillDownPhase.activeTarget != nil) ? 112 : nil,
                     onSelectDay: onToggleDay
                 )
                 if drillDownPhase.activeDay != nil {
@@ -137,6 +165,7 @@ struct TopographicSignalPlot: View {
     let month: Int
     var focusedModelId: String? = nil
     var selectedDay: Int? = nil
+    var plotHeightOverride: CGFloat? = nil
     var onSelectDay: ((Int, DailyUsage?) -> Void)? = nil
 
     @Environment(\.localizer) private var loc
@@ -162,6 +191,7 @@ struct TopographicSignalPlot: View {
         month: Int,
         focusedModelId: String? = nil,
         selectedDay: Int? = nil,
+        plotHeightOverride: CGFloat? = nil,
         onSelectDay: ((Int, DailyUsage?) -> Void)? = nil
     ) {
         self.kind = kind
@@ -170,6 +200,7 @@ struct TopographicSignalPlot: View {
         self.month = month
         self.focusedModelId = focusedModelId
         self.selectedDay = selectedDay
+        self.plotHeightOverride = plotHeightOverride
         self.onSelectDay = onSelectDay
 
         let totalDays = AppDate.daysInMonth(year: year, month: month) ?? 30
@@ -261,7 +292,7 @@ struct TopographicSignalPlot: View {
                         }
                 }
             }
-            .frame(height: kind.plotHeight)
+            .frame(height: plotHeightOverride ?? kind.plotHeight)
             CalibratedDayAxis(daysInMonth: daysInMonth, labelDays: labelDays, todayDay: todayDay)
         }
         .padding(.horizontal, 14).padding(.top, 11).padding(.bottom, 9)
@@ -621,7 +652,7 @@ struct BoreholeModelSection: View {
     private let rowHeight: CGFloat = 21, depthRulerWidth: CGFloat = 22, coreWidth: CGFloat = 52, bracketAllowance: CGFloat = 6, leaderWidth: CGFloat = 22
 
     var body: some View {
-        let models = usage.models.filter { $0.cost >= 0.005 }
+        let models = capDisplayModels(usage.models.filter { $0.cost >= 0.005 }, maxRows: 6, byCost: true)
         let totalCost = usage.cost > 0 ? usage.cost : models.reduce(0) { $0 + $1.cost }
         let slices = InstrumentMath.buildBoreholeSlices(items: models.map { ($0.id, $0.cost) }, minSliceFraction: 0.085)
         let diagramH = max(68, CGFloat(models.count) * rowHeight), bracketTargetId = focusedModelId ?? models.max(by: { $0.cost < $1.cost })?.id

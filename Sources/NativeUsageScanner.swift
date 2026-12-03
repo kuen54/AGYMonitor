@@ -298,12 +298,21 @@ final class NativeUsageScanner: @unchecked Sendable {
     private var memPricingFileKey: PricingFileKey?
     private var memPricingCatalog: NativePricingCatalog?
 
+    private struct BrainDirListing {
+        let inode: UInt64
+        let mtimeNs: Int64
+        let size: Int64
+        let namesBuf: [UInt8]
+        let dirEntries: [(offset: Int, len: Int, dType: UInt8)]
+    }
+
     private var rangeResponseCache: [RangeResponseCacheKey: NativeScanReport] = [:]
     private var rangeCLIBytesCache: [RangeResponseCacheKey: Data] = [:]
     private var rangeResponseOrder: [RangeResponseCacheKey] = []
     private var yearResponseCache: [YearResponseCacheKey: [String: Int]] = [:]
     private var yearResponseOrder: [YearResponseCacheKey] = []
     private var memConvSnapshots: [String: (sigLo: UInt64, sigHi: UInt64, count: Int, snap: ConversationsDirSnapshot)] = [:]
+    private var memBrainListings: [String: BrainDirListing] = [:]
 
     init(homeDir: String = NSHomeDirectory()) {
         self.homeDir = Self.stripTrailingSlash(homeDir)
@@ -323,6 +332,7 @@ final class NativeUsageScanner: @unchecked Sendable {
             yearResponseCache.removeAll(keepingCapacity: false)
             yearResponseOrder.removeAll(keepingCapacity: false)
             memConvSnapshots.removeAll(keepingCapacity: false)
+            memBrainListings.removeAll(keepingCapacity: false)
         }
         pricingLock.withLock {
             memPricingKey = nil
@@ -1155,93 +1165,123 @@ final class NativeUsageScanner: @unchecked Sendable {
             var bulkFailed = false
             var sigLo: UInt64 = 0
             var sigHi: UInt64 = 0
+            var fastCount = 0
+            let hasWarmSnapshot = stateLock.withLock { memConvSnapshots[croot] != nil }
             var rawEntries: [RawEntry] = []
-            rawEntries.reserveCapacity(512)
             var stemsBuf: [UInt8] = []
-            stemsBuf.reserveCapacity(16_384)
+            if !hasWarmSnapshot {
+                rawEntries.reserveCapacity(512)
+                stemsBuf.reserveCapacity(16_384)
+            }
 
-            withUnsafeTemporaryAllocation(of: UInt8.self, capacity: 131_072) { buf in
-                let base = UnsafeMutableRawPointer(buf.baseAddress!)
-                let bufLen = buf.count
-                while true {
-                    let count = Darwin.getattrlistbulk(fd, &al, base, bufLen, 0)
-                    if count < 0 { bulkFailed = true; break }
-                    if count == 0 { break }
-                    var ptr = UnsafeRawPointer(base)
-                    for _ in 0..<count {
-                        let recLen = Int(ptr.loadUnaligned(as: UInt32.self))
-                        guard recLen >= 4 + MemoryLayout<attribute_set_t>.size else { break }
-                        let ret = ptr.advanced(by: 4).loadUnaligned(as: attribute_set_t.self)
-                        var cur = ptr.advanced(by: 4 + MemoryLayout<attribute_set_t>.size)
+            func scanAttrList(collectEntries: Bool, into fdUse: Int32) {
+                bulkFailed = false
+                sigLo = 0
+                sigHi = 0
+                fastCount = 0
+                withUnsafeTemporaryAllocation(of: UInt8.self, capacity: 131_072) { buf in
+                    let base = UnsafeMutableRawPointer(buf.baseAddress!)
+                    let bufLen = buf.count
+                    while true {
+                        let count = Darwin.getattrlistbulk(fdUse, &al, base, bufLen, 0)
+                        if count < 0 { bulkFailed = true; break }
+                        if count == 0 { break }
+                        var ptr = UnsafeRawPointer(base)
+                        for _ in 0..<count {
+                            let recLen = Int(ptr.loadUnaligned(as: UInt32.self))
+                            guard recLen >= 4 + MemoryLayout<attribute_set_t>.size else { break }
+                            let ret = ptr.advanced(by: 4).loadUnaligned(as: attribute_set_t.self)
+                            var cur = ptr.advanced(by: 4 + MemoryLayout<attribute_set_t>.size)
 
-                        var namePtr: UnsafePointer<UInt8>? = nil
-                        var nameLen = 0
-                        if (ret.commonattr & attrgroup_t(ATTR_CMN_NAME)) != 0 {
-                            let ref = cur.loadUnaligned(as: attrreference_t.self)
-                            let cPtr = cur.advanced(by: Int(ref.attr_dataoffset)).assumingMemoryBound(to: CChar.self)
-                            nameLen = Int(strlen(cPtr))
-                            namePtr = UnsafeRawPointer(cPtr).assumingMemoryBound(to: UInt8.self)
-                            cur = cur.advanced(by: MemoryLayout<attrreference_t>.size)
-                        }
-                        var objType: fsobj_type_t = 0
-                        if (ret.commonattr & attrgroup_t(ATTR_CMN_OBJTYPE)) != 0 {
-                            objType = cur.loadUnaligned(as: fsobj_type_t.self)
-                            cur = cur.advanced(by: MemoryLayout<fsobj_type_t>.size)
-                        }
-                        var mtimeNs: Int64 = 0
-                        if (ret.commonattr & attrgroup_t(ATTR_CMN_MODTIME)) != 0 {
-                            let ts = cur.loadUnaligned(as: timespec.self)
-                            mtimeNs = Int64(ts.tv_sec) &* 1_000_000_000 &+ Int64(ts.tv_nsec)
-                            cur = cur.advanced(by: MemoryLayout<timespec>.size)
-                        }
-                        var fsize: Int64 = 0
-                        if (ret.fileattr & attrgroup_t(ATTR_FILE_DATALENGTH)) != 0 {
-                            fsize = cur.loadUnaligned(as: off_t.self)
-                        }
+                            var namePtr: UnsafePointer<UInt8>? = nil
+                            var nameLen = 0
+                            if (ret.commonattr & attrgroup_t(ATTR_CMN_NAME)) != 0 {
+                                let ref = cur.loadUnaligned(as: attrreference_t.self)
+                                let cPtr = cur.advanced(by: Int(ref.attr_dataoffset)).assumingMemoryBound(to: CChar.self)
+                                nameLen = Int(strlen(cPtr))
+                                namePtr = UnsafeRawPointer(cPtr).assumingMemoryBound(to: UInt8.self)
+                                cur = cur.advanced(by: MemoryLayout<attrreference_t>.size)
+                            }
+                            var objType: fsobj_type_t = 0
+                            if (ret.commonattr & attrgroup_t(ATTR_CMN_OBJTYPE)) != 0 {
+                                objType = cur.loadUnaligned(as: fsobj_type_t.self)
+                                cur = cur.advanced(by: MemoryLayout<fsobj_type_t>.size)
+                            }
+                            var mtimeNs: Int64 = 0
+                            if (ret.commonattr & attrgroup_t(ATTR_CMN_MODTIME)) != 0 {
+                                let ts = cur.loadUnaligned(as: timespec.self)
+                                mtimeNs = Int64(ts.tv_sec) &* 1_000_000_000 &+ Int64(ts.tv_nsec)
+                                cur = cur.advanced(by: MemoryLayout<timespec>.size)
+                            }
+                            var fsize: Int64 = 0
+                            if (ret.fileattr & attrgroup_t(ATTR_FILE_DATALENGTH)) != 0 {
+                                fsize = cur.loadUnaligned(as: off_t.self)
+                            }
 
-                        if let nb = namePtr, nameLen > 3 {
-                            var kind: UInt8 = 0
-                            var sLen = 0
-                            if nb[nameLen &- 3] == 0x2E && nb[nameLen &- 2] == 0x64 && nb[nameLen &- 1] == 0x62 {
-                                if objType == fsobj_type_t(VREG.rawValue) {
-                                    kind = 1
+                            if let nb = namePtr, nameLen > 3 {
+                                var kind: UInt8 = 0
+                                var sLen = 0
+                                if nb[nameLen &- 3] == 0x2E && nb[nameLen &- 2] == 0x64 && nb[nameLen &- 1] == 0x62 {
+                                    if objType == fsobj_type_t(VREG.rawValue) {
+                                        kind = 1
+                                        sLen = nameLen &- 3
+                                    }
+                                } else if nameLen > 7,
+                                          nb[nameLen &- 7] == 0x2E && nb[nameLen &- 6] == 0x64 && nb[nameLen &- 5] == 0x62
+                                              && nb[nameLen &- 4] == 0x2D && nb[nameLen &- 3] == 0x77 && nb[nameLen &- 2] == 0x61 && nb[nameLen &- 1] == 0x6C {
+                                    kind = 2
+                                    sLen = nameLen &- 7
+                                } else if nb[nameLen &- 3] == 0x2E && nb[nameLen &- 2] == 0x70 && nb[nameLen &- 1] == 0x62 {
+                                    kind = 3
                                     sLen = nameLen &- 3
                                 }
-                            } else if nameLen > 7,
-                                      nb[nameLen &- 7] == 0x2E && nb[nameLen &- 6] == 0x64 && nb[nameLen &- 5] == 0x62
-                                          && nb[nameLen &- 4] == 0x2D && nb[nameLen &- 3] == 0x77 && nb[nameLen &- 2] == 0x61 && nb[nameLen &- 1] == 0x6C {
-                                kind = 2
-                                sLen = nameLen &- 7
-                            } else if nb[nameLen &- 3] == 0x2E && nb[nameLen &- 2] == 0x70 && nb[nameLen &- 1] == 0x62 {
-                                kind = 3
-                                sLen = nameLen &- 3
+                                if kind != 0 {
+                                    let sBuf = UnsafeBufferPointer(start: nb, count: sLen)
+                                    let sh = Self.fnv1a64(sBuf)
+                                    let h1 = sh ^ (UInt64(kind) &* 0x9E37_79B9_7F4A_7C15) ^ UInt64(bitPattern: mtimeNs)
+                                    let h2 = (sh &* 0xBF58_476D_1CE4_E5B9) ^ UInt64(bitPattern: fsize)
+                                    sigLo = sigLo &+ h1
+                                    sigHi ^= h2
+                                    fastCount &+= 1
+                                    if collectEntries {
+                                        let off = stemsBuf.count
+                                        stemsBuf.append(contentsOf: sBuf)
+                                        rawEntries.append(RawEntry(kind: kind, stemOffset: off, stemLen: sLen, mtimeNs: mtimeNs, fsize: fsize, stemHash: sh))
+                                    }
+                                }
                             }
-                            if kind != 0 {
-                                let sBuf = UnsafeBufferPointer(start: nb, count: sLen)
-                                let sh = Self.fnv1a64(sBuf)
-                                let h1 = sh ^ (UInt64(kind) &* 0x9E37_79B9_7F4A_7C15) ^ UInt64(bitPattern: mtimeNs)
-                                let h2 = (sh &* 0xBF58_476D_1CE4_E5B9) ^ UInt64(bitPattern: fsize)
-                                sigLo = sigLo &+ h1
-                                sigHi ^= h2
-                                let off = stemsBuf.count
-                                stemsBuf.append(contentsOf: sBuf)
-                                rawEntries.append(RawEntry(kind: kind, stemOffset: off, stemLen: sLen, mtimeNs: mtimeNs, fsize: fsize, stemHash: sh))
-                            }
+                            ptr = ptr.advanced(by: recLen)
                         }
-                        ptr = ptr.advanced(by: recLen)
+                    }
+                }
+            }
+
+            scanAttrList(collectEntries: !hasWarmSnapshot, into: fd)
+
+            if !bulkFailed {
+                if let cached = stateLock.withLock({ () -> ConversationsDirSnapshot? in
+                    guard let hit = memConvSnapshots[croot],
+                          hit.sigLo == sigLo, hit.sigHi == sigHi, hit.count == fastCount else { return nil }
+                    return hit.snap
+                }) {
+                    return cached
+                }
+
+                if hasWarmSnapshot {
+                    let fd2 = Darwin.open(croot, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+                    if fd2 >= 0 {
+                        defer { Darwin.close(fd2) }
+                        rawEntries.reserveCapacity(max(512, fastCount))
+                        stemsBuf.reserveCapacity(max(16_384, fastCount &* 36))
+                        scanAttrList(collectEntries: true, into: fd2)
+                    } else {
+                        bulkFailed = true
                     }
                 }
             }
 
             if !bulkFailed {
                 let totalCount = rawEntries.count
-                if let cached = stateLock.withLock({ () -> ConversationsDirSnapshot? in
-                    guard let hit = memConvSnapshots[croot],
-                          hit.sigLo == sigLo, hit.sigHi == sigHi, hit.count == totalCount else { return nil }
-                    return hit.snap
-                }) {
-                    return cached
-                }
 
                 var snap = ConversationsDirSnapshot()
                 snap.dbMap.reserveCapacity(totalCount)
@@ -1322,32 +1362,63 @@ final class NativeUsageScanner: @unchecked Sendable {
             let bprefixUTF8 = Array(bprefix.utf8)
             let bprefixLen = bprefixUTF8.count
 
-            guard let bdir = Darwin.opendir(surface.brainDir) else { continue }
-            defer { Darwin.closedir(bdir) }
-            let bfd = Darwin.dirfd(bdir)
+            let bfd = Darwin.open(surface.brainDir, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
             guard bfd >= 0 else { continue }
+            defer { Darwin.close(bfd) }
 
-            var namesBuf: [UInt8] = []
-            namesBuf.reserveCapacity(16_384)
-            var dirEntries: [(offset: Int, len: Int, dType: UInt8)] = []
-            dirEntries.reserveCapacity(512)
+            var bdirStat = Darwin.stat()
+            let hasBDirStat = (Darwin.fstat(bfd, &bdirStat) == 0)
+            let bInode = hasBDirStat ? UInt64(bdirStat.st_ino) : 0
+            let bMtimeNs = hasBDirStat ? (Int64(bdirStat.st_mtimespec.tv_sec) &* 1_000_000_000 &+ Int64(bdirStat.st_mtimespec.tv_nsec)) : 0
+            let bSize = hasBDirStat ? Int64(bdirStat.st_size) : -1
 
-            while let entryPtr = Darwin.readdir(bdir) {
-                let dType = entryPtr.pointee.d_type
-                if dType != UInt8(DT_DIR) && dType != UInt8(DT_LNK) && dType != UInt8(DT_UNKNOWN) { continue }
-                let nameLen = Int(entryPtr.pointee.d_namlen)
-                guard nameLen > 0, nameLen &+ tailBytes.count < 1024 else { continue }
-                let startOff = namesBuf.count
-                let appended: Bool = withUnsafePointer(to: &entryPtr.pointee.d_name) { ptr in
-                    ptr.withMemoryRebound(to: UInt8.self, capacity: nameLen) { nb in
-                        if nameLen == 1 && nb[0] == 0x2E { return false }
-                        if nameLen == 2 && nb[0] == 0x2E && nb[1] == 0x2E { return false }
-                        namesBuf.append(contentsOf: UnsafeBufferPointer(start: nb, count: nameLen))
-                        return true
+            let namesBuf: [UInt8]
+            let dirEntries: [(offset: Int, len: Int, dType: UInt8)]
+            if hasBDirStat, let cachedListing = stateLock.withLock({ () -> BrainDirListing? in
+                guard let hit = memBrainListings[surface.brainDir],
+                      hit.inode == bInode, hit.mtimeNs == bMtimeNs, hit.size == bSize else { return nil }
+                return hit
+            }) {
+                namesBuf = cachedListing.namesBuf
+                dirEntries = cachedListing.dirEntries
+            } else {
+                let dupFd = Darwin.dup(bfd)
+                guard dupFd >= 0, let bdir = Darwin.fdopendir(dupFd) else {
+                    if dupFd >= 0 { Darwin.close(dupFd) }
+                    continue
+                }
+                defer { Darwin.closedir(bdir) }
+                var localNames: [UInt8] = []
+                localNames.reserveCapacity(16_384)
+                var localEntries: [(offset: Int, len: Int, dType: UInt8)] = []
+                localEntries.reserveCapacity(512)
+
+                while let entryPtr = Darwin.readdir(bdir) {
+                    let dType = entryPtr.pointee.d_type
+                    if dType != UInt8(DT_DIR) && dType != UInt8(DT_LNK) && dType != UInt8(DT_UNKNOWN) { continue }
+                    let nameLen = Int(entryPtr.pointee.d_namlen)
+                    guard nameLen > 0, nameLen &+ tailBytes.count < 1024 else { continue }
+                    let startOff = localNames.count
+                    let appended: Bool = withUnsafePointer(to: &entryPtr.pointee.d_name) { ptr in
+                        ptr.withMemoryRebound(to: UInt8.self, capacity: nameLen) { nb in
+                            if nameLen == 1 && nb[0] == 0x2E { return false }
+                            if nameLen == 2 && nb[0] == 0x2E && nb[1] == 0x2E { return false }
+                            localNames.append(contentsOf: UnsafeBufferPointer(start: nb, count: nameLen))
+                            return true
+                        }
+                    }
+                    if appended {
+                        localEntries.append((startOff, nameLen, dType))
                     }
                 }
-                if appended {
-                    dirEntries.append((startOff, nameLen, dType))
+                namesBuf = localNames
+                dirEntries = localEntries
+                if hasBDirStat {
+                    let listing = BrainDirListing(inode: bInode, mtimeNs: bMtimeNs, size: bSize, namesBuf: localNames, dirEntries: localEntries)
+                    stateLock.withLock {
+                        if memBrainListings.count >= 8 { memBrainListings.removeAll(keepingCapacity: true) }
+                        memBrainListings[surface.brainDir] = listing
+                    }
                 }
             }
 
@@ -1357,8 +1428,8 @@ final class NativeUsageScanner: @unchecked Sendable {
                 continue
             }
 
-            // Cap at 6 P-core workers (avoids APFS directory lock contention & E-core stragglers).
-            let workerCount = entryCount >= 96 ? min(6, max(2, ProcessInfo.processInfo.activeProcessorCount)) : 1
+            // Cap at 4 P-core workers (stays inside one P-core L2 cluster and avoids APFS directory vnode lock contention & E-core stragglers).
+            let workerCount = entryCount >= 96 ? min(4, max(2, ProcessInfo.processInfo.activeProcessorCount)) : 1
             var workerHits = [[BrainStatHit]](repeating: [], count: workerCount)
             var workerSeenSlots = [[Int]](repeating: [], count: workerCount)
             var workerPBMatches = [[(Int, Int)]](repeating: [], count: workerCount)

@@ -464,7 +464,11 @@ struct ModelLedgerSection: View {
     @Environment(\.agyTheme) private var theme
 
     var body: some View {
-        let models = usage.models.filter { metric == .cost ? $0.cost >= 0.005 : $0.totalTokens > 0 }
+        let models = capDisplayModels(
+            usage.models.filter { metric == .cost ? $0.cost >= 0.005 : $0.totalTokens > 0 },
+            maxRows: 6,
+            byCost: metric == .cost
+        )
         VStack(alignment: .leading, spacing: 3) {
             if models.isEmpty {
                 monoText(loc("noData").uppercased(), 10, color: theme.inkMuted).frame(maxWidth: .infinity).padding(.vertical, 12)

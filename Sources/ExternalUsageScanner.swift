@@ -53,9 +53,38 @@ final class ExternalUsageScanner: @unchecked Sendable {
             fileCount &+= 1
         }
 
+        @inline(__always)
+        mutating func merge(_ other: SourceFSSig) {
+            let (sLo, carry) = sumLo.addingReportingOverflow(other.sumLo)
+            sumLo = sLo
+            sumHi = sumHi &+ other.sumHi &+ (carry ? 1 : 0)
+            xorLo ^= other.xorLo
+            xorHi ^= other.xorHi
+            fileCount &+= other.fileCount
+        }
+
         var hexString: String {
             String(format: "%d:%016llx%016llx%016llx%016llx", fileCount, sumLo, sumHi, xorLo, xorHi)
         }
+    }
+
+    private struct CachedNonFileDir: Sendable {
+        let path: String
+        let devIno: UInt64
+        let mtimeNs: Int64
+    }
+
+    private struct CachedFileDir: Sendable {
+        let path: String
+        let devIno: UInt64
+        let mtimeNs: Int64
+        let pathHashWithSlash: UInt64
+    }
+
+    private struct CachedDirTopology: Sendable {
+        let missingRoots: [String]
+        let nonFileDirs: [CachedNonFileDir]
+        let fileDirs: [CachedFileDir]
     }
 
     private struct CacheDiskStamp: Hashable {
@@ -111,6 +140,7 @@ final class ExternalUsageScanner: @unchecked Sendable {
     private var yearCacheOrder: [YearCacheKey] = []
     private var replayCache: [String: ReplayCacheEntry] = [:]
     private var replayCacheOrder: [String] = []
+    private var cachedTopologies: [AgentSource: CachedDirTopology] = [:]
 
     init(
         homeDir: String = NSHomeDirectory(),
@@ -137,7 +167,7 @@ final class ExternalUsageScanner: @unchecked Sendable {
 
     func sourceFingerprint(_ source: AgentSource) -> String? {
         guard source != .antigravity else { return nil }
-        let (_, sig) = discoverFiles(for: source)
+        let sig = computeFastSignature(for: source) ?? discoverFiles(for: source).1
         guard sig.fileCount > 0 else { return nil }
         return "\(source.rawValue):\(sig.hexString)"
     }
@@ -152,6 +182,33 @@ final class ExternalUsageScanner: @unchecked Sendable {
         guard source != .antigravity, gapMinutes >= 1 else { return nil }
         guard let range = resolveExternalRange(rangeSpec, now: now, timeZone: timeZone) else { return nil }
 
+        let tzStamp = NativeScannerLogic.timeZoneStamp(for: timeZone)
+        let pricingStamp = currentPricingStamp()
+
+        if let fastSig = computeFastSignature(for: source) {
+            if fastSig.fileCount == 0 {
+                return ExternalSourceScanReport(
+                    source: source,
+                    period: PeriodUsage(cost: 0, models: [], totalMessages: 0, totalTokens: 0),
+                    allDays: [],
+                    time: TimeData(gapMinutes: gapMinutes, days: [:]),
+                    hasAnyLocalData: false
+                )
+            }
+            let fastKey = RangeCacheKey(
+                source: source,
+                startDayKey: range.startDayKey,
+                endExclusiveDayKey: range.endExclusiveDayKey,
+                gapMinutes: gapMinutes,
+                tzStamp: tzStamp,
+                pricingStamp: pricingStamp,
+                fsSig: fastSig
+            )
+            if let hit = stateLock.withLock({ rangeCache[fastKey] }) {
+                return hit
+            }
+        }
+
         let (files, fsSig) = discoverFiles(for: source)
         if files.isEmpty {
             return ExternalSourceScanReport(
@@ -163,8 +220,6 @@ final class ExternalUsageScanner: @unchecked Sendable {
             )
         }
 
-        let tzStamp = NativeScannerLogic.timeZoneStamp(for: timeZone)
-        let pricingStamp = currentPricingStamp()
         let respKey = RangeCacheKey(
             source: source,
             startDayKey: range.startDayKey,
@@ -226,10 +281,17 @@ final class ExternalUsageScanner: @unchecked Sendable {
     ) -> [String: Int]? {
         _ = now
         guard source != .antigravity, gapMinutes >= 1, (1970...9998).contains(year) else { return nil }
+        let tzStamp = NativeScannerLogic.timeZoneStamp(for: timeZone)
+        if let fastSig = computeFastSignature(for: source) {
+            if fastSig.fileCount == 0 { return [:] }
+            let fastKey = YearCacheKey(source: source, year: year, gapMinutes: gapMinutes, tzStamp: tzStamp, fsSig: fastSig)
+            if let hit = stateLock.withLock({ yearCache[fastKey] }) {
+                return hit
+            }
+        }
         let (files, fsSig) = discoverFiles(for: source)
         if files.isEmpty { return [:] }
 
-        let tzStamp = NativeScannerLogic.timeZoneStamp(for: timeZone)
         let key = YearCacheKey(source: source, year: year, gapMinutes: gapMinutes, tzStamp: tzStamp, fsSig: fsSig)
         if let hit = stateLock.withLock({ yearCache[key] }) {
             return hit
@@ -421,6 +483,7 @@ final class ExternalUsageScanner: @unchecked Sendable {
             yearCacheOrder.removeAll(keepingCapacity: false)
             replayCache.removeAll(keepingCapacity: false)
             replayCacheOrder.removeAll(keepingCapacity: false)
+            cachedTopologies.removeAll(keepingCapacity: false)
         }
         pricingLock.withLock {
             memPricingStamp = nil
@@ -519,6 +582,17 @@ final class ExternalUsageScanner: @unchecked Sendable {
         }
     }
 
+    @inline(__always)
+    private static func fnv1a64Continue(_ seed: UInt64, bytes: UnsafePointer<UInt8>, count: Int) -> UInt64 {
+        var h = seed
+        var i = 0
+        while i < count {
+            h = (h ^ UInt64(bytes[i])) &* 0x0000_0100_0000_01B3
+            i &+= 1
+        }
+        return h
+    }
+
     private static func stripTrailingSlash(_ path: String) -> String {
         guard path.count > 1 else { return path }
         var end = path.endIndex
@@ -583,20 +657,200 @@ final class ExternalUsageScanner: @unchecked Sendable {
         return false
     }
 
+    private func computeFastSignature(for source: AgentSource) -> SourceFSSig? {
+        guard let topo = stateLock.withLock({ cachedTopologies[source] }) else { return nil }
+        var st = Darwin.stat()
+        for missing in topo.missingRoots {
+            if stat(missing, &st) == 0 { return nil }
+        }
+        let nonFileDirs = topo.nonFileDirs
+        let fileDirs = topo.fileDirs
+        if fileDirs.isEmpty && nonFileDirs.isEmpty { return SourceFSSig() }
+
+        let totalWork = fileDirs.count + nonFileDirs.count
+        let workerCount = min(4, max(1, totalWork >= 8 ? 4 : 1))
+        if workerCount == 1 {
+            for nf in nonFileDirs {
+                guard stat(nf.path, &st) == 0, (st.st_mode & S_IFMT) == S_IFDIR else { return nil }
+                let devIno = (UInt64(UInt32(bitPattern: st.st_dev)) << 32) ^ UInt64(st.st_ino)
+                let mNs = Int64(st.st_mtimespec.tv_sec) &* 1_000_000_000 &+ Int64(st.st_mtimespec.tv_nsec)
+                if devIno != nf.devIno || mNs != nf.mtimeNs { return nil }
+            }
+            return fileDirs.isEmpty ? SourceFSSig() : Self.scanFileDirsSignatureSlice(fileDirs, start: 0, end: fileDirs.count)
+        }
+
+        var partialSigs = Array<SourceFSSig>(repeating: SourceFSSig(), count: workerCount)
+        var failedFlag = false
+        var failLock = os_unfair_lock_s()
+        let nfChunk = (nonFileDirs.count + workerCount - 1) / workerCount
+        let fdChunk = (fileDirs.count + workerCount - 1) / workerCount
+        partialSigs.withUnsafeMutableBufferPointer { sigBuf in
+            DispatchQueue.concurrentPerform(iterations: workerCount) { w in
+                os_unfair_lock_lock(&failLock)
+                let alreadyFailed = failedFlag
+                os_unfair_lock_unlock(&failLock)
+                if alreadyFailed { return }
+
+                let nfS = w * nfChunk
+                let nfE = min(nonFileDirs.count, nfS + nfChunk)
+                if nfS < nfE {
+                    var localSt = Darwin.stat()
+                    for i in nfS..<nfE {
+                        let nf = nonFileDirs[i]
+                        guard stat(nf.path, &localSt) == 0, (localSt.st_mode & S_IFMT) == S_IFDIR else {
+                            os_unfair_lock_lock(&failLock)
+                            failedFlag = true
+                            os_unfair_lock_unlock(&failLock)
+                            return
+                        }
+                        let devIno = (UInt64(UInt32(bitPattern: localSt.st_dev)) << 32) ^ UInt64(localSt.st_ino)
+                        let mNs = Int64(localSt.st_mtimespec.tv_sec) &* 1_000_000_000 &+ Int64(localSt.st_mtimespec.tv_nsec)
+                        if devIno != nf.devIno || mNs != nf.mtimeNs {
+                            os_unfair_lock_lock(&failLock)
+                            failedFlag = true
+                            os_unfair_lock_unlock(&failLock)
+                            return
+                        }
+                    }
+                }
+
+                let s = w * fdChunk
+                let e = min(fileDirs.count, s + fdChunk)
+                guard s < e else { return }
+                if let sub = Self.scanFileDirsSignatureSlice(fileDirs, start: s, end: e) {
+                    sigBuf[w] = sub
+                } else {
+                    os_unfair_lock_lock(&failLock)
+                    failedFlag = true
+                    os_unfair_lock_unlock(&failLock)
+                }
+            }
+        }
+        if failedFlag { return nil }
+        var total = SourceFSSig()
+        for p in partialSigs { total.merge(p) }
+        return total
+    }
+
+    private static func scanFileDirsSignatureSlice(_ fileDirs: [CachedFileDir], start: Int, end: Int) -> SourceFSSig? {
+        var al = attrlist()
+        al.bitmapcount = UInt16(ATTR_BIT_MAP_COUNT)
+        al.commonattr = attrgroup_t(ATTR_CMN_RETURNED_ATTRS)
+            | attrgroup_t(ATTR_CMN_NAME)
+            | attrgroup_t(ATTR_CMN_OBJTYPE)
+            | attrgroup_t(ATTR_CMN_MODTIME)
+            | attrgroup_t(ATTR_CMN_FILEID)
+        al.fileattr = attrgroup_t(ATTR_FILE_DATALENGTH)
+
+        var sig = SourceFSSig()
+        var aborted = false
+
+        withUnsafeTemporaryAllocation(of: UInt8.self, capacity: 32_768) { bulkBuf in
+            let bulkBase = UnsafeMutableRawPointer(bulkBuf.baseAddress!)
+            let bulkLen = bulkBuf.count
+
+            for idx in start..<end {
+                let fdNode = fileDirs[idx]
+                let fd = Darwin.open(fdNode.path, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+                guard fd >= 0 else { aborted = true; break }
+                var dirSt = Darwin.stat()
+                guard Darwin.fstat(fd, &dirSt) == 0, (dirSt.st_mode & S_IFMT) == S_IFDIR else {
+                    Darwin.close(fd)
+                    aborted = true
+                    break
+                }
+                let devIno = (UInt64(UInt32(bitPattern: dirSt.st_dev)) << 32) ^ UInt64(dirSt.st_ino)
+                let dirMNs = Int64(dirSt.st_mtimespec.tv_sec) &* 1_000_000_000 &+ Int64(dirSt.st_mtimespec.tv_nsec)
+                if devIno != fdNode.devIno || dirMNs != fdNode.mtimeNs {
+                    Darwin.close(fd)
+                    aborted = true
+                    break
+                }
+
+                while true {
+                    let count = Darwin.getattrlistbulk(fd, &al, bulkBase, bulkLen, 0)
+                    if count < 0 { aborted = true; break }
+                    if count == 0 { break }
+                    var ptr = UnsafeRawPointer(bulkBase)
+                    for _ in 0..<count {
+                        let recLen = Int(ptr.loadUnaligned(as: UInt32.self))
+                        guard recLen >= 4 + MemoryLayout<attribute_set_t>.size else { aborted = true; break }
+                        let ret = ptr.advanced(by: 4).loadUnaligned(as: attribute_set_t.self)
+                        var cur = ptr.advanced(by: 4 + MemoryLayout<attribute_set_t>.size)
+
+                        var namePtr: UnsafePointer<UInt8>? = nil
+                        var nameLen = 0
+                        if (ret.commonattr & attrgroup_t(ATTR_CMN_NAME)) != 0 {
+                            let ref = cur.loadUnaligned(as: attrreference_t.self)
+                            let cPtr = cur.advanced(by: Int(ref.attr_dataoffset)).assumingMemoryBound(to: CChar.self)
+                            nameLen = Int(strlen(cPtr))
+                            namePtr = UnsafeRawPointer(cPtr).assumingMemoryBound(to: UInt8.self)
+                            cur = cur.advanced(by: MemoryLayout<attrreference_t>.size)
+                        }
+                        var objType: fsobj_type_t = 0
+                        if (ret.commonattr & attrgroup_t(ATTR_CMN_OBJTYPE)) != 0 {
+                            objType = cur.loadUnaligned(as: fsobj_type_t.self)
+                            cur = cur.advanced(by: MemoryLayout<fsobj_type_t>.size)
+                        }
+                        var mtimeNs: Int64 = 0
+                        if (ret.commonattr & attrgroup_t(ATTR_CMN_MODTIME)) != 0 {
+                            let ts = cur.loadUnaligned(as: timespec.self)
+                            mtimeNs = Int64(ts.tv_sec) &* 1_000_000_000 &+ Int64(ts.tv_nsec)
+                            cur = cur.advanced(by: MemoryLayout<timespec>.size)
+                        }
+                        var fileId: UInt64 = 0
+                        if (ret.commonattr & attrgroup_t(ATTR_CMN_FILEID)) != 0 {
+                            fileId = cur.loadUnaligned(as: UInt64.self)
+                            cur = cur.advanced(by: MemoryLayout<UInt64>.size)
+                        }
+                        var fsize: Int64 = 0
+                        if (ret.fileattr & attrgroup_t(ATTR_FILE_DATALENGTH)) != 0 {
+                            fsize = cur.loadUnaligned(as: off_t.self)
+                        }
+
+                        if objType == fsobj_type_t(VREG.rawValue), fsize > 0, let nb = namePtr, Self.hasJSONLSuffix(nb, len: nameLen) {
+                            let pHash = Self.fnv1a64Continue(fdNode.pathHashWithSlash, bytes: nb, count: nameLen)
+                            sig.add(pathHash: pHash, inode: fileId, mtimeNs: mtimeNs, size: fsize)
+                        } else if objType == fsobj_type_t(VLNK.rawValue) {
+                            aborted = true
+                            break
+                        }
+                        ptr = ptr.advanced(by: recLen)
+                    }
+                    if aborted { break }
+                }
+                Darwin.close(fd)
+                if aborted { break }
+            }
+        }
+        return aborted ? nil : sig
+    }
+
     private func discoverFiles(for source: AgentSource) -> ([DiscoveredExternalFile], SourceFSSig) {
         var files: [DiscoveredExternalFile] = []
         var sig = SourceFSSig()
         var visitedDirs = Set<UInt64>()
         var seenFileDevIno = Set<UInt64>()
         var stack: [String] = []
+        var missingRoots: [String] = []
+        var nonFileDirs: [CachedNonFileDir] = []
+        var fileDirs: [CachedFileDir] = []
+        var canFastSign = true
 
         for root in rootDirectories(for: source) {
+            let clean = Self.stripTrailingSlash(root)
             var st = Darwin.stat()
-            if stat(root, &st) == 0, (st.st_mode & S_IFMT) == S_IFDIR {
-                stack.append(Self.stripTrailingSlash(root))
+            if stat(clean, &st) == 0, (st.st_mode & S_IFMT) == S_IFDIR {
+                stack.append(clean)
+            } else {
+                missingRoots.append(clean)
             }
         }
-        guard !stack.isEmpty else { return ([], sig) }
+        guard !stack.isEmpty else {
+            let emptyTopo = CachedDirTopology(missingRoots: missingRoots, nonFileDirs: [], fileDirs: [])
+            stateLock.withLock { cachedTopologies[source] = emptyTopo }
+            return ([], sig)
+        }
 
         var al = attrlist()
         al.bitmapcount = UInt16(ATTR_BIT_MAP_COUNT)
@@ -612,14 +866,22 @@ final class ExternalUsageScanner: @unchecked Sendable {
             let bulkLen = bulkBuf.count
 
             while let dirPath = stack.popLast() {
-                var dirSt = Darwin.stat()
-                guard stat(dirPath, &dirSt) == 0, (dirSt.st_mode & S_IFMT) == S_IFDIR else { continue }
-                let devPart = UInt64(UInt32(bitPattern: dirSt.st_dev)) << 32
-                let dirKey = devPart ^ UInt64(dirSt.st_ino)
-                guard visitedDirs.insert(dirKey).inserted else { continue }
-
                 let fd = Darwin.open(dirPath, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
                 if fd >= 0 {
+                    var dirSt = Darwin.stat()
+                    guard Darwin.fstat(fd, &dirSt) == 0, (dirSt.st_mode & S_IFMT) == S_IFDIR else {
+                        Darwin.close(fd)
+                        continue
+                    }
+                    let devPart = UInt64(UInt32(bitPattern: dirSt.st_dev)) << 32
+                    let dirKey = devPart ^ UInt64(dirSt.st_ino)
+                    guard visitedDirs.insert(dirKey).inserted else {
+                        Darwin.close(fd)
+                        continue
+                    }
+                    let dirMtimeNs = Int64(dirSt.st_mtimespec.tv_sec) &* 1_000_000_000 &+ Int64(dirSt.st_mtimespec.tv_nsec)
+                    let dirSlashHash = Self.fnv1a64("\(dirPath)/")
+                    var sawAnyJSONLInDir = false
                     var bulkOK = true
                     while true {
                         let count = Darwin.getattrlistbulk(fd, &al, bulkBase, bulkLen, 0)
@@ -664,21 +926,28 @@ final class ExternalUsageScanner: @unchecked Sendable {
 
                             if let nb = namePtr, nameLen > 0 {
                                 if objType == fsobj_type_t(VDIR.rawValue) {
-                                    let name = String(decoding: UnsafeBufferPointer(start: nb, count: nameLen), as: UTF8.self)
-                                    if name != "." && name != ".." {
+                                    if !(nameLen == 1 && nb[0] == 0x2E) && !(nameLen == 2 && nb[0] == 0x2E && nb[1] == 0x2E) {
+                                        let name = String(decoding: UnsafeBufferPointer(start: nb, count: nameLen), as: UTF8.self)
                                         stack.append("\(dirPath)/\(name)")
                                     }
                                 } else if objType == fsobj_type_t(VREG.rawValue) {
-                                    if fsize > 0 && Self.hasJSONLSuffix(nb, len: nameLen) {
-                                        let key = devPart ^ fileId
-                                        if seenFileDevIno.insert(key).inserted {
-                                            let name = String(decoding: UnsafeBufferPointer(start: nb, count: nameLen), as: UTF8.self)
-                                            let fullPath = "\(dirPath)/\(name)"
-                                            files.append(DiscoveredExternalFile(path: fullPath, inode: fileId, mtimeNs: mtimeNs, size: fsize))
-                                            sig.add(pathHash: Self.fnv1a64(fullPath), inode: fileId, mtimeNs: mtimeNs, size: fsize)
+                                    if Self.hasJSONLSuffix(nb, len: nameLen) {
+                                        sawAnyJSONLInDir = true
+                                        if fsize > 0 {
+                                            let key = devPart ^ fileId
+                                            if seenFileDevIno.insert(key).inserted {
+                                                let name = String(decoding: UnsafeBufferPointer(start: nb, count: nameLen), as: UTF8.self)
+                                                let fullPath = "\(dirPath)/\(name)"
+                                                let pHash = Self.fnv1a64Continue(dirSlashHash, bytes: nb, count: nameLen)
+                                                files.append(DiscoveredExternalFile(path: fullPath, inode: fileId, mtimeNs: mtimeNs, size: fsize))
+                                                sig.add(pathHash: pHash, inode: fileId, mtimeNs: mtimeNs, size: fsize)
+                                            } else {
+                                                canFastSign = false
+                                            }
                                         }
                                     }
                                 } else if objType == fsobj_type_t(VLNK.rawValue) {
+                                    canFastSign = false
                                     let name = String(decoding: UnsafeBufferPointer(start: nb, count: nameLen), as: UTF8.self)
                                     let fullPath = "\(dirPath)/\(name)"
                                     var targetSt = Darwin.stat()
@@ -701,8 +970,24 @@ final class ExternalUsageScanner: @unchecked Sendable {
                         }
                     }
                     Darwin.close(fd)
-                    if bulkOK { continue }
+                    if bulkOK {
+                        if sawAnyJSONLInDir {
+                            fileDirs.append(CachedFileDir(path: dirPath, devIno: dirKey, mtimeNs: dirMtimeNs, pathHashWithSlash: dirSlashHash))
+                        } else {
+                            nonFileDirs.append(CachedNonFileDir(path: dirPath, devIno: dirKey, mtimeNs: dirMtimeNs))
+                        }
+                        continue
+                    }
+                    canFastSign = false
+                } else {
+                    canFastSign = false
                 }
+
+                var dirSt = Darwin.stat()
+                guard stat(dirPath, &dirSt) == 0, (dirSt.st_mode & S_IFMT) == S_IFDIR else { continue }
+                let devPart = UInt64(UInt32(bitPattern: dirSt.st_dev)) << 32
+                let dirKey = devPart ^ UInt64(dirSt.st_ino)
+                guard visitedDirs.insert(dirKey).inserted else { continue }
 
                 // Fallback POSIX opendir/readdir + fstatat
                 guard let dir = Darwin.opendir(dirPath) else { continue }
@@ -733,6 +1018,13 @@ final class ExternalUsageScanner: @unchecked Sendable {
                     }
                 }
             }
+        }
+
+        if canFastSign {
+            let topo = CachedDirTopology(missingRoots: missingRoots, nonFileDirs: nonFileDirs, fileDirs: fileDirs)
+            stateLock.withLock { cachedTopologies[source] = topo }
+        } else {
+            stateLock.withLock { _ = cachedTopologies.removeValue(forKey: source) }
         }
 
         return (files, sig)

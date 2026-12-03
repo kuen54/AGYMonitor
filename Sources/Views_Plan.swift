@@ -634,9 +634,10 @@ struct SubscriptionView: View {
         .padding(.horizontal, 14).padding(.vertical, 8)
     }
 
+    // Anthropic /api/oauth/usage reports used_credits & monthly_limit in USD cents (minor units).
     private func claudeExtraUsageRow(_ extra: OAuthExtraUsage) -> some View {
-        let used = extra.used_credits.map { max(0, $0) }
-        let limit = extra.monthly_limit.map { max(0, $0) }
+        let used = extra.used_credits.map { max(0, $0) / 100.0 }
+        let limit = extra.monthly_limit.map { max(0, $0) / 100.0 }
         let ratio: CGFloat? = {
             guard let u = used, let l = limit, l > 0 else { return nil }
             return CGFloat(min(1.0, max(0.0, u / l)))

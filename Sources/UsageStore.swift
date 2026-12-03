@@ -481,6 +481,17 @@ class UsageStore: ObservableObject {
         dispatchDataSourceEvent(.selectPlanSource(source))
     }
 
+    func setPreviewMultiSource(
+        state: DataSourceSelectionState,
+        hasLocalData: [AgentSource: Bool]? = nil,
+        quotas: [AgentSource: QuotaPhase<OAuthUsage>]? = nil
+    ) {
+        dataSources = state
+        sessionStore.setEnabledSources(state.enabledSources)
+        if let hasLocalData { sourceHasLocalData = hasLocalData }
+        if let quotas { sourceQuotaStates = quotas }
+    }
+
     private func dispatchDataSourceEvent(_ event: DataSourceSelectionEvent) {
         let prev = dataSources
         var next = dataSources

@@ -588,13 +588,19 @@ struct DemoPopover: View {
                 .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
                 .foregroundColor(theme.inkSecondary)
         case .subscription:
-            let badgeColor = theme.isMultiColorSpectrum ? theme.accent : theme.accentSecondary
-            HStack(spacing: 4) {
-                DemoAGYLogoShape().fill(badgeColor).frame(width: 8, height: 8)
-                Text("GOOGLE AI ULTRA")
-                    .font(.system(size: 9.5, weight: .bold, design: .monospaced))
-                    .foregroundColor(badgeColor)
-                    .lineLimit(1)
+            let activePlanSrc: AgentSource = store.dataSources.hasMultipleSources ? store.dataSources.selectedPlanSource : .antigravity
+            let tier = store.activePlanQuotaPhase.snapshot?.planTier ?? (activePlanSrc == .antigravity ? "GOOGLE AI ULTRA" : nil)
+            if let badge = formatPlanTierBadge(tier) {
+                let badgeColor = theme.isMultiColorSpectrum ? theme.accent : theme.accentSecondary
+                HStack(spacing: 4) {
+                    if activePlanSrc == .antigravity {
+                        DemoAGYLogoShape().fill(badgeColor).frame(width: 8, height: 8)
+                    }
+                    Text(badge)
+                        .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+                        .foregroundColor(badgeColor)
+                        .lineLimit(1)
+                }
             }
         }
     }
@@ -960,6 +966,160 @@ struct RenderApp {
             // 6. Notch dark Cost + 3 workspaces w/ Git outcomes
             let notchStore = makeStore(tab: .cost, notch: true)
             check("v23-notch-cost", DemoNotch(store: notchStore, loc: loc), budget: notchMax)
+            if overflow { exit(2) }
+            return
+        }
+
+        if let v31Idx = args.firstIndex(of: "--v31-verify"), v31Idx + 1 < args.count {
+            let dir = args[v31Idx + 1]
+            try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+            let mbMax = PanelHeightBudget.menuBarMaxPanelHeight
+            let notchMax = PanelHeightBudget.notchMaxWindowHeight
+            var overflow = false
+            func check(_ name: String, _ view: some View, budget: Double) {
+                let sz = render(name, view, to: dir, maxHeightBudget: budget)
+                if Double(sz.height) > budget || sz.height <= 0 { overflow = true }
+            }
+
+            let allThree: Set<AgentSource> = [.antigravity, .codex, .claudeCode]
+            let nowTs = Date()
+            let codexQuota = OAuthUsage(
+                five_hour: OAuthUsageWindow(utilization: 34, resets_at: resetIn(3.1), label: "Codex · 5h"),
+                seven_day: OAuthUsageWindow(utilization: 19, resets_at: resetIn(112), label: "Codex · Weekly"),
+                extra_usage: nil,
+                seven_day_sonnet: nil,
+                limits: nil,
+                accountEmail: "jiakun@openai.demo",
+                planTier: "ChatGPT Plus"
+            )
+            let claudeQuota = OAuthUsage(
+                five_hour: OAuthUsageWindow(utilization: 58, resets_at: resetIn(1.7), label: "Claude · 5h"),
+                seven_day: OAuthUsageWindow(utilization: 41, resets_at: resetIn(96), label: "Claude · Weekly"),
+                extra_usage: OAuthExtraUsage(is_enabled: true, used_credits: 4850, monthly_limit: 20000),
+                seven_day_sonnet: OAuthUsageWindow(utilization: 29, resets_at: resetIn(96), label: "Sonnet · Weekly"),
+                limits: nil,
+                accountEmail: "jiakun@anthropic.demo",
+                planTier: "Claude Max"
+            )
+            let multiQuotas: [AgentSource: QuotaPhase<OAuthUsage>] = [
+                .codex: .ready(snapshot: codexQuota, source: .live, updatedAt: nowTs, notice: .none),
+                .claudeCode: .ready(snapshot: claudeQuota, source: .live, updatedAt: nowTs, notice: .none),
+            ]
+            let localMap: [AgentSource: Bool] = [.antigravity: true, .codex: true, .claudeCode: false]
+
+            // 1. Multi-source Cost (ALL filter + external strata GPT Sol/Astra/Opus + 5 workspaces + filter strip)
+            let multiCost = makeStore(tab: .cost)
+            multiCost.selectedPeriodScope = .month
+            if let base = multiCost.month {
+                let multiModels = base.models + [
+                    m("gpt_sol", "GPT Sol", 68.4, 186, 204_061, 44_513, 22_542_848),
+                    m("gpt_astra", "GPT Astra", 24.2, 31, 63_834, 5_342, 1_531_264),
+                    m("claude_opus", "Claude Opus", 41.6, 54, 410_000, 38_000, 6_200_000, 120_000),
+                ]
+                let fiveWs = [
+                    WorkspaceUsage(name: "AGYMonitor", cost: 182.80, tokens: 94_000_000, sessions: 19),
+                    WorkspaceUsage(name: "mia", cost: 64.20, tokens: 38_000_000, sessions: 9),
+                    WorkspaceUsage(name: "hyperframes", cost: 48.20, tokens: 26_000_000, sessions: 8),
+                    WorkspaceUsage(name: "Yab", cost: 28.40, tokens: 15_000_000, sessions: 4),
+                    WorkspaceUsage(name: "CCCostMonitor", cost: 19.50, tokens: 11_000_000, sessions: 3),
+                ]
+                let updated = PeriodUsage(
+                    cost: multiModels.reduce(0) { $0 + $1.cost },
+                    models: multiModels,
+                    totalMessages: multiModels.reduce(0) { $0 + $1.messages },
+                    totalTokens: multiModels.reduce(0) { $0 + $1.totalTokens },
+                    cacheCliffs: 18,
+                    cacheCliffCost: 14.80,
+                    workspaces: fiveWs
+                )
+                multiCost.month = updated
+                multiCost.currentMonthData = updated
+                multiCost.currentMonthLoadPhase = .loaded(CurrentMonthBundle(today: multiCost.today!, week: multiCost.week!, month: updated, dailyBreakdown: multiCost.dailyBreakdown, time: multiCost.currentTimeData))
+            }
+            multiCost.setPreviewMultiSource(
+                state: DataSourceSelectionState(enabledSources: allThree, usageFilter: .all, selectedPlanSource: .antigravity),
+                hasLocalData: localMap,
+                quotas: multiQuotas
+            )
+            check("v31-multi-cost-all-dark", DemoPopover(store: multiCost, loc: loc, dark: true), budget: mbMax)
+            check("v31-multi-cost-all-light-zh", DemoPopover(store: multiCost, loc: Localizer(language: .zhHans), dark: false), budget: mbMax)
+
+            // 2. Multi-source Cost Drill-Down with mixed [AGY]/[CDX]/[CC] session badges
+            let multiDrill = makeStore(tab: .cost)
+            multiDrill.selectedPeriodScope = .month
+            multiDrill.setPreviewMultiSource(
+                state: DataSourceSelectionState(enabledSources: allThree, usageFilter: .all, selectedPlanSource: .antigravity),
+                hasLocalData: localMap,
+                quotas: multiQuotas
+            )
+            let mixedSessions: [SessionSummaryDigest] = [
+                SessionSummaryDigest(id: "s1", title: "Phase 3 Multi-Harness Ledger", workspaceLabel: "AGYMonitor", topology: .swarm, dominantModel: .neon, durationSec: 940, costUSD: 64.20, totalTokens: 4_200_000, isPlayable: true, source: .antigravity),
+                SessionSummaryDigest(id: "cdx:01a23bb8", title: "Optimize rollout parser & rate_limits", workspaceLabel: "mia", topology: .solo, dominantModel: .other, durationSec: 610, costUSD: 18.40, totalTokens: 22_791_422, isPlayable: true, source: .codex),
+                SessionSummaryDigest(id: "cc:sess-09", title: "Fix Keychain mdat read-only probe", workspaceLabel: "CCCostMonitor", topology: .subagentTree, dominantModel: .claude, durationSec: 320, costUSD: 9.85, totalTokens: 1_450_000, isPlayable: true, source: .claudeCode),
+            ]
+            let target = CostDrillDownTarget.workspace(name: "AGYMonitor", expectedCostUSD: 142.80)
+            multiDrill.costDrillDown = CostDrillDownState(phase: .loaded(target: target, sessions: mixedSessions), generation: 1)
+            check("v31-multi-cost-drilldown", DemoPopover(store: multiDrill, loc: loc, dark: true), budget: mbMax)
+
+            // 3. Multi-source Empty External Source state (Claude Code enabled with 0 local transcripts)
+            let emptyExt = makeStore(tab: .cost)
+            let zero = PeriodUsage(cost: 0, models: [], totalMessages: 0, totalTokens: 0)
+            emptyExt.today = zero
+            emptyExt.week = zero
+            emptyExt.month = zero
+            emptyExt.dailyBreakdown = []
+            emptyExt.currentMonthLoadPhase = .loaded(CurrentMonthBundle(today: zero, week: zero, month: zero, dailyBreakdown: [], time: nil))
+            emptyExt.setPreviewMultiSource(
+                state: DataSourceSelectionState(enabledSources: allThree, usageFilter: .claudeCode, selectedPlanSource: .claudeCode),
+                hasLocalData: localMap,
+                quotas: multiQuotas
+            )
+            check("v31-multi-cost-empty-claude", DemoPopover(store: emptyExt, loc: Localizer(language: .zhHans), dark: true), budget: mbMax)
+
+            // 4. Multi-source Tokens tab
+            let multiTokens = makeStore(tab: .tokens)
+            multiTokens.setPreviewMultiSource(
+                state: DataSourceSelectionState(enabledSources: allThree, usageFilter: .all, selectedPlanSource: .antigravity),
+                hasLocalData: localMap,
+                quotas: multiQuotas
+            )
+            check("v31-multi-tokens", DemoPopover(store: multiTokens, loc: loc, dark: true), budget: mbMax)
+
+            // 5. Multi-source Plan tab: 5H overview strip + AGY / Codex / Claude / NoToken decks (Instrument + Classic)
+            for planSrc in [AgentSource.antigravity, .codex, .claudeCode] {
+                let ps = makeStore(tab: .subscription, geminiUsed: 42, claudeUsed: 64)
+                ps.setPreviewMultiSource(
+                    state: DataSourceSelectionState(enabledSources: allThree, usageFilter: .all, selectedPlanSource: planSrc),
+                    hasLocalData: localMap,
+                    quotas: multiQuotas
+                )
+                check("v31-multi-plan-\(planSrc.rawValue)", DemoPopover(store: ps, loc: loc, dark: true), budget: mbMax)
+            }
+            let planNoTok = makeStore(tab: .subscription)
+            planNoTok.setPreviewMultiSource(
+                state: DataSourceSelectionState(enabledSources: allThree, usageFilter: .all, selectedPlanSource: .claudeCode),
+                hasLocalData: localMap,
+                quotas: [.codex: .ready(snapshot: codexQuota, source: .live, updatedAt: nowTs, notice: .none), .claudeCode: .noAccount]
+            )
+            check("v31-multi-plan-claude-notoken", DemoPopover(store: planNoTok, loc: Localizer(language: .zhHans), dark: true), budget: mbMax)
+
+            // 6. Multi-source Notch (Plan + Cost)
+            let notchMultiPlan = makeStore(tab: .subscription, notch: true, geminiUsed: 42, claudeUsed: 64)
+            notchMultiPlan.setPreviewMultiSource(
+                state: DataSourceSelectionState(enabledSources: allThree, usageFilter: .all, selectedPlanSource: .codex),
+                hasLocalData: localMap,
+                quotas: multiQuotas
+            )
+            check("v31-notch-multi-plan", DemoNotch(store: notchMultiPlan, loc: loc), budget: notchMax)
+
+            let notchMultiCost = makeStore(tab: .cost, notch: true)
+            notchMultiCost.setPreviewMultiSource(
+                state: DataSourceSelectionState(enabledSources: allThree, usageFilter: .all, selectedPlanSource: .antigravity),
+                hasLocalData: localMap,
+                quotas: multiQuotas
+            )
+            check("v31-notch-multi-cost", DemoNotch(store: notchMultiCost, loc: loc), budget: notchMax)
+
             if overflow { exit(2) }
             return
         }
