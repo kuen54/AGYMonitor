@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import SQLite3
 
@@ -146,6 +147,178 @@ private enum AGYStateStore {
     }
 }
 
+// MARK: - Codex Read-Only Local Quota Store
+
+private enum CodexQuotaStore {
+    private static let maxRecentFiles = 16
+    private static let tailReadBytes = 128 * 1024
+
+    private static var envCodexHome: String? {
+        ProcessInfo.processInfo.environment["CODEX_HOME"]
+    }
+
+    static func newestSessionJSONLFiles(home: String = NSHomeDirectory(), limit: Int = maxRecentFiles) -> [(path: String, mtime: Double)] {
+        let root = AGYLocator.codexSessionsDir(home: home, envCodexHome: envCodexHome)
+        guard AppFS.isDir(root) else { return [] }
+        let fm = FileManager.default
+        var collected: [(path: String, mtime: Double)] = []
+        collected.reserveCapacity(64)
+
+        func collect(in dir: String, depth: Int) {
+            guard depth <= 4, let entries = try? fm.contentsOfDirectory(atPath: dir) else { return }
+            for name in entries where !name.hasPrefix(".") {
+                let full = (dir as NSString).appendingPathComponent(name)
+                if name.hasSuffix(".jsonl") {
+                    if let st = AppFS.stat(full), !st.isDir, st.size > 0 {
+                        collected.append((full, st.mtime))
+                    }
+                } else if depth < 4, AppFS.isDir(full) {
+                    collect(in: full, depth: depth + 1)
+                }
+            }
+        }
+        collect(in: root, depth: 0)
+        collected.sort { a, b in
+            a.mtime != b.mtime ? a.mtime > b.mtime : a.path > b.path
+        }
+        return Array(collected.prefix(max(1, limit)))
+    }
+
+    static func probePresenceFast(home: String = NSHomeDirectory()) -> Bool {
+        let authPath = AGYLocator.codexAuthPath(home: home, envCodexHome: envCodexHome)
+        if let data = try? Data(contentsOf: URL(fileURLWithPath: authPath)),
+           CodexQuotaParser.parseAuthJSON(data).hasAuth {
+            return true
+        }
+        for file in newestSessionJSONLFiles(home: home, limit: maxRecentFiles) {
+            if let ht = AppFS.readHeadTailData(at: file.path, headBytes: 0, tailBytes: tailReadBytes),
+               !CodexQuotaParser.extractLatestRateLimits(fromJSONLChunk: ht.tail).isEmpty {
+                return true
+            }
+        }
+        return false
+    }
+
+    static func fetchLocalQuota(home: String = NSHomeDirectory(), now: Date = Date()) -> QuotaFetchResult {
+        let authPath = AGYLocator.codexAuthPath(home: home, envCodexHome: envCodexHome)
+        let auth: (planTier: String?, email: String?, hasAuth: Bool) = {
+            guard let data = try? Data(contentsOf: URL(fileURLWithPath: authPath)) else { return (nil, nil, false) }
+            return CodexQuotaParser.parseAuthJSON(data)
+        }()
+
+        var mergedLimits: [String: CodexRateLimitEntry] = [:]
+        for file in newestSessionJSONLFiles(home: home, limit: maxRecentFiles) {
+            guard let ht = AppFS.readHeadTailData(at: file.path, headBytes: 0, tailBytes: tailReadBytes) else { continue }
+            let found = CodexQuotaParser.extractLatestRateLimits(fromJSONLChunk: ht.tail)
+            if !found.isEmpty {
+                mergedLimits = CodexQuotaParser.mergeRateLimits(mergedLimits, with: found, incomingFallbackTimestamp: file.mtime)
+            }
+        }
+
+        guard let usage = CodexQuotaParser.buildCodexQuotaUsage(
+            rateLimits: mergedLimits,
+            authPlanTier: auth.planTier,
+            authEmail: auth.email,
+            hasAuth: auth.hasAuth,
+            now: now
+        ) else {
+            return .noToken
+        }
+
+        let fiveHourISO = usage.fiveHour.resetsAtEpoch.flatMap { OAuthUsage.formatISO(Date(timeIntervalSince1970: $0)) }
+        let scopedItems: [OAuthUsageLimit] = usage.scopedLimits.map { lim in
+            let resetISO = lim.resetsAtEpoch.flatMap { OAuthUsage.formatISO(Date(timeIntervalSince1970: $0)) }
+            return OAuthUsageLimit(
+                kind: lim.isWeekly ? "weekly_scoped" : "session_scoped",
+                group: lim.isWeekly ? "weekly" : "session",
+                percent: lim.usedPercent,
+                resets_at: resetISO,
+                scope: OAuthLimitScope(model: OAuthLimitModel(id: lim.id, display_name: lim.displayName)),
+                is_active: true
+            )
+        }
+        let snapshot = OAuthUsage(
+            five_hour: OAuthUsageWindow(
+                utilization: usage.fiveHour.utilization,
+                resets_at: fiveHourISO,
+                label: usage.hasFiveHour ? (usage.fiveHour.label ?? "Codex · 5h") : nil
+            ),
+            seven_day: OAuthUsageWindow(utilization: 0, resets_at: nil, label: nil),
+            limits: scopedItems.isEmpty ? nil : OAuthLimitList(items: scopedItems),
+            accountEmail: usage.accountEmail,
+            planTier: usage.planTier,
+            promptCredits: usage.promptCredits,
+            isOfflineCached: false
+        )
+        return .success(snapshot)
+    }
+}
+
+// MARK: - Claude Code Strictly Read-Only Credential Store
+
+private enum ClaudeCredentialStore {
+    struct Credentials {
+        let accessToken: String
+        let expiresAtMs: Double?
+        let subscriptionType: String?
+    }
+
+    private static var envConfigDir: String? {
+        ProcessInfo.processInfo.environment["CLAUDE_CONFIG_DIR"]
+    }
+
+    private static func sha256Hex(_ s: String) -> String {
+        SHA256.hash(data: Data(s.utf8)).map { String(format: "%02x", $0) }.joined()
+    }
+
+    /// Attributes-only Keychain lookup (NO `-w`): never triggers a password prompt.
+    static func resolveKeychainService(home: String = NSHomeDirectory()) -> String? {
+        let services = CredentialLocator.candidateServices(envConfigDir: envConfigDir, home: home, sha256Hex: sha256Hex)
+        let found: [(service: String, modDate: String?)] = services.compactMap { service in
+            guard let res = ProcessRunner.run("/usr/bin/security", ["find-generic-password", "-s", service], timeout: 3.0),
+                  res.status == 0 else { return nil }
+            return (service, CredentialLocator.parseModDate(res.output))
+        }
+        return CredentialLocator.pickNewest(found)
+    }
+
+    static func probePresenceFast(home: String = NSHomeDirectory()) -> Bool {
+        if let env = ProcessInfo.processInfo.environment["CLAUDE_CODE_OAUTH_TOKEN"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !env.isEmpty {
+            return true
+        }
+        for path in CredentialLocator.candidateCredentialFiles(envConfigDir: envConfigDir, home: home) {
+            if let data = try? Data(contentsOf: URL(fileURLWithPath: path)),
+               ClaudeQuotaParser.parseCredentialsJSON(data) != nil {
+                return true
+            }
+        }
+        return resolveKeychainService(home: home) != nil
+    }
+
+    /// Strictly read-only credential read (env -> plaintext file -> Keychain `-w`). Never refreshes or writes back.
+    static func loadCredentials(home: String = NSHomeDirectory()) -> Credentials? {
+        if let env = ProcessInfo.processInfo.environment["CLAUDE_CODE_OAUTH_TOKEN"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !env.isEmpty {
+            return Credentials(accessToken: env, expiresAtMs: nil, subscriptionType: nil)
+        }
+        for path in CredentialLocator.candidateCredentialFiles(envConfigDir: envConfigDir, home: home) {
+            if let data = try? Data(contentsOf: URL(fileURLWithPath: path)),
+               let parsed = ClaudeQuotaParser.parseCredentialsJSON(data) {
+                return Credentials(accessToken: parsed.accessToken, expiresAtMs: parsed.expiresAtMs, subscriptionType: parsed.subscriptionType)
+            }
+        }
+        if let service = resolveKeychainService(home: home),
+           let res = ProcessRunner.run("/usr/bin/security", ["find-generic-password", "-s", service, "-w"], timeout: 4.0),
+           res.status == 0,
+           let decoded = KeychainCodec.decodeSecurityValue(res.output)?.data(using: .utf8),
+           let parsed = ClaudeQuotaParser.parseCredentialsJSON(decoded) {
+            return Credentials(accessToken: parsed.accessToken, expiresAtMs: parsed.expiresAtMs, subscriptionType: parsed.subscriptionType)
+        }
+        return nil
+    }
+}
+
 // MARK: - Quota & AI Credits Service
 
 final class SubscriptionQuotaService {
@@ -170,17 +343,31 @@ final class SubscriptionQuotaService {
     private let quotaSummaryURL = URL(string: "https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary")!
     private let availableModelsURL = URL(string: "https://daily-cloudcode-pa.googleapis.com/v1internal:fetchAvailableModels")!
     private let loadCodeAssistURL = URL(string: "https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist")!
+    private let anthropicUsageURL = URL(string: "https://api.anthropic.com/api/oauth/usage")!
 
     private let ttl: TimeInterval = 60
+    private let codexTTL: TimeInterval = 30
+    private let claudeTTL: TimeInterval = 300
     private var cached: (quota: OAuthUsage, at: Date, liveError: CoreQuotaError?, retryAt: Date?)?
+    private var codexCached: (quota: OAuthUsage, at: Date)?
+    private var claudeCached: (quota: OAuthUsage, at: Date)?
     private var cooldown = QuotaCooldownState()
+    private var claudeCooldown = QuotaCooldownState()
     private let lock = NSLock()
     private let workQueue = DispatchQueue(label: "com.kuen54.AGYMonitor.quota.work", qos: .utility)
     private let probeQueue = DispatchQueue(label: "com.kuen54.AGYMonitor.quota.probe", qos: .utility, attributes: .concurrent)
     private var fetchGate = QuotaFetchGate()
     private var activeCompletions: [(QuotaFetchResult) -> Void] = []
     private var queuedForcedCompletions: [(QuotaFetchResult) -> Void] = []
+    private var codexFetchGate = QuotaFetchGate()
+    private var codexActiveCompletions: [(QuotaFetchResult) -> Void] = []
+    private var codexQueuedForcedCompletions: [(QuotaFetchResult) -> Void] = []
+    private var claudeFetchGate = QuotaFetchGate()
+    private var claudeActiveCompletions: [(QuotaFetchResult) -> Void] = []
+    private var claudeQueuedForcedCompletions: [(QuotaFetchResult) -> Void] = []
     private var tokenPresence = TokenPresenceProbeState(ttl: 60)
+    private var codexPresence = TokenPresenceProbeState(ttl: 60)
+    private var claudePresence = TokenPresenceProbeState(ttl: 60)
     private let tokenPresenceLock = NSLock()
 
     private struct FetchMeta {
@@ -216,28 +403,286 @@ final class SubscriptionQuotaService {
     var rateLimitCooldownUntil: Date? { lock.withLock { cooldown.activeDeadline() } }
 
     func hasQuotaCredential(for source: AgentSource) -> Bool {
-        source == .antigravity ? hasOAuthToken : false
+        switch source {
+        case .antigravity: return hasOAuthToken
+        case .codex:
+            let (action, gen) = tokenPresenceLock.withLock { (codexPresence.evaluate(now: Date()), codexPresence.generation) }
+            switch action {
+            case .returnCached(let v): return v
+            case .returnCachedAndRevalidate(let v):
+                probeQueue.async { [weak self] in
+                    guard let self = self else { return }
+                    let refreshed = CodexQuotaStore.probePresenceFast()
+                    _ = self.tokenPresenceLock.withLock { self.codexPresence.recordRevalidatedResult(refreshed, generation: gen, at: Date()) }
+                }
+                return v
+            case .probeSynchronously: return probeQuotaCredentialNow(for: .codex)
+            }
+        case .claudeCode:
+            let (action, gen) = tokenPresenceLock.withLock { (claudePresence.evaluate(now: Date()), claudePresence.generation) }
+            switch action {
+            case .returnCached(let v): return v
+            case .returnCachedAndRevalidate(let v):
+                probeQueue.async { [weak self] in
+                    guard let self = self else { return }
+                    let refreshed = ClaudeCredentialStore.probePresenceFast()
+                    _ = self.tokenPresenceLock.withLock { self.claudePresence.recordRevalidatedResult(refreshed, generation: gen, at: Date()) }
+                }
+                return v
+            case .probeSynchronously: return probeQuotaCredentialNow(for: .claudeCode)
+            }
+        }
     }
 
     @discardableResult
     func probeQuotaCredentialNow(for source: AgentSource) -> Bool {
-        source == .antigravity ? probeTokenPresenceNow() : false
+        switch source {
+        case .antigravity: return probeTokenPresenceNow()
+        case .codex:
+            let v = CodexQuotaStore.probePresenceFast()
+            tokenPresenceLock.withLock { codexPresence.recordResult(v, at: Date()) }
+            return v
+        case .claudeCode:
+            let v = ClaudeCredentialStore.probePresenceFast()
+            tokenPresenceLock.withLock { claudePresence.recordResult(v, at: Date()) }
+            return v
+        }
     }
 
     func lastSuccessAt(for source: AgentSource) -> Date? {
-        source == .antigravity ? lastSuccessAt : nil
+        switch source {
+        case .antigravity: return lastSuccessAt
+        case .codex:       return lock.withLock { codexCached?.at }
+        case .claudeCode:  return lock.withLock { claudeCached?.at }
+        }
     }
 
     func rateLimitCooldownUntil(for source: AgentSource) -> Date? {
-        source == .antigravity ? rateLimitCooldownUntil : nil
+        switch source {
+        case .antigravity: return rateLimitCooldownUntil
+        case .codex:       return nil
+        case .claudeCode:  return lock.withLock { claudeCooldown.activeDeadline() }
+        }
     }
 
     func fetch(source: AgentSource, forceRefresh: Bool = false, completion: @escaping (QuotaFetchResult) -> Void) {
-        if source == .antigravity {
+        switch source {
+        case .antigravity:
             fetch(forceRefresh: forceRefresh, completion: completion)
-        } else {
-            DispatchQueue.main.async { completion(.noToken) }
+        case .codex:
+            fetchCodex(forceRefresh: forceRefresh, completion: completion)
+        case .claudeCode:
+            fetchClaude(forceRefresh: forceRefresh, completion: completion)
         }
+    }
+
+    private func fetchCodex(forceRefresh: Bool, completion: @escaping (QuotaFetchResult) -> Void) {
+        workQueue.async { [weak self] in
+            guard let self = self else { return }
+            let now = Date()
+            let cachedTuple = self.lock.withLock { self.codexCached }
+            switch self.codexFetchGate.request(force: forceRefresh, cacheTimestamp: cachedTuple?.at, ttl: self.codexTTL, cooldownDeadline: nil, now: now) {
+            case .serveCache:
+                if let c = cachedTuple { DispatchQueue.main.async { completion(.success(c.quota)) } }
+            case .serveCooldown:
+                DispatchQueue.main.async { completion(.rateLimited) }
+            case .startNetworkFetch:
+                self.codexActiveCompletions.append(completion)
+                self.startCodexFetch()
+            case .coalesceIntoInFlight:
+                if forceRefresh && !self.codexFetchGate.currentForce { self.codexQueuedForcedCompletions.append(completion) }
+                else { self.codexActiveCompletions.append(completion) }
+            }
+        }
+    }
+
+    private func startCodexFetch() {
+        probeQueue.async { [weak self] in
+            guard let self = self else { return }
+            let now = Date()
+            let result = CodexQuotaStore.fetchLocalQuota(now: now)
+            if case .success(let snap) = result {
+                self.lock.withLock { self.codexCached = (snap, now) }
+                self.tokenPresenceLock.withLock { self.codexPresence.recordResult(true, at: now) }
+            } else if case .noToken = result {
+                self.lock.withLock { self.codexCached = nil }
+                self.tokenPresenceLock.withLock { self.codexPresence.recordResult(false, at: now) }
+            }
+            self.finishCodexFetch(result)
+        }
+    }
+
+    private func finishCodexFetch(_ result: QuotaFetchResult) {
+        workQueue.async {
+            let completions = self.codexActiveCompletions
+            self.codexActiveCompletions = []
+            let runFollowUp = self.codexFetchGate.complete()
+            DispatchQueue.main.async { completions.forEach { $0(result) } }
+
+            let extra = self.codexQueuedForcedCompletions
+            self.codexQueuedForcedCompletions = []
+            if runFollowUp {
+                self.codexActiveCompletions = extra
+                self.startCodexFetch()
+            } else if !extra.isEmpty {
+                DispatchQueue.main.async { extra.forEach { $0(result) } }
+            }
+        }
+    }
+
+    private func fetchClaude(forceRefresh: Bool, completion: @escaping (QuotaFetchResult) -> Void) {
+        workQueue.async { [weak self] in
+            guard let self = self else { return }
+            let now = Date()
+            let (cachedTuple, until) = self.lock.withLock { (self.claudeCached, self.claudeCooldown.activeDeadline(at: now)) }
+            switch self.claudeFetchGate.request(force: forceRefresh, cacheTimestamp: cachedTuple?.at, ttl: self.claudeTTL, cooldownDeadline: until, now: now) {
+            case .serveCache:
+                if let c = cachedTuple { DispatchQueue.main.async { completion(.success(c.quota)) } }
+            case .serveCooldown:
+                DispatchQueue.main.async { completion(.rateLimited) }
+            case .startNetworkFetch:
+                self.claudeActiveCompletions.append(completion)
+                self.startClaudeFetch()
+            case .coalesceIntoInFlight:
+                if forceRefresh && !self.claudeFetchGate.currentForce { self.claudeQueuedForcedCompletions.append(completion) }
+                else { self.claudeActiveCompletions.append(completion) }
+            }
+        }
+    }
+
+    private func startClaudeFetch() {
+        probeQueue.async { [weak self] in
+            guard let self = self else { return }
+            guard let creds = ClaudeCredentialStore.loadCredentials() else {
+                self.tokenPresenceLock.withLock { self.claudePresence.recordResult(false, at: Date()) }
+                self.finishClaudeFetch(.noToken)
+                return
+            }
+            let now = Date()
+            if let expMs = creds.expiresAtMs, now.timeIntervalSince1970 * 1000.0 >= expMs {
+                self.finishClaudeFetch(.unauthorized)
+                return
+            }
+            guard self.anthropicUsageURL.scheme == "https" else {
+                self.finishClaudeFetch(.networkFailure)
+                return
+            }
+            var req = URLRequest(url: self.anthropicUsageURL)
+            req.httpMethod = "GET"
+            req.timeoutInterval = 8
+            req.setValue("Bearer \(creds.accessToken)", forHTTPHeaderField: "Authorization")
+            req.setValue("oauth-2025-04-20", forHTTPHeaderField: "anthropic-beta")
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            req.setValue("AGYMonitor/\(appVersion)", forHTTPHeaderField: "User-Agent")
+
+            Self.ephemeralSession.dataTask(with: req) { [weak self] data, resp, _ in
+                guard let self = self else { return }
+                let http = resp as? HTTPURLResponse
+                let status = http?.statusCode ?? -1
+                switch status {
+                case 200:
+                    let tier = ClaudeQuotaParser.formatSubscriptionTier(creds.subscriptionType)
+                    guard let data, let parsed = ClaudeQuotaParser.parseAnthropicUsageJSON(data, planTier: tier) else {
+                        self.finishClaudeFetch(.decodeFailure)
+                        return
+                    }
+                    let snap = Self.buildClaudeQuotaSnapshot(parsed: parsed, planTier: tier)
+                    let fetchedAt = Date()
+                    self.lock.withLock {
+                        self.claudeCached = (snap, fetchedAt)
+                        self.claudeCooldown.recordLiveSuccess()
+                    }
+                    self.tokenPresenceLock.withLock { self.claudePresence.recordResult(true, at: fetchedAt) }
+                    self.finishClaudeFetch(.success(snap))
+                case 401, 403:
+                    self.finishClaudeFetch(.unauthorized)
+                case 429:
+                    let dl = Self.retryDeadline(from: http, default: 60)
+                    self.lock.withLock { self.claudeCooldown.recordRateLimit(until: dl) }
+                    self.finishClaudeFetch(.rateLimited)
+                default:
+                    self.finishClaudeFetch(.networkFailure)
+                }
+            }.resume()
+        }
+    }
+
+    private func finishClaudeFetch(_ result: QuotaFetchResult) {
+        workQueue.async {
+            let completions = self.claudeActiveCompletions
+            self.claudeActiveCompletions = []
+            let runFollowUp = self.claudeFetchGate.complete()
+            DispatchQueue.main.async { completions.forEach { $0(result) } }
+
+            let extra = self.claudeQueuedForcedCompletions
+            self.claudeQueuedForcedCompletions = []
+            if runFollowUp {
+                let until = self.lock.withLock { self.claudeCooldown.activeDeadline(at: Date()) }
+                if until != nil {
+                    self.claudeFetchGate.reset()
+                    DispatchQueue.main.async { extra.forEach { $0(.rateLimited) } }
+                } else {
+                    self.claudeActiveCompletions = extra
+                    self.startClaudeFetch()
+                }
+            } else if !extra.isEmpty {
+                DispatchQueue.main.async { extra.forEach { $0(result) } }
+            }
+        }
+    }
+
+    private static func buildClaudeQuotaSnapshot(
+        parsed: (
+            fiveHour: (utilization: Double, resetsAt: String?),
+            sevenDay: (utilization: Double, resetsAt: String?),
+            sonnet7d: (utilization: Double, resetsAt: String?)?,
+            scopedLimits: [(id: String, name: String, percent: Double, resetsAt: String?)],
+            extraUsage: (enabled: Bool, usedCredits: Double?, monthlyLimit: Double?)?
+        ),
+        planTier: String?
+    ) -> OAuthUsage {
+        var limitItems: [OAuthUsageLimit] = [
+            OAuthUsageLimit(
+                kind: "weekly_all",
+                group: "weekly",
+                percent: parsed.sevenDay.utilization,
+                resets_at: parsed.sevenDay.resetsAt,
+                scope: OAuthLimitScope(model: OAuthLimitModel(id: "claude_partner_weekly", display_name: "Claude")),
+                is_active: true
+            ),
+        ]
+        for lim in parsed.scopedLimits where lim.id != "claude_partner_weekly" {
+            limitItems.append(OAuthUsageLimit(
+                kind: "weekly_scoped",
+                group: "weekly",
+                percent: lim.percent,
+                resets_at: lim.resetsAt,
+                scope: OAuthLimitScope(model: OAuthLimitModel(id: lim.id, display_name: lim.name)),
+                is_active: true
+            ))
+        }
+        return OAuthUsage(
+            five_hour: OAuthUsageWindow(
+                utilization: parsed.fiveHour.utilization,
+                resets_at: parsed.fiveHour.resetsAt,
+                label: "Claude · 5h"
+            ),
+            seven_day: OAuthUsageWindow(
+                utilization: parsed.sevenDay.utilization,
+                resets_at: parsed.sevenDay.resetsAt,
+                label: nil
+            ),
+            extra_usage: parsed.extraUsage.map {
+                OAuthExtraUsage(is_enabled: $0.enabled, used_credits: $0.usedCredits, monthly_limit: $0.monthlyLimit)
+            },
+            seven_day_sonnet: parsed.sonnet7d.map {
+                OAuthUsageWindow(utilization: $0.utilization, resets_at: $0.resetsAt, label: "Sonnet · 7d")
+            },
+            limits: OAuthLimitList(items: limitItems),
+            accountEmail: nil,
+            planTier: planTier,
+            isOfflineCached: false
+        )
     }
 
     private func startFetch(force: Bool) {
