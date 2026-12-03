@@ -14,6 +14,8 @@ class UsageStore: ObservableObject {
         didSet {
             guard selectedTab != oldValue else { return }
             syncActiveLoadingFlag()
+            syncCostDrillDownScope()
+            if selectedTab == .cost { refreshGitOutcomesIfNeeded() }
             if selectedTab == .subscription,
                QuotaStateReducer.shouldAutoRefreshOnTabEntry(phase: quotaState, cooldownUntil: SubscriptionQuotaService.shared.rateLimitCooldownUntil, now: Date()) {
                 DispatchQueue.main.async { [weak self] in self?.refreshQuota(force: true) }
@@ -35,13 +37,27 @@ class UsageStore: ObservableObject {
     @Published var language: AppLanguage
     @Published var archiveHistoryLocally = true
     @Published var displayMode: DisplayMode = .menubar
-    @Published var selectedPeriodScope: UsagePeriodScope = .today
+    @Published var selectedPeriodScope: UsagePeriodScope = .today {
+        didSet {
+            guard selectedPeriodScope != oldValue else { return }
+            syncCostDrillDownScope()
+            if selectedTab == .cost { refreshGitOutcomesIfNeeded() }
+        }
+    }
     @Published var menuBarMetric: MenuBarMetricPreference = .followTab
     @Published var globalHotkeyEnabled = true
     @Published var themePreset: TelemetryThemePreset = .monolith
     @Published var visualMode: TelemetryVisualMode = .instrument
     @Published var craftPreferences: CraftPreferences = .default
-    @Published var isPanelVisible = false
+    @Published var isPanelVisible = false {
+        didSet {
+            if isPanelVisible && !oldValue && selectedTab == .cost {
+                refreshGitOutcomesIfNeeded()
+            }
+        }
+    }
+    @Published var costDrillDown = CostDrillDownState()
+    @Published var workspaceGitOutcomes: [String: WorkspaceGitOutcome] = [:]
 
     let sessionStore = SessionStore()
     let updateService = UpdateService()
@@ -58,7 +74,22 @@ class UsageStore: ObservableObject {
     private static let maxYearCache = 6
     private var yearTimeCache: [Int: [String: Int]] = [:]
     private let scriptClient = UsageScriptClient(), archive = UsageArchive()
+    private lazy var gitOutcomeService = GitOutcomeService()
+    private let drillDownGenBox = AtomicIntBox()
+    private let gitOutcomeGenBox = AtomicIntBox()
+    private var lastGitOutcomeRequestKey: String?
+    private var lastGitOutcomeRangeKey: String?
+    private var currentWeekStartKey: String?
     private let scriptQueue = DispatchQueue(label: "com.kuen54.AGYMonitor.scripts", qos: .utility)
+
+    private final class AtomicIntBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var value = 0
+        func set(_ v: Int) { lock.withLock { value = v } }
+        @discardableResult
+        func next() -> Int { lock.withLock { value &+= 1; return value } }
+        func matches(_ expected: Int) -> Bool { lock.withLock { value == expected } }
+    }
     private var historicalLoadGate = HistoricalMonthLoadGate(), refreshQueue = RefreshQueueState()
     private var monthNav: MonthNavigationState, yearLoadGate = YearLoadGate(), archiveSweepGate = ArchiveSweepGate()
     private var quotaFetchGen = QuotaFetchGenerationState(), wallpaperState = BlueprintWallpaperState()
@@ -156,6 +187,11 @@ class UsageStore: ObservableObject {
         if let v: MenuBarMetricPreference = raw("menuBarMetric") { menuBarMetric = v }
         if let v: TelemetryThemePreset = raw("themePreset") { themePreset = v }
         if let v: TelemetryVisualMode = raw("visualMode") { visualMode = v }
+        costDrillDown = CostDrillDownState(scope: CostDrillDownScope(
+            tabRawValue: String(selectedTab.rawValue),
+            periodRawValue: selectedPeriodScope.rawValue,
+            monthKey: String(format: "%04d-%02d", nav.viewingYear, nav.viewingMonth)
+        ))
         if let d = ud.data(forKey: "craftPreferences"), let c = try? JSONDecoder().decode(CraftPreferences.self, from: d) { craftPreferences = c }
         wallpaperState = BlueprintWallpaperState(
             lastAppliedDateKey: craftPreferences.lastWallpaperDateKey,
@@ -192,6 +228,8 @@ class UsageStore: ObservableObject {
         guard !isSyncingMonthNav else { return }
         monthNav.setViewing(year: viewingYear, month: viewingMonth)
         syncActiveLoadingFlag()
+        syncCostDrillDownScope()
+        if selectedTab == .cost { refreshGitOutcomesIfNeeded() }
     }
 
     private func syncMonthNavToPublished() {
@@ -201,6 +239,144 @@ class UsageStore: ObservableObject {
         isSyncingMonthNav = false
         selectedWeekMonday = nil
         historicalLoadGate.invalidate()
+        syncCostDrillDownScope()
+        if selectedTab == .cost { refreshGitOutcomesIfNeeded() }
+    }
+
+    // MARK: - Cost Drill-Down & Read-Only Git Outcome Telemetry
+
+    private var currentDrillDownScope: CostDrillDownScope {
+        CostDrillDownScope(
+            tabRawValue: String(selectedTab.rawValue),
+            periodRawValue: (isCurrentMonth ? selectedPeriodScope : .month).rawValue,
+            monthKey: ymKey(viewingYear, viewingMonth)
+        )
+    }
+
+    private func syncCostDrillDownScope() {
+        var next = costDrillDown
+        _ = CostDrillDownMachine.reduce(&next, event: .syncScope(currentDrillDownScope))
+        drillDownGenBox.set(next.generation)
+        if next != costDrillDown { costDrillDown = next }
+    }
+
+    func toggleDayDrillDown(day: Int, daily: DailyUsage?) {
+        let maxDay = AppDate.daysInMonth(year: viewingYear, month: viewingMonth) ?? 31
+        guard day >= 1 && day <= maxDay else { return }
+        let dateStr = daily?.dateString ?? String(format: "%04d-%02d-%02d", viewingYear, viewingMonth, day)
+        dispatchDrillDown(.toggle(.day(dateString: dateStr, day: day, expectedCostUSD: daily?.cost ?? 0)))
+    }
+
+    func toggleWorkspaceDrillDown(_ workspace: WorkspaceUsage) {
+        dispatchDrillDown(.toggle(.workspace(name: workspace.name, expectedCostUSD: workspace.cost)))
+    }
+
+    func collapseDrillDown() {
+        dispatchDrillDown(.collapse)
+    }
+
+    @discardableResult
+    func dismissActiveDrillDownIfNeeded() -> Bool {
+        guard (selectedTab == .cost || selectedTab == .tokens), costDrillDown.isExpanded else { return false }
+        dispatchDrillDown(.collapse)
+        return true
+    }
+
+    func openDrillDownReplay(sessionId: String) {
+        let isPlayable = costDrillDown.phase.sessions.first(where: { $0.id == sessionId })?.isPlayable ?? false
+        guard isPlayable, AGYLocator.isSafeConversationId(sessionId) else { return }
+        dispatchDrillDown(.activateSession(id: sessionId, isPlayable: true))
+    }
+
+    private func dispatchDrillDown(_ event: CostDrillDownEvent) {
+        var next = costDrillDown
+        _ = CostDrillDownMachine.reduce(&next, event: .syncScope(currentDrillDownScope))
+        let effects = CostDrillDownMachine.reduce(&next, event: event)
+        drillDownGenBox.set(next.generation)
+        if next != costDrillDown { costDrillDown = next }
+        for effect in effects {
+            switch effect {
+            case .fetchSessions(let target, let gen):
+                let filter: SessionDrillDownFilter
+                switch target {
+                case .day(let dateString, _, _):
+                    filter = .day(dateString)
+                case .workspace(let name, _):
+                    let w = GitOutcomeLogic.queryWindow(
+                        scope: isCurrentMonth ? selectedPeriodScope : .month,
+                        isCurrentMonth: isCurrentMonth,
+                        viewingYear: viewingYear,
+                        viewingMonth: viewingMonth,
+                        weekStart: currentWeekStartKey
+                    )
+                    filter = .workspace(name: name, startEpoch: w.startDate.timeIntervalSince1970, endEpoch: w.endDate.timeIntervalSince1970)
+                }
+                let genBox = drillDownGenBox
+                let targetKey = target.identityKey
+                sessionStore.queryTopSessions(filter: filter, limit: CostDrillDownMachine.maxSessions, isCurrent: { genBox.matches(gen) }) { [weak self] rows in
+                    self?.dispatchDrillDown(.resultsLoaded(generation: gen, targetKey: targetKey, sessions: rows))
+                }
+            case .openReplay(let missionId):
+                sessionStore.deckMode = .blackBox
+                sessionStore.openBlackBox(preferredMissionId: missionId)
+                selectedTab = .session
+            }
+        }
+    }
+
+    func refreshGitOutcomesIfNeeded(force: Bool = false) {
+        guard selectedTab == .cost, isPanelVisible || force else { return }
+        let now = Date()
+        let activeScope: UsagePeriodScope = isCurrentMonth ? selectedPeriodScope : .month
+        let usage: PeriodUsage?
+        let daily: [DailyUsage]?
+        if isCurrentMonth {
+            let bundle = effectiveCurrentMonthPhase.value
+            usage = bundle.map { activeScope == .today ? $0.today : (activeScope == .week ? $0.week : $0.month) }
+            daily = bundle?.dailyBreakdown
+        } else {
+            let bundle = effectiveHistoricalMonthPhase.value
+            usage = bundle?.month
+            daily = bundle?.dailyBreakdown
+        }
+        guard let usage else {
+            gitOutcomeGenBox.next()
+            lastGitOutcomeRequestKey = nil
+            lastGitOutcomeRangeKey = nil
+            if !workspaceGitOutcomes.isEmpty { workspaceGitOutcomes = [:] }
+            return
+        }
+        let todayEntry: DailyUsage? = (activeScope == .today) ? daily?.first(where: { $0.dateString == AppDate.dayKey(now) }) : nil
+        let topWorkspaces = Array((!usage.workspaces.isEmpty ? usage.workspaces : (todayEntry?.workspaces ?? [])).prefix(GitOutcomeService.maxWorkspaces))
+        guard !topWorkspaces.isEmpty else {
+            gitOutcomeGenBox.next()
+            lastGitOutcomeRequestKey = nil
+            lastGitOutcomeRangeKey = nil
+            if !workspaceGitOutcomes.isEmpty { workspaceGitOutcomes = [:] }
+            return
+        }
+        let window = GitOutcomeLogic.queryWindow(
+            scope: activeScope,
+            isCurrentMonth: isCurrentMonth,
+            viewingYear: viewingYear,
+            viewingMonth: viewingMonth,
+            weekStart: currentWeekStartKey,
+            now: now
+        )
+        let wsKey = topWorkspaces.map(\.name).joined(separator: "\u{1F}")
+        let reqKey = "\(window.rangeKey)|\(wsKey)"
+        if !force && lastGitOutcomeRequestKey == reqKey && !workspaceGitOutcomes.isEmpty { return }
+        if lastGitOutcomeRangeKey != window.rangeKey && !workspaceGitOutcomes.isEmpty {
+            workspaceGitOutcomes = [:]
+        }
+        lastGitOutcomeRangeKey = window.rangeKey
+        lastGitOutcomeRequestKey = reqKey
+        let gen = gitOutcomeGenBox.next()
+        let genBox = gitOutcomeGenBox
+        gitOutcomeService.queryOutcomesAsync(workspaces: topWorkspaces, window: window, isCurrent: { genBox.matches(gen) }) { [weak self] outcomes in
+            guard let self = self, genBox.matches(gen) else { return }
+            if self.workspaceGitOutcomes != outcomes { self.workspaceGitOutcomes = outcomes }
+        }
     }
 
     // MARK: - Updates, Quota & Preferences
@@ -563,6 +739,7 @@ class UsageStore: ObservableObject {
         historicalMonthLoadPhase = phase
         setDisplayedMonthFields(today: nil, week: nil, month: phase.value?.month, daily: phase.value?.dailyBreakdown, time: phase.value?.time)
         syncActiveLoadingFlag()
+        if selectedTab == .cost && isPanelVisible { refreshGitOutcomesIfNeeded() }
     }
 
     func loadHistoricalMonth(force: Bool = false) {
@@ -634,7 +811,11 @@ class UsageStore: ObservableObject {
         }
         recomputeTimeToday(now: applyNow)
         lastUpdate = applyNow
-        if isCurrentMonth { setDisplayedMonthFields(today: res.today, week: res.week, month: res.month, daily: res.daily, time: res.time) }
+        if let ws = weekStart { currentWeekStartKey = ws }
+        if isCurrentMonth {
+            setDisplayedMonthFields(today: res.today, week: res.week, month: res.month, daily: res.daily, time: res.time)
+            if selectedTab == .cost && isPanelVisible { refreshGitOutcomesIfNeeded(force: persist) }
+        }
         completeRefreshQueueAndCheckFollowUp()
     }
 
@@ -733,7 +914,9 @@ class UsageStore: ObservableObject {
         currentMonthLoadPhase = .loaded(CurrentMonthBundle(today: rToday, week: rWeek, month: snap.data, dailyBreakdown: daily, time: snap.time))
         recomputeTimeToday()
         lastUpdate = snap.lastUpdated
+        if let ws = snap.weekStart { currentWeekStartKey = ws }
         syncActiveLoadingFlag()
+        if selectedTab == .cost && isPanelVisible { refreshGitOutcomesIfNeeded() }
     }
 
     private func recomputeTimeToday(now: Date = Date()) { assign(\.timeTodaySeconds, currentTimeData?.days[AppDate.dayKey(now)]?.totalSeconds ?? 0) }

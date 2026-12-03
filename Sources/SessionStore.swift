@@ -94,13 +94,32 @@ final class SessionStore: ObservableObject {
         if !id.isEmpty { dispatchReplay(.selectMission(id: id, force: force)) }
     }
 
+    func queryTopSessions(
+        filter: SessionDrillDownFilter,
+        limit: Int = CostDrillDownMachine.maxSessions,
+        isCurrent: (@Sendable () -> Bool)? = nil,
+        completion: @escaping ([SessionSummaryDigest]) -> Void
+    ) {
+        replayService.queryTopSessionsAsync(
+            filter: filter,
+            liveSessionIds: Set(sessions.map(\.sessionId)),
+            limit: limit,
+            isCurrent: isCurrent,
+            completion: completion
+        )
+    }
+
     private func dispatchReplay(_ event: ReplayStoreEvent) {
         let effects = ReplayStoreMachine.reduce(&replayState, event: event)
         replayGenBox.set(replayState.timelineGeneration)
         for effect in effects {
             switch effect {
             case .scanIndex(let gen):
-                replayService.listRecentMissionsAsync(liveSessionIds: Set(sessions.map(\.sessionId))) { [weak self] m in
+                let ensuredId = replayState.pendingPreferredMissionId ?? replayState.selectedMissionId
+                replayService.listRecentMissionsAsync(
+                    liveSessionIds: Set(sessions.map(\.sessionId)),
+                    ensuringMissionId: ensuredId
+                ) { [weak self] m in
                     self?.dispatchReplay(.indexLoaded(generation: gen, missions: m, now: Date()))
                 }
             case .loadTimeline(let id, let gen):

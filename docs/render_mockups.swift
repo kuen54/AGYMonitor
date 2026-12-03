@@ -257,9 +257,34 @@ func populateSessions(_ s: UsageStore) {
             id: "w-live-sensor", name: "live-sensor", roleLabel: "WORKER", kind: .swarmWorker,
             parentTrackId: "a1aa0001-0000-0000-0000-000000000001", depth: 1, modelClass: .neon,
             segments: [
-                ReplaySegment(id: "w1::0", kind: .work, startSec: 20, endSec: 145, stepCount: 18, estimatedCostUSD: 5.40, thinkingTokens: 14_000, ttftSec: 60, decodeSec: 95, toolName: "edit_file"),
-                ReplaySegment(id: "w1::1", kind: .retryLoop, startSec: 148, endSec: 195, stepCount: 3, errorCount: 2, estimatedCostUSD: 1.15, thinkingTokens: 2_800, ttftSec: 18, decodeSec: 22, toolName: "run_command", isError: true),
-                ReplaySegment(id: "w1::2", kind: .work, startSec: 198, endSec: 280, stepCount: 11, estimatedCostUSD: 3.15, thinkingTokens: 4_400, ttftSec: 20, decodeSec: 41, toolName: "edit_file"),
+                ReplaySegment(
+                    id: "w1::0", kind: .work, startSec: 20, endSec: 145, stepCount: 18, estimatedCostUSD: 5.40,
+                    thinkingTokens: 14_000, ttftSec: 60, decodeSec: 95, toolName: "edit_file",
+                    digest: ReplayStepDigest(
+                        editedFiles: ["Sources/SessionMonitor.swift", "Sources/Core_LiveTelemetry.swift", "Sources/NotchView.swift"],
+                        readFiles: ["Sources/Core_Replay.swift"],
+                        commands: ["swift test"],
+                        toolCounts: [ReplayToolCallCount(name: "edit_file", count: 6), ReplayToolCallCount(name: "read_file", count: 4)]
+                    )
+                ),
+                ReplaySegment(
+                    id: "w1::1", kind: .retryLoop, startSec: 148, endSec: 195, stepCount: 3, errorCount: 2, estimatedCostUSD: 1.15,
+                    thinkingTokens: 2_800, ttftSec: 18, decodeSec: 22, toolName: "run_command", isError: true,
+                    digest: ReplayStepDigest(
+                        editedFiles: ["Sources/QuotaService.swift", "Sources/Core_UIState.swift"],
+                        commands: ["bash scripts/check.sh"],
+                        toolCounts: [ReplayToolCallCount(name: "run_command", count: 3), ReplayToolCallCount(name: "edit_file", count: 2)],
+                        errorCategory: "EXIT_ERROR"
+                    )
+                ),
+                ReplaySegment(
+                    id: "w1::2", kind: .work, startSec: 198, endSec: 280, stepCount: 11, estimatedCostUSD: 3.15,
+                    thinkingTokens: 4_400, ttftSec: 20, decodeSec: 41, toolName: "edit_file",
+                    digest: ReplayStepDigest(
+                        editedFiles: ["Sources/SessionMonitor.swift"],
+                        toolCounts: [ReplayToolCallCount(name: "edit_file", count: 3)]
+                    )
+                ),
             ],
             totalTokens: 2_420_000, outputTokens: 59_000, estimatedCostUSD: 9.70, retryCount: 2, retryWasteUSD: 1.15, anatomy: workerAnatomy
         ),
@@ -366,6 +391,11 @@ func makeStore(
         time: td
     ))
     s.yearLoadPhase = .loaded(year)
+    s.workspaceGitOutcomes = [
+        "AGYMonitor": WorkspaceGitOutcome(workspaceName: "AGYMonitor", status: .gitRepo, commitCount: 18, insertions: 2420, deletions: 680),
+        "hyperframes": WorkspaceGitOutcome(workspaceName: "hyperframes", status: .gitRepo, commitCount: 0, insertions: 0, deletions: 0, hasUncommittedChanges: true),
+        "mia": WorkspaceGitOutcome(workspaceName: "mia", status: .nonGitDirectory),
+    ]
     let quotaPrev = OAuthUsage(
         five_hour: OAuthUsageWindow(utilization: max(0, geminiUsed - 18), resets_at: resetIn(2.4), label: "Gemini Models"),
         seven_day: OAuthUsageWindow(utilization: max(0, claudeUsed - 4), resets_at: resetIn(3.8), label: "Claude & GPT · 5h"),
@@ -472,7 +502,11 @@ struct DemoPopover: View {
             Group {
                 switch store.selectedTab {
                 case .cost, .tokens:
-                    UsageOverviewSection(store: store)
+                    UsageOverviewSection(
+                        store: store,
+                        gitOutcomes: store.workspaceGitOutcomes,
+                        drillDownPhase: store.costDrillDown.phase
+                    )
                 case .time:
                     TimeTabView(store: store)
                 case .session:
@@ -839,6 +873,89 @@ struct RenderApp {
             replayStore.sessionStore.deckMode = .blackBox
             check("v22-session-replay", DemoPopover(store: replayStore, loc: loc), budget: mbMax)
             check("v22-notch", DemoNotch(store: makeStore(tab: .subscription, notch: true, geminiUsed: 42, claudeUsed: 64), loc: loc), budget: notchMax)
+            if overflow { exit(2) }
+            return
+        }
+
+        if let v23Idx = args.firstIndex(of: "--v23-verify"), v23Idx + 1 < args.count {
+            let dir = args[v23Idx + 1]
+            try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+            let mbMax = PanelHeightBudget.menuBarMaxPanelHeight
+            let notchMax = PanelHeightBudget.notchMaxWindowHeight
+            var overflow = false
+            func check(_ name: String, _ view: some View, budget: Double) {
+                let sz = render(name, view, to: dir, maxHeightBudget: budget)
+                if Double(sz.height) > budget || sz.height <= 0 { overflow = true }
+            }
+            let sampleSessions: [SessionSummaryDigest] = [
+                SessionSummaryDigest(id: "s1", title: "Phase 1 v2.3.0 Cost Audit Loop", workspaceLabel: "AGYMonitor", topology: .swarm, dominantModel: .neon, durationSec: 940, costUSD: 64.20, totalTokens: 4_200_000, isPlayable: true),
+                SessionSummaryDigest(id: "s2", title: "Refactor SQLite step decoder & tests", workspaceLabel: "AGYMonitor", topology: .subagentTree, dominantModel: .carbon, durationSec: 510, costUSD: 38.45, totalTokens: 2_850_000, isPlayable: true),
+                SessionSummaryDigest(id: "s3", title: "Fix Topographic ridge edge alignment", workspaceLabel: "hyperframes", topology: .solo, dominantModel: .claude, durationSec: 265, costUSD: 14.80, totalTokens: 1_120_000, isPlayable: true),
+            ]
+            // 1. Collapsed Cost with 5 workspaces (stress worst-case height <= 820pt)
+            let fiveWsStore = makeStore(tab: .cost)
+            fiveWsStore.selectedPeriodScope = .month
+            if let base = fiveWsStore.month {
+                let fiveWs = [
+                    WorkspaceUsage(name: "AGYMonitor", cost: 142.80, tokens: 82_000_000, sessions: 14),
+                    WorkspaceUsage(name: "hyperframes", cost: 48.20, tokens: 26_000_000, sessions: 8),
+                    WorkspaceUsage(name: "CCCostMonitor", cost: 32.10, tokens: 18_000_000, sessions: 5),
+                    WorkspaceUsage(name: "~", cost: 19.50, tokens: 11_000_000, sessions: 4),
+                    WorkspaceUsage(name: "archived-repo", cost: 17.40, tokens: 9_000_000, sessions: 2),
+                ]
+                let updatedMonth = PeriodUsage(cost: base.cost, models: base.models, totalMessages: base.totalMessages, totalTokens: base.totalTokens, cacheCliffs: base.cacheCliffs, cacheCliffCost: base.cacheCliffCost, workspaces: fiveWs)
+                fiveWsStore.month = updatedMonth
+                fiveWsStore.currentMonthData = updatedMonth
+                fiveWsStore.currentMonthLoadPhase = .loaded(CurrentMonthBundle(today: fiveWsStore.today!, week: fiveWsStore.week!, month: updatedMonth, dailyBreakdown: fiveWsStore.dailyBreakdown, time: fiveWsStore.currentTimeData))
+                fiveWsStore.workspaceGitOutcomes = [
+                    "AGYMonitor": WorkspaceGitOutcome(workspaceName: "AGYMonitor", status: .gitRepo, commitCount: 18, insertions: 2420, deletions: 680),
+                    "hyperframes": WorkspaceGitOutcome(workspaceName: "hyperframes", status: .gitRepo, commitCount: 0, insertions: 0, deletions: 0, hasUncommittedChanges: true),
+                    "CCCostMonitor": WorkspaceGitOutcome(workspaceName: "CCCostMonitor", status: .gitRepo, commitCount: 5, insertions: 310, deletions: 94),
+                    "~": WorkspaceGitOutcome(workspaceName: "~", status: .nonGitDirectory),
+                    "archived-repo": WorkspaceGitOutcome(workspaceName: "archived-repo", status: .missingDirectory),
+                ]
+            }
+            check("v23-cost-5ws-dark", DemoPopover(store: fiveWsStore, loc: loc, dark: true), budget: mbMax)
+            check("v23-cost-5ws-light", DemoPopover(store: fiveWsStore, loc: loc, dark: false), budget: mbMax)
+
+            // 2. Expanded Day Drill-Down (zh-Hans + en) — note live PopoverView wraps in ScrollView capped to maxContentHeight (<= 820pt)
+            let dayStore = makeStore(tab: .cost)
+            dayStore.selectedPeriodScope = .month
+            let dayTarget = CostDrillDownTarget.day(dateString: String(format: "%04d-%02d-14", dayStore.viewingYear, dayStore.viewingMonth), day: 14, expectedCostUSD: 248.0)
+            dayStore.costDrillDown = CostDrillDownState(phase: .loaded(target: dayTarget, sessions: sampleSessions), generation: 1)
+            check("v23-cost-day-drawer-en", DemoPopover(store: dayStore, loc: loc, dark: true), budget: mbMax)
+            dayStore.language = .zhHans
+            check("v23-cost-day-drawer-zh", DemoPopover(store: dayStore, loc: Localizer(language: .zhHans), dark: false), budget: mbMax)
+
+            // 3. Expanded Workspace Drill-Down + Pruned Archive Notice
+            let wsStore = makeStore(tab: .cost)
+            wsStore.selectedPeriodScope = .month
+            let wsTarget = CostDrillDownTarget.workspace(name: "AGYMonitor", expectedCostUSD: 142.80)
+            wsStore.costDrillDown = CostDrillDownState(phase: .loaded(target: wsTarget, sessions: sampleSessions), generation: 1)
+            check("v23-cost-ws-drawer", DemoPopover(store: wsStore, loc: loc, dark: true), budget: mbMax)
+
+            let prunedStore = makeStore(tab: .cost)
+            prunedStore.selectedPeriodScope = .month
+            let prunedTarget = CostDrillDownTarget.day(dateString: "2026-08-12", day: 12, expectedCostUSD: 84.50)
+            prunedStore.costDrillDown = CostDrillDownState(phase: .prunedArchiveOnly(target: prunedTarget), generation: 1)
+            check("v23-cost-pruned-drawer", DemoPopover(store: prunedStore, loc: Localizer(language: .zhHans), dark: true), budget: mbMax)
+
+            // 4. Tokens tab with Day Drill-Down
+            let tokStore = makeStore(tab: .tokens)
+            tokStore.selectedPeriodScope = .month
+            tokStore.costDrillDown = CostDrillDownState(phase: .loaded(target: dayTarget, sessions: sampleSessions), generation: 1)
+            check("v23-tokens-day-drawer", DemoPopover(store: tokStore, loc: loc, dark: true), budget: mbMax)
+
+            // 5. Black Box Replay with 2-line Step Digest slot (lands on retryLoop segment via suggestedInitialProgress)
+            let replayStore = makeStore(tab: .session)
+            replayStore.sessionStore.deckMode = .blackBox
+            check("v23-replay-digest-en", DemoPopover(store: replayStore, loc: loc, dark: true), budget: mbMax)
+            replayStore.language = .zhHans
+            check("v23-replay-digest-zh", DemoPopover(store: replayStore, loc: Localizer(language: .zhHans), dark: false), budget: mbMax)
+
+            // 6. Notch dark Cost + 3 workspaces w/ Git outcomes
+            let notchStore = makeStore(tab: .cost, notch: true)
+            check("v23-notch-cost", DemoNotch(store: notchStore, loc: loc), budget: notchMax)
             if overflow { exit(2) }
             return
         }

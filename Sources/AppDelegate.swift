@@ -68,7 +68,10 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
         let panel = MenuBarPanel(contentRect: NSRect(x: 0, y: 0, width: AGYTheme.panelWidth, height: CGFloat(panelState.measuredHeight)))
         panel.contentView = hostingView
-        panel.onCancelOperation = { [weak self] in self?.dispatchPanel(.escapePressed) }
+        panel.onCancelOperation = { [weak self] in
+            guard let self = self else { return }
+            if !self.store.dismissActiveDrillDownIfNeeded() { self.dispatchPanel(.escapePressed) }
+        }
         menuBarPanel = panel
 
         installObserversAndBindings()
