@@ -5,15 +5,16 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/kuen54/AGYMonitor/releases/tag/v2.2.0"><img src="https://img.shields.io/badge/release-v2.2.0-1D4ED8?style=flat-square" alt="Release v2.2.0"/></a>
+  <a href="https://github.com/kuen54/AGYMonitor/releases/tag/v3.0.0"><img src="https://img.shields.io/badge/release-v3.0.0-1D4ED8?style=flat-square" alt="Release v3.0.0"/></a>
   <img src="https://img.shields.io/badge/macOS-13%2B%20Universal-111111?style=flat-square" alt="macOS 13+ Universal"/>
+  <img src="https://img.shields.io/badge/runtime-Zero%20Python-0F766E?style=flat-square" alt="Zero Python Native Binary"/>
   <img src="https://img.shields.io/badge/tokens-0%20extra-0F766E?style=flat-square" alt="Zero Extra Tokens"/>
   <img src="https://img.shields.io/badge/busy%20CPU-0%25%20idle%20ticks-111111?style=flat-square" alt="0% Idle Ticks"/>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache%202.0-555555?style=flat-square" alt="Apache 2.0 License"/></a>
 </p>
 
 <p align="center">
-  <a href="#english">English</a> · <a href="#中文">中文</a> · <a href="https://github.com/kuen54/AGYMonitor/releases/tag/v2.2.0">Download v2.2.0</a>
+  <a href="#english">English</a> · <a href="#中文">中文</a> · <a href="https://github.com/kuen54/AGYMonitor/releases/tag/v3.0.0">Download v3.0.0</a>
 </p>
 
 <p align="center">
@@ -111,7 +112,7 @@ Antigravity runs across multiple surfaces — the `agy` CLI in your terminal, An
 ### Requirements
 
 - macOS 13+ (Universal binary: Apple Silicon `arm64` & Intel `x86_64`)
-- Python 3.9+ (bundled with macOS / Xcode Command Line Tools at `/usr/bin/python3`)
+- Zero external runtime dependencies — pure native Swift + macOS system `libsqlite3` (no Python runtime required or bundled)
 - Google Antigravity CLI (`agy`), Antigravity 2.0 Desktop, or Antigravity IDE (`~/.gemini/`)
 
 ### Install
@@ -144,28 +145,29 @@ open build/AGYMonitor.app
 
 #### Development notes
 
-- **Swift Core unit tests** — `swift test` runs the `AGYCoreTests` suite (Swift Testing `import Testing`, requiring Xcode 16+ / Swift 6) against the pure Foundation-only `Sources/Core_*.swift` layer (`221` tests across `22` suites). `Package.swift` is a test harness only; the app itself compiles directly via `swiftc` in `build.sh`.
-- **Python scanner tests** — `/usr/bin/python3 -m unittest discover -s Tests -p "test_*.py"` verifies `Resources/analyze_usage.py` and Swift↔Python parity under macOS system Python 3.9+ (`22` tests).
-- **One-shot verification** — `bash scripts/check.sh --build` runs `Info.plist` lint, `py_compile`, Python tests, `swift test`, and universal `.app` + strict `codesign` verification.
+- **Swift Core unit tests** — `swift test` runs the `AGYCoreTests` suite (Swift Testing `import Testing`, requiring Xcode 16+ / Swift 6) against the pure Foundation-only `Sources/Core_*.swift` layer. `Package.swift` is a test harness only; the app itself compiles directly via `swiftc` in `build.sh`.
+- **Golden Oracle & parity tests** — `/usr/bin/python3 -m unittest discover -s Tests -p "test_*.py"` verifies the test-only Golden Oracle (`Tests/Fixtures/reference_scanner.py`), Swift↔Oracle model/version/i18n parity, property-based & formal invariants, and end-to-end differential parity (`Tests/test_native_oracle_parity.py`) between `NativeUsageScanner` and the Golden Oracle under macOS system Python 3.9+.
+- **One-shot verification** — `bash scripts/check.sh --build` runs `Info.plist` lint, `py_compile`, all Python unit/parity/oracle tests, `swift test`, universal `.app` build, a hard zero-Python `.app` bundle check, and strict `codesign` verification.
 - **Mockup screenshots** — `docs/render_mockups.swift` compiles against the real SwiftUI views in `Sources/` (excluding `main.swift`) to render `docs/*.png` via `ImageRenderer`.
 
 ### How it works
 
-#### 1. Local Usage & Active Time (`Resources/analyze_usage.py`)
+#### 1. Local Usage & Active Time (`Core_NativeScanner.swift` + `NativeUsageScanner.swift`)
 
-`AGYMonitor` invokes the bundled Python 3.9-compatible scanner across all three Antigravity data roots:
+`AGYMonitor` runs a pure native single-binary Swift scanner (`mmap(PROT_READ)` + SWAR UTF-8 line scanning + read-only `libsqlite3`) directly in-process across all three Antigravity data roots — zero Python runtime and zero background subprocesses:
 
 ```
 ~/.gemini/antigravity-cli/brain/<conv-id>/.system_generated/logs/transcript.jsonl
 ~/.gemini/antigravity/brain/<conv-id>/.system_generated/logs/transcript.jsonl
 ~/.gemini/antigravity-ide/brain/<conv-id>/.system_generated/logs/transcript.jsonl
-    → analyze_usage.py --json
-    → Incremental per-file cache (~/Library/Caches/AGYMonitor/)
+    → NativeUsageScanner (mmap + SWAR UTF-8 + read-only SQLite gen_metadata)
+    → Binary incremental cache (~/Library/Caches/AGYMonitor/scan-cache-v3.bin)
     → SwiftUI Popover / Notch
 ```
 
-- Counts `PLANNER_RESPONSE` steps deduplicated by `(conversation_id, step_index)`, including swarm coordinator and worker trajectories (`brain/*`) while skipping `.system_generated/logs/chunks/` to never double-count.
-- Respects Antigravity's exact token semantics: `input_tokens` is **uncached new input only**, `cache_read_tokens` is cached prompt input, and `output_tokens` combines thinking + response tokens (`total = input + output + cache_read + cache_write`). Supplements `cache_write` from `conversations/<conv-id>.db` (`gen_metadata`) when present.
+- Counts `PLANNER_RESPONSE` and `CHECKPOINT` steps deduplicated by `(conversation_id, step_index)`, including swarm coordinator and worker trajectories (`brain/*`) while skipping `.system_generated/logs/chunks/` to never double-count.
+- Respects Antigravity's exact token semantics: `input_tokens` is **uncached new input only**, `cache_read_tokens` is cached prompt input, and `output_tokens` combines thinking + response tokens (`total = input + output + cache_read + cache_write`). Supplements `cache_write` and fallback model names from `conversations/<conv-id>.db` (`gen_metadata`) via dual read-only SQLite URIs (`?mode=ro` → `?mode=ro&immutable=1`) and resolves workspace attribution from `conversation_summaries.db` and `cache/conversation_metadata.json`.
+- Verified continuously against the test-only Golden Oracle (`Tests/Fixtures/reference_scanner.py`) in `Tests/test_native_oracle_parity.py` for exact token, cost, cache-cliff, workspace, and DST active-time equivalence.
 
 #### 2. Live Sessions & Click-to-Jump (`SessionMonitor` & `SessionJumper`)
 
@@ -186,8 +188,9 @@ Sources/
   AppDelegate.swift           ← menu bar status item, MenuBarPanel, timers, FSEvents watcher
   UsageStore.swift            ← @Published usage/time/quota state + archive & scan orchestration
   UsageArchive.swift          ← durable monthly archive in ~/Library/Application Support/AGYMonitor/
-  UsageScriptClient.swift     ← off-main Python scanner runner with timeout escalation
-  ProcessRunner.swift         ← bounded subprocess helper
+  NativeUsageScanner.swift    ← pure native mmap + read-only SQLite usage/time scanner & v3 binary cache
+  GitOutcomeService.swift     ← bounded read-only local Git commit/diff outcome telemetry
+  ProcessRunner.swift         ← bounded subprocess helper + shared AppFS / read-only AppSQLite helpers
   QuotaService.swift          ← Antigravity quota buckets, AI Credits & state.vscdb reader
   SessionStore.swift          ← isolated @Published live-session, TPS & Black Box replay store
   SessionMonitor.swift        ← native libproc presence/*.lock + multi-surface DB + subagent liveness
@@ -209,26 +212,31 @@ Sources/
   GlobalHotKey.swift          ← zero-permission Carbon RegisterEventHotKey (⌥⇧A)
   Views*.swift                ← Swiss Telemetry drafting views, 5 Instrument charts (Views_Instrument*.swift),
                                  Black Box Replay (Views_SessionReplay.swift), & Specimen Card (Views_Specimen.swift)
-  Core_*.swift                ← pure Foundation-only core (models, ModelClass, usage/date/time
-                                 math, monotonic archive, session/transcript/quota/replay parsers,
-                                 live TPS/context telemetry, instrument geometry & contour fields,
-                                 & 11 explicit state machines)
+  Core_*.swift                ← pure Foundation-only core (models, ModelClass, native scanner logic
+                                 & pricing catalog, usage/date/time math, monotonic archive,
+                                 session/transcript/quota/replay/git parsers, live TPS/context
+                                 telemetry, instrument geometry & contour fields, & explicit state machines)
 Tests/
-  AGYCoreTests/               ← Swift Testing unit test suites covering Core_*.swift (221 tests)
-  test_analyze_usage.py       ← Python unit tests for the local usage scanner
-  test_model_parity.py        ← Swift <-> Python model/version/i18n parity & split-brain guard
+  AGYCoreTests/               ← Swift Testing unit & formal invariant suites covering Core_*.swift
+  Fixtures/
+    reference_scanner.py      ← test-only Python 3.9+ Golden Oracle (never bundled in .app)
+  test_native_oracle_parity.py← end-to-end Swift NativeUsageScanner vs Golden Oracle parity & latency suite
+  test_analyze_usage.py       ← Golden Oracle unit tests
+  test_model_parity.py        ← Swift <-> Golden Oracle model/pricing/version/i18n parity & split-brain guard
+  test_bug_properties.py      ← property-based regression tests with automatic counterexample shrinking
+  test_formal_invariants.py   ← symbolic SymPy & finite-domain equivalence proofs
 scripts/
-  check.sh                    ← one-shot local/CI verification (lint, tests, optional --build)
-Resources/analyze_usage.py    ← bundled Python 3.9+ Antigravity usage & active-time scanner
+  check.sh                    ← one-shot local/CI verification (lint, tests, optional --build + zero-Python guard)
+  benchmark.py                ← reproducible Python Golden Oracle + Swift -O native scanner benchmarks
 docs/render_mockups.swift     ← SwiftUI ImageRenderer generator for docs/*.png screenshots
-docs/STATE_MACHINES.md        ← architecture contract & invariants for all 11 state machines
+docs/STATE_MACHINES.md        ← architecture contract & invariants for all AGYCore state machines
 generate_icon.swift           ← macOS squircle icon generator
-build.sh                      ← universal swiftc build + icon + codesign + DMG packager
+build.sh                      ← universal swiftc build + icon + codesign + DMG packager (zero Python bundled)
 setup_signing.sh              ← optional one-time self-signed certificate setup
 fix_swift.sh                  ← Command Line Tools SwiftBridging modulemap workaround
-.github/workflows/build.yml   ← CI: plist lint → py_compile & unittest → swift test → DMG build
+.github/workflows/build.yml   ← CI: plist lint → py_compile & unittest → swift test → DMG + zero-Python verify
 AGENTS.md                     ← developer & coding-agent architecture contract
-Info.plist                    ← LSUIElement=true; single source of app version (2.2.0)
+Info.plist                    ← LSUIElement=true; single source of app version (3.0.0)
 ```
 
 ### On pricing accuracy
@@ -295,7 +303,7 @@ Antigravity 同时运行在多个入口：终端里的 `agy` CLI、Antigravity 2
 ### 系统要求
 
 - macOS 13+（Apple Silicon `arm64` 与 Intel `x86_64` 通用二进制）
-- Python 3.9+（macOS / Xcode Command Line Tools 自带 `/usr/bin/python3`）
+- 零外部运行时依赖（纯原生 Swift + macOS 系统 `libsqlite3`，无需 Python 运行时）
 - 已安装 Google Antigravity CLI（`agy`）、Desktop 或 IDE（数据位于 `~/.gemini/`）
 
 ### 安装方式
@@ -326,7 +334,7 @@ open build/AGYMonitor.app
 
 ### 工作原理
 
-1. **本地 Token 与时长扫描（`Resources/analyze_usage.py`）**：扫描 `~/.gemini/{antigravity-cli,antigravity,antigravity-ide}/brain/*/.system_generated/logs/transcript.jsonl` 中的 `PLANNER_RESPONSE` 步骤（包含 Swarm 子智能体会话，自动跳过 `chunks/` 防止重复计数），按 `(conversation_id, step_index)` 去重，并通过增量文件指纹缓存（`~/Library/Caches/AGYMonitor/`）实现毫秒级热启动扫描。严格遵循 Antigravity 的计费字段语义：`input_tokens` 仅为未缓存的新增输入，总 Token = `input_tokens + output_tokens + cache_read_tokens + cache_write`。
+1. **纯原生本地 Token 与时长扫描（`Core_NativeScanner.swift` + `NativeUsageScanner.swift`）**：通过单二进制原生 Swift 引擎（`mmap` + SWAR 零拷贝 UTF-8 预筛 + 只读 `libsqlite3` 双级 URI 回退 `?mode=ro` → `?mode=ro&immutable=1`）直接扫描 `~/.gemini/{antigravity-cli,antigravity,antigravity-ide}/brain/*/.system_generated/logs/transcript.jsonl` 中的 `PLANNER_RESPONSE` 与 `CHECKPOINT` 步骤（包含 Swarm 子智能体会话，自动跳过 `chunks/` 防止重复计数），按 `(conversation_id, step_index)` 去重，并通过紧凑二进制增量指纹缓存（`~/Library/Caches/AGYMonitor/scan-cache-v3.bin`）实现毫秒级热启动扫描，彻底移除常驻 Python 子进程（打包 `.app` 不含任何 `.py` 文件；原扫描脚本保留于测试期黄金参照 `Tests/Fixtures/reference_scanner.py` 以持续校验逐位等价）。严格遵循 Antigravity 的计费字段语义：`input_tokens` 仅为未缓存的新增输入，总 Token = `input_tokens + output_tokens + cache_read_tokens + cache_write`。
 2. **实时会话检测与终端跳转（`SessionMonitor` & `SessionJumper`）**：结合原生 Darwin `libproc` 进程文件句柄探测 `~/.gemini/antigravity-cli/presence/*.lock`（零 `lsof` 子进程派发）、多端对称 `conversation_summaries.db`（支持只读 WAL immutable 回退）、`.system_generated/subagents/*.json` 与 `transcript.jsonl` 尾部状态，实时追踪会话与子 Agent 忙闲并在点击时精准聚焦对应终端窗格。
 3. **套餐配额与积分（`QuotaService`）**：支持通过 Cloud Code PA 接口获取实时配额，并在离线或桌面端缓存场景下无缝回退读取 `state.vscdb`（`antigravityUnifiedStateSync.userStatus` / `modelCredits`）与 CLI 日志账户信息。
 

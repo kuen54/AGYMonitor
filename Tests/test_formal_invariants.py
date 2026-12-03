@@ -39,7 +39,7 @@ except ImportError:
     sp = None
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-SCRIPT_PATH = REPO_ROOT / "Resources" / "analyze_usage.py"
+SCRIPT_PATH = REPO_ROOT / "Tests" / "Fixtures" / "reference_scanner.py"
 SWIFT_MODEL_CLASS_PATH = REPO_ROOT / "Sources" / "Core_ModelClass.swift"
 SWIFT_REPLAY_PATH = REPO_ROOT / "Sources" / "Core_Replay.swift"
 

@@ -47,9 +47,11 @@ final class SessionMonitor {
     private var cachedSQLiteByPath: [String: (stamp: AppFS.DBWalStamp, rows: [String: ConvMeta])] = [:]
     private var cachedDBRows: [String: ConvMeta] = [:], cachedDBHealthy = false
     private var cachedJSONStamp: (mtime: Double, size: Int64) = (0, -1), cachedJSONRows: [String: ConvMeta] = [:]
+    private var cachedMergedMeta: [String: ConvMeta] = [:], mergedMetaDirty = true
     private var targetCache: [String: (pid: Int, target: SessionTarget)] = [:]
     private var terminalInfoCache: [String: (bundleId: String?, name: String?)] = [:], ttyDevCache: [dev_t: String] = [:]
     private var doneUnseenState = DoneUnseenState(), tpsTracker = LiveTPSTracker()
+    private var hasRelievedInitialMemory = false
 
     private struct TranscriptCacheEntry {
         let path: String
@@ -116,6 +118,20 @@ final class SessionMonitor {
         queue.async { self.dispatchLifecycle(.stop, completingStop: true) }
     }
 
+    func trimIdleCaches() {
+        queue.async { [weak self] in
+            guard let self = self else { return }
+            let liveIds = Set(self.lastScan?.sessions.map(\.sessionId) ?? [])
+            self.transcriptCache = self.transcriptCache.filter { liveIds.contains($0.key) }
+            self.conversationDBCache = self.conversationDBCache.filter { liveIds.contains($0.key) }
+            self.annotationCache = self.annotationCache.filter { liveIds.contains($0.key) }
+            self.swarmCache = self.swarmCache.filter { liveIds.contains($0.key) }
+            self.subagentDirCache = self.subagentDirCache.filter { liveIds.contains($0.key) }
+            _ = sqlite3_release_memory(Int32.max)
+            malloc_zone_pressure_relief(nil, 0)
+        }
+    }
+
     func markSeen(sessionId: String) {
         queue.async { [weak self] in
             guard let self = self, self.lifecycle.isStarted, self.doneUnseenState.markSeen(sessionId), var scan = self.lastScan else { return }
@@ -173,10 +189,18 @@ final class SessionMonitor {
     private func performScan(now: Double = Date().timeIntervalSince1970) {
         let gen = lifecycle.runGeneration
         guard lifecycle.isStarted, canPublishOnMain(generation: gen) else { return }
-        var scan = computeScan(now: now)
-        doneUnseenState.step(sessions: scan.sessions, now: now)
-        scan.doneUnseenIds = doneUnseenState.ids
-        scan.anyDoneUnseen = doneUnseenState.anyUnseen
+        let scan: SessionScan = autoreleasepool {
+            var s = computeScan(now: now)
+            doneUnseenState.step(sessions: s.sessions, now: now)
+            s.doneUnseenIds = doneUnseenState.ids
+            s.anyDoneUnseen = doneUnseenState.anyUnseen
+            return s
+        }
+        if !hasRelievedInitialMemory {
+            hasRelievedInitialMemory = true
+            _ = sqlite3_release_memory(Int32.max)
+            malloc_zone_pressure_relief(nil, 0)
+        }
         if scan != lastScan {
             lastScan = scan
             DispatchQueue.main.async { [weak self] in if self?.canPublishOnMain(generation: gen) == true { self?.onChange(scan) } }
@@ -554,18 +578,22 @@ final class SessionMonitor {
 
     private func loadMergedConversationMetadata() -> [String: ConvMeta] {
         let jsonRows = loadJSONMetadataCached(), dbRows = loadSQLiteSummariesCached()
-        if dbRows.isEmpty { return jsonRows }
-        if jsonRows.isEmpty { return dbRows }
+        if !mergedMetaDirty { return cachedMergedMeta }
+        mergedMetaDirty = false
+        if dbRows.isEmpty { cachedMergedMeta = jsonRows; return jsonRows }
+        if jsonRows.isEmpty { cachedMergedMeta = dbRows; return dbRows }
         var merged = jsonRows
         for (id, db) in dbRows { merged[id] = merged[id].map { SessionLogic.mergeConversationSummaryRows($0, db) } ?? db }
+        cachedMergedMeta = merged
         return merged
     }
 
     private func loadJSONMetadataCached() -> [String: ConvMeta] {
         let path = AGYLocator.conversationMetadataJSONPath(home: homeDir)
         guard let st = AppFS.stat(path), !st.isDir else {
+            if cachedJSONStamp.size != -1 { mergedMetaDirty = true }
             cachedJSONStamp = (0, -1)
-            cachedJSONRows.removeAll()
+            cachedJSONRows.removeAll(keepingCapacity: false)
             return [:]
         }
         if st.mtime == cachedJSONStamp.mtime && st.size == cachedJSONStamp.size { return cachedJSONRows }
@@ -574,7 +602,7 @@ final class SessionMonitor {
         var out: [String: ConvMeta] = [:]
         for (cid, agy) in SessionLogic.parseConversationMetadataJSON(data) {
             out[cid] = ConvMeta(
-                id: agy.conversationId, title: agy.title ?? "", preview: agy.preview ?? "", stepCount: agy.stepCount,
+                id: agy.conversationId, title: agy.title ?? "", preview: TranscriptParse.cleaned(agy.preview) ?? "", stepCount: agy.stepCount,
                 updatedAtMs: agy.effectiveUpdatedAtMs, cwd: agy.primaryWorkspace ?? "", rawStatus: agy.status ?? "",
                 notFullyIdle: agy.notFullyIdle, killed: agy.isKilled, isInternal: SessionLogic.isSubagentOrInternal(agy),
                 parentConversationId: agy.parentConversationId ?? "", appDataDir: agy.appDataDir ?? AGYSurface.cli.rawValue, source: "", dbSurface: AGYSurface.cli.rawValue
@@ -582,15 +610,17 @@ final class SessionMonitor {
         }
         cachedJSONStamp = (st.mtime, st.size)
         cachedJSONRows = out
+        mergedMetaDirty = true
         return out
     }
 
     private func loadSQLiteSummariesCached() -> [String: ConvMeta] {
         let existing = AGYLocator.conversationSummariesDBPaths(home: homeDir, envDataDir: envDataDir).compactMap { i in AppFS.dbWalStamp(at: i.path).map { (i.surface, i.path, $0) } }
         guard !existing.isEmpty else {
+            if !cachedDBRows.isEmpty { mergedMetaDirty = true }
             cachedDBHealthy = false
-            cachedDBRows.removeAll()
-            cachedSQLiteByPath.removeAll()
+            cachedDBRows.removeAll(keepingCapacity: false)
+            cachedSQLiteByPath.removeAll(keepingCapacity: false)
             return [:]
         }
         let pathSet = Set(existing.map(\.1)), pruned = cachedSQLiteByPath.count != pathSet.count
@@ -605,7 +635,7 @@ final class SessionMonitor {
                 for r in rawRows {
                     let dir = (surface != .cli && r.source.uppercased().contains("CLI")) ? AGYSurface.cli.rawValue : (r.rawAppDataDir.isEmpty ? surface.rawValue : r.rawAppDataDir)
                     rows[r.id] = ConvMeta(
-                        id: r.id, title: r.title, preview: r.preview, stepCount: r.stepCount,
+                        id: r.id, title: r.title, preview: TranscriptParse.cleaned(r.preview) ?? "", stepCount: r.stepCount,
                         updatedAtMs: AITitleReader.parseEpochSec(r.lastModifiedRaw).map { $0 * 1000.0 },
                         cwd: r.workspacePath, rawStatus: r.status, notFullyIdle: r.notFullyIdle, killed: r.killed,
                         isInternal: !r.parentId.isEmpty || r.nestingDepth > 0, parentConversationId: r.parentId,
@@ -620,13 +650,18 @@ final class SessionMonitor {
             }
         }
         guard anyData else { return cachedDBRows }
-        var out: [String: ConvMeta] = [:]
-        for (_, path, _) in existing {
-            for (cid, row) in cachedSQLiteByPath[path]?.rows ?? [:] { out[cid] = out[cid].map { SessionLogic.mergeConversationSummaryRows($0, row) } ?? row }
+        if existing.count == 1, let single = cachedSQLiteByPath[existing[0].1]?.rows {
+            cachedDBRows = single
+        } else {
+            var out: [String: ConvMeta] = [:]
+            for (_, path, _) in existing {
+                for (cid, row) in cachedSQLiteByPath[path]?.rows ?? [:] { out[cid] = out[cid].map { SessionLogic.mergeConversationSummaryRows($0, row) } ?? row }
+            }
+            cachedDBRows = out
         }
-        cachedDBRows = out
         cachedDBHealthy = allHealthy
-        return out
+        mergedMetaDirty = true
+        return cachedDBRows
     }
 
     // MARK: - Stat-Gated Per-Session Caches
@@ -690,8 +725,22 @@ final class SessionMonitor {
             }
             var genBlob: Data? = nil
             if let gmCols = AppSQLite.tableColumns(in: db, table: "gen_metadata"), gmCols.contains("data") {
-                _ = AppSQLite.stepEach(db, sql: "SELECT data FROM gen_metadata ORDER BY idx DESC LIMIT 1") { s in
-                    if genBlob == nil { genBlob = AppSQLite.bytes(s, 0) }
+                var largeRowId: Int64?
+                _ = AppSQLite.stepEach(
+                    db,
+                    sql: "SELECT rowid, LENGTH(data), CASE WHEN LENGTH(data) <= 32768 THEN data ELSE NULL END FROM gen_metadata ORDER BY idx DESC LIMIT 1"
+                ) { s in
+                    guard genBlob == nil && largeRowId == nil else { return }
+                    let rId = sqlite3_column_int64(s, 0)
+                    let totalLen = Int(sqlite3_column_int64(s, 1))
+                    if totalLen > 32768 && sqlite3_column_type(s, 2) == SQLITE_NULL {
+                        largeRowId = rId
+                    } else if totalLen > 0 {
+                        genBlob = AppSQLite.bytes(s, 2)
+                    }
+                }
+                if let rId = largeRowId {
+                    genBlob = Self.readCompactGenMetadataProjection(db: db, rowId: rId)
                 }
             }
             return (rows, genBlob, false)
@@ -709,6 +758,115 @@ final class SessionMonitor {
         }
         if result.incompatible { conversationDBCache[sessionId] = (chosen.0, chosen.1, cleanHint, nil) }
         return nil
+    }
+
+    /// Streams only subfields `f1=9` (contextLimit) and `f1=19` (modelId) out of a >32 KB `gen_metadata.data` row
+    /// via `sqlite3_blob_open` so 60 MB prompt payloads are never copied into heap `Data`.
+    private static func readCompactGenMetadataProjection(db: OpaquePointer, rowId: Int64) -> Data? {
+        var bh: OpaquePointer?
+        guard sqlite3_blob_open(db, "main", "gen_metadata", "data", rowId, 0, &bh) == SQLITE_OK, let handle = bh else {
+            if let bh = bh { sqlite3_blob_close(bh) }
+            var fb: Data?
+            _ = AppSQLite.stepEach(db, sql: "SELECT data FROM gen_metadata WHERE rowid = \(rowId) LIMIT 1") { s in
+                if fb == nil { fb = AppSQLite.bytes(s, 0) }
+            }
+            _ = sqlite3_db_release_memory(db)
+            return fb
+        }
+        defer { sqlite3_blob_close(handle) }
+        let total = Int(sqlite3_blob_bytes(handle))
+        guard total > 0 else { return nil }
+
+        var win = [UInt8](repeating: 0, count: 4096)
+        var winStart = -1, winLen = 0
+        func byteAt(_ pos: Int) -> UInt8? {
+            guard pos >= 0 && pos < total else { return nil }
+            if pos < winStart || pos >= winStart &+ winLen {
+                let req = min(4096, total &- pos)
+                let ok = win.withUnsafeMutableBufferPointer { buf in
+                    sqlite3_blob_read(handle, buf.baseAddress, Int32(req), Int32(pos)) == SQLITE_OK
+                }
+                guard ok else { return nil }
+                winStart = pos
+                winLen = req
+            }
+            return win[pos &- winStart]
+        }
+        func readVarint(_ pos: inout Int, _ lim: Int) -> UInt64? {
+            guard pos < lim, let b0 = byteAt(pos) else { return nil }
+            pos &+= 1
+            if b0 < 0x80 { return UInt64(b0) }
+            var res = UInt64(b0 & 0x7F), shift: UInt64 = 7
+            while shift < 64 {
+                guard pos < lim, let b = byteAt(pos) else { return nil }
+                pos &+= 1
+                if shift == 63 && b > 1 { return nil }
+                res |= UInt64(b & 0x7F) << shift
+                if b < 0x80 { return res }
+                shift &+= 7
+            }
+            return nil
+        }
+        func skip(_ pos: Int, _ lim: Int, _ wt: UInt64) -> Int? {
+            switch wt {
+            case 0: var p = pos; return readVarint(&p, lim) != nil ? p : nil
+            case 1: return pos &+ 8 <= lim ? pos &+ 8 : nil
+            case 2:
+                var p = pos
+                guard let ln = readVarint(&p, lim), ln <= UInt64(lim &- p) else { return nil }
+                return p &+ Int(ln)
+            case 5: return pos &+ 4 <= lim ? pos &+ 4 : nil
+            default: return nil
+            }
+        }
+        func appendVarint(_ v: UInt64, to out: inout [UInt8]) {
+            var x = v
+            while x >= 0x80 { out.append(UInt8((x & 0x7F) | 0x80)); x >>= 7 }
+            out.append(UInt8(x))
+        }
+
+        var innerBytes: [UInt8] = []
+        var pos = 0
+        while pos < total {
+            guard let tag = readVarint(&pos, total), (tag >> 3) > 0 else { break }
+            let fn = tag >> 3, wt = tag & 7
+            if fn == 1 && wt == 2 {
+                guard let ln = readVarint(&pos, total), ln <= UInt64(total &- pos) else { break }
+                var cp = pos
+                let ce = pos &+ Int(ln)
+                pos = ce
+                while cp < ce {
+                    let fieldStart = cp
+                    guard let t1 = readVarint(&cp, ce), (t1 >> 3) > 0 else { break }
+                    let f1 = t1 >> 3, w1 = t1 & 7
+                    if w1 == 2 {
+                        guard let l1 = readVarint(&cp, ce), l1 <= UInt64(ce &- cp) else { break }
+                        let fl = Int(l1)
+                        let fieldEnd = cp &+ fl
+                        if (f1 == 9 || f1 == 19), fieldEnd &- fieldStart <= 8192 {
+                            let sliceLen = fieldEnd &- fieldStart
+                            var tmp = [UInt8](repeating: 0, count: sliceLen)
+                            let ok = tmp.withUnsafeMutableBufferPointer { buf in
+                                sqlite3_blob_read(handle, buf.baseAddress, Int32(sliceLen), Int32(fieldStart)) == SQLITE_OK
+                            }
+                            if ok { innerBytes.append(contentsOf: tmp) }
+                        }
+                        cp = fieldEnd
+                    } else {
+                        guard let nxt = skip(cp, ce, w1) else { break }
+                        cp = nxt
+                    }
+                }
+            } else {
+                guard let nxt = skip(pos, total, wt) else { break }
+                pos = nxt
+            }
+        }
+        guard !innerBytes.isEmpty else { return Data() }
+        var envelope: [UInt8] = [0x0A] // field 1, wire type 2
+        appendVarint(UInt64(innerBytes.count), to: &envelope)
+        envelope.append(contentsOf: innerBytes)
+        return Data(envelope)
     }
 
     private func cachedAnnotationTitle(sessionId: String) -> String? {

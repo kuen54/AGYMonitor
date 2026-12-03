@@ -74,6 +74,7 @@ final class SessionStore: ObservableObject {
 
     func startMonitoring() { monitor.start() }
     func markSeen(_ sessionId: String) { monitor.markSeen(sessionId: sessionId) }
+    func trimIdleMemory() { monitor.trimIdleCaches() }
 
     func setActive(_ active: Bool) {
         if !active { setJumpHint(nil) }

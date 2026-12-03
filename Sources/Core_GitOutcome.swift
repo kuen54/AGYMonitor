@@ -442,7 +442,7 @@ public enum GitOutcomeLogic {
 
     // MARK: - Workspace Display Name & Git Directory Resolution
 
-    /// Matches `Resources/analyze_usage.py`'s `_workspace_display_name`.
+    /// Matches `NativeScannerLogic.workspaceDisplayName`.
     public static func resolveWorkspaceDisplayName(_ rawPath: String, homeDir: String) -> String {
         var p = CoreKit.trim(rawPath)
         if p.count > 1 {

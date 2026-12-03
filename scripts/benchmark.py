@@ -26,6 +26,7 @@ import time
 from typing import Any, Dict, List, Optional, Tuple
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
+SCRIPT_PATH = REPO_ROOT / "Tests" / "Fixtures" / "reference_scanner.py"
 
 
 def _encode_varint(val: int) -> bytes:
@@ -327,7 +328,9 @@ def _bench_fn(fn, iters: int, warmup: int = 1) -> Dict[str, Any]:
 
 
 def run_python_benchmarks(repo_root: Path, dataset: Dict[str, Any]) -> Dict[str, Any]:
-    script_path = repo_root / "Resources" / "analyze_usage.py"
+    script_path = repo_root / "Tests" / "Fixtures" / "reference_scanner.py"
+    if not script_path.is_file():
+        script_path = repo_root / "Resources" / "analyze_usage.py"
     au = _load_au(script_path)
     gemini_dir: Path = dataset["gemini_dir"]
     cache_dir: Path = dataset["cache_dir"]
@@ -499,6 +502,8 @@ def run_python_benchmarks(repo_root: Path, dataset: Dict[str, Any]) -> Dict[str,
 SWIFT_BENCH_DRIVER = r'''
 import Foundation
 import Darwin
+
+let appVersion = NativeScannerLogic.version
 
 func measure(iters: Int, warmup: Int = 1, _ body: () -> Double) -> (medianMs: Double, minMs: Double, digest: Double) {
     var last = 0.0
@@ -766,17 +771,49 @@ let rLive = measure(iters: 5, warmup: 1) {
 }
 out["swift_live_telemetry_5k"] = ["median_ms": rLive.medianMs, "min_ms": rLive.minMs, "digest": rLive.digest]
 
-// 9. UsageScriptClient end-to-end (8 warm sequential invocations)
+// 9. NativeUsageScanner end-to-end (cold --no-cache & warm cached scanRange)
 if !geminiDir.isEmpty {
-    let client = UsageScriptClient()
-    let scriptArgs = ["--json", "--no-sessions", "--offline", "--data-dir", geminiDir, "--cache-dir", cacheDir, "--range", rangeSpec]
-    let rClient = measure(iters: 8, warmup: 1) {
-        if let json = client.runScript(scriptArgs), let cost = json["grand_total_cost"] as? Double {
-            return cost
+    let scanner = NativeUsageScanner.shared
+    let rCold = measure(iters: 3, warmup: 0) {
+        if let report = scanner.scanRange(
+            rangeSpec,
+            dataDirs: [geminiDir],
+            cacheDir: cacheDir,
+            includeSessions: false,
+            useCache: false,
+            offline: true
+        ) {
+            return report.period.cost
         }
         return -1.0
     }
-    out["swift_usage_script_client_warm"] = ["median_ms": rClient.medianMs, "min_ms": rClient.minMs, "digest": rClient.digest]
+    out["swift_native_scanner_cold"] = ["median_ms": rCold.medianMs, "min_ms": rCold.minMs, "digest": rCold.digest]
+
+    // Prime scan-cache-v3.bin once, then benchmark warm cached scans
+    let cacheFile = (cacheDir as NSString).appendingPathComponent(NativeUsageScanner.scanCacheFileName)
+    try? FileManager.default.removeItem(atPath: cacheFile)
+    _ = scanner.scanRange(
+        rangeSpec,
+        dataDirs: [geminiDir],
+        cacheDir: cacheDir,
+        includeSessions: false,
+        useCache: true,
+        offline: true
+    )
+    let rWarm = measure(iters: 8, warmup: 1) {
+        if let report = scanner.scanRange(
+            rangeSpec,
+            dataDirs: [geminiDir],
+            cacheDir: cacheDir,
+            includeSessions: false,
+            useCache: true,
+            offline: true
+        ) {
+            return report.period.cost
+        }
+        return -1.0
+    }
+    out["swift_native_scanner_warm"] = ["median_ms": rWarm.medianMs, "min_ms": rWarm.minMs, "digest": rWarm.digest]
 }
 
 let jsonData = try JSONSerialization.data(withJSONObject: out, options: [.sortedKeys])
@@ -787,7 +824,7 @@ print(String(decoding: jsonData, as: UTF8.self))
 def run_swift_benchmarks(repo_root: Path, dataset: Dict[str, Any]) -> Dict[str, Any]:
     sources_dir = repo_root / "Sources"
     core_files = sorted(str(p) for p in sources_dir.glob("Core_*.swift"))
-    script_client = str(sources_dir / "UsageScriptClient.swift")
+    native_scanner = str(sources_dir / "NativeUsageScanner.swift")
 
     with tempfile.TemporaryDirectory(prefix="agy_swift_bench_") as tmp:
         driver_path = Path(tmp) / "main.swift"
@@ -800,10 +837,12 @@ def run_swift_benchmarks(repo_root: Path, dataset: Dict[str, Any]) -> Dict[str, 
         compile_cmd = [
             "swiftc",
             "-O",
+            "-whole-module-optimization",
+            "-lsqlite3",
             "-o",
             str(bin_path),
             str(driver_path),
-            script_client,
+            native_scanner,
             *core_files,
         ]
         subprocess.run(compile_cmd, check=True, env=env)
@@ -819,8 +858,9 @@ def run_swift_benchmarks(repo_root: Path, dataset: Dict[str, Any]) -> Dict[str, 
 
 def get_owned_loc(repo_root: Path) -> Dict[str, int]:
     owned = [
-        "Resources/analyze_usage.py",
-        "Sources/UsageScriptClient.swift",
+        "Sources/Core_NativeScanner.swift",
+        "Sources/NativeUsageScanner.swift",
+        "Sources/ProcessRunner.swift",
         "Sources/Core_Instruments.swift",
         "Sources/Core_LiveTelemetry.swift",
         "Sources/Core_Transcript.swift",

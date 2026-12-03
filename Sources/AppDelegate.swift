@@ -1,12 +1,13 @@
 import Cocoa
 import Combine
 import CoreServices
+import Darwin
 import SwiftUI
 
 class AppDelegate: NSObject, NSApplicationDelegate {
     private var statusItem: NSStatusItem!
-    private var menuBarPanel: MenuBarPanel!
-    private var menuBarHostingView: FirstMouseHostingView<MenuBarPanelRootView>!
+    private var menuBarPanel: MenuBarPanel?
+    private var menuBarHostingView: FirstMouseHostingView<MenuBarPanelRootView>?
     private var store = UsageStore()
     private var refreshTimer: Timer?
     private var cancellables: [AnyCancellable] = []
@@ -34,6 +35,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        URLCache.shared = URLCache(memoryCapacity: 0, diskCapacity: 0)
         presentation = AppPresentationState(surface: store.displayMode == .notch ? .notch : .menubar, hotkeyEnabled: store.globalHotkeyEnabled)
         menuBarModel.isVisible = presentation.isMenuBarLogoActive
 
@@ -58,6 +60,20 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             ])
         }
 
+        installObserversAndBindings()
+        store.loadCacheForCurrentMonth()
+        store.refresh()
+        store.startSessionMonitoring()
+        store.startUpdateChecking()
+        dispatchBrainWatcher(.start(candidatePaths: candidateBrainWatchPaths(), now: Date()))
+        scheduleIdleMemoryTrim(after: 4.0)
+    }
+
+    @discardableResult
+    private func ensureMenuBarPanel() -> (MenuBarPanel, FirstMouseHostingView<MenuBarPanelRootView>) {
+        if let panel = menuBarPanel, let hostingView = menuBarHostingView {
+            return (panel, hostingView)
+        }
         let hostingView = FirstMouseHostingView(rootView: MenuBarPanelRootView(
             hostMetrics: popoverHostMetrics, store: store, onQuit: { NSApplication.shared.terminate(nil) },
             onClose: { [weak self] in self?.closeMenuBarPanel(animated: true) }, onHeightChange: { [weak self] in self?.updateMenuBarPanelHeight($0) }
@@ -73,13 +89,17 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             if !self.store.dismissActiveDrillDownIfNeeded() { self.dispatchPanel(.escapePressed) }
         }
         menuBarPanel = panel
+        return (panel, hostingView)
+    }
 
-        installObserversAndBindings()
-        store.loadCacheForCurrentMonth()
-        store.refresh()
-        store.startSessionMonitoring()
-        store.startUpdateChecking()
-        dispatchBrainWatcher(.start(candidatePaths: candidateBrainWatchPaths(), now: Date()))
+    private func scheduleIdleMemoryTrim(after delay: TimeInterval) {
+        idleCacheTrimWork.schedule(after: delay) { [weak self] in
+            guard let self = self, self.panelState.phase == .closed, !self.presentation.isPanelVisible else { return }
+            self.idleCacheTrimWork = nil
+            MainActor.assumeIsolated { TelemetryArtworkCache.shared.trim(to: 4) }
+            self.store.trimIdleMemory()
+            malloc_zone_pressure_relief(nil, 0)
+        }
     }
 
     private func installObserversAndBindings() {
@@ -156,7 +176,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                 }
                 statusItem.isVisible = v
             case .setMenuBarLogoActive(let a): if menuBarModel.isVisible != a { menuBarModel.isVisible = a }
-            case .openPopover:                 if !panelState.isVisibleOrOpening || !menuBarPanel.isVisible { openMenuBarPanel(animated: true) }
+            case .openPopover:                 if !panelState.isVisibleOrOpening || menuBarPanel?.isVisible != true { openMenuBarPanel(animated: true) }
             case .closePopover:                closeMenuBarPanel(animated: presentation.surface == .menubar)
             case .showStatusContextMenu:       showStatusContextMenu()
             case .revealNotch:                 notchController?.reveal()
@@ -215,21 +235,23 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func placePanel(anchor: ScreenRect, host: MenuBarDisplayDescriptor) {
-        menuBarPanel.setFrame(MenuBarAnchorResolver.panelFrame(anchorRect: anchor, hostDisplay: host, panelWidth: Double(AGYTheme.panelWidth), panelHeight: panelState.measuredHeight).nsRect, display: true, animate: false)
-        menuBarPanel.invalidateShadow()
+        guard let panel = menuBarPanel else { return }
+        panel.setFrame(MenuBarAnchorResolver.panelFrame(anchorRect: anchor, hostDisplay: host, panelWidth: Double(AGYTheme.panelWidth), panelHeight: panelState.measuredHeight).nsRect, display: true, animate: false)
+        panel.invalidateShadow()
     }
 
     private func fadePanel(to alpha: CGFloat, duration: TimeInterval, timing: CAMediaTimingFunctionName, onDone: @escaping () -> Void) {
+        guard let panel = menuBarPanel else { DispatchQueue.main.async(execute: onDone); return }
         NSAnimationContext.runAnimationGroup({ ctx in
             ctx.duration = duration
             ctx.timingFunction = CAMediaTimingFunction(name: timing)
-            self.menuBarPanel.animator().alphaValue = alpha
+            panel.animator().alphaValue = alpha
         }, completionHandler: { DispatchQueue.main.async(execute: onDone) })
     }
 
     private func orderOutPanelImmediate() {
-        menuBarPanel.orderOut(nil)
-        menuBarPanel.alphaValue = 1
+        menuBarPanel?.orderOut(nil)
+        menuBarPanel?.alphaValue = 1
     }
 
     private func dispatchPanel(_ event: MenuBarPanelEvent, openContext: PanelOpenContext? = nil) {
@@ -238,34 +260,29 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         if panelState.isVisibleOrOpening { idleCacheTrimWork.cancelAndClear() }
         else if prevPhase != .closed && panelState.phase == .closed {
             if case .terminate = event { idleCacheTrimWork.cancelAndClear() }
-            else {
-                idleCacheTrimWork.schedule(after: 15.0) { [weak self] in
-                    guard let self = self, self.panelState.phase == .closed, !self.presentation.isPanelVisible else { return }
-                    self.idleCacheTrimWork = nil
-                    MainActor.assumeIsolated { TelemetryArtworkCache.shared.trim(to: 6) }
-                }
-            }
+            else { scheduleIdleMemoryTrim(after: 15.0) }
         }
 
         for effect in effects {
             switch effect {
             case .presentPanel(let animated, let token):
+                let (panel, _) = ensureMenuBarPanel()
                 if let ctx = openContext {
                     placePanel(anchor: ctx.anchorRect, host: ctx.hostDisplay)
                     statusItem.button?.highlight(ctx.shouldHighlightButton)
                 }
                 if animated && !reduceMotion {
-                    menuBarPanel.alphaValue = 0
-                    menuBarPanel.makeKeyAndOrderFront(nil)
+                    panel.alphaValue = 0
+                    panel.makeKeyAndOrderFront(nil)
                     fadePanel(to: 1, duration: 0.12, timing: .easeOut) { [weak self] in self?.dispatchPanel(.openAnimationFinished(token: token)) }
                 } else {
-                    menuBarPanel.alphaValue = 1
-                    menuBarPanel.makeKeyAndOrderFront(nil)
+                    panel.alphaValue = 1
+                    panel.makeKeyAndOrderFront(nil)
                     if case .opening = panelState.phase { dispatchPanel(.openAnimationFinished(token: token)) }
                 }
             case .dismissPanel(let animated, let token):
                 statusItem.button?.highlight(false)
-                if animated && menuBarPanel.isVisible && !reduceMotion {
+                if animated && menuBarPanel?.isVisible == true && !reduceMotion {
                     fadePanel(to: 0, duration: 0.10, timing: .easeIn) { [weak self] in self?.dispatchPanel(.closeAnimationFinished(token: token)) }
                 } else {
                     orderOutPanelImmediate()
@@ -296,11 +313,12 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         let (descs, byId, mouseId) = currentDisplayDescriptors()
         let mode = PopoverAnchorSessionMode(decision: MenuBarAnchorResolver.resolve(snapshot: statusItemAnchorSnapshot(), displays: descs, mouseDisplayId: mouseId, panelWidth: Double(AGYTheme.panelWidth)))
         guard mode != .none, let hostId = mode.displayId, let anchorRect = mode.anchorRect, let host = descs.first(where: { $0.displayId == hostId }) else { return }
+        let (_, hostingView) = ensureMenuBarPanel()
         popoverHostMetrics.screenVisibleHeight = byId[hostId]?.visibleFrame.height ?? CGFloat(host.visibleFrame.height)
         menuBarAnchor.popoverOpened()
-        menuBarHostingView.layoutSubtreeIfNeeded()
+        hostingView.layoutSubtreeIfNeeded()
         dispatchPanel(
-            .openRequested(anchorMode: mode, height: ceil(Double(menuBarHostingView.fittingSize.height)), animated: animated && !reduceMotion),
+            .openRequested(anchorMode: mode, height: ceil(Double(hostingView.fittingSize.height)), animated: animated && !reduceMotion),
             openContext: PanelOpenContext(hostDisplay: host, anchorRect: anchorRect, shouldHighlightButton: !mode.isFallback)
         )
     }
@@ -308,7 +326,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     private func closeMenuBarPanel(animated: Bool) {
         if panelState.phase == .closed {
             statusItem.button?.highlight(false)
-            if menuBarPanel.isVisible { orderOutPanelImmediate() }
+            if menuBarPanel?.isVisible == true { orderOutPanelImmediate() }
             if presentation.popoverOpen { dispatchPresentation(.popoverClosed) }
             return
         }
@@ -316,21 +334,21 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func applyPanelHeightSync(_ height: Double) {
-        guard panelState.isVisibleOrOpening, menuBarPanel.isVisible else { return }
+        guard panelState.isVisibleOrOpening, let panel = menuBarPanel, panel.isVisible else { return }
         let host = panelState.anchorMode.displayId.flatMap { id in currentDisplayDescriptors().0.first { $0.displayId == id } }
-        menuBarPanel.setFrame(MenuBarAnchorResolver.resizedPanelFrame(currentFrame: ScreenRect(nsRect: menuBarPanel.frame), newHeight: height, hostDisplay: host).nsRect, display: true, animate: false)
-        menuBarPanel.invalidateShadow()
+        panel.setFrame(MenuBarAnchorResolver.resizedPanelFrame(currentFrame: ScreenRect(nsRect: panel.frame), newHeight: height, hostDisplay: host).nsRect, display: true, animate: false)
+        panel.invalidateShadow()
     }
 
     private func updateMenuBarPanelHeight(_ rawHeight: CGFloat) {
         let prev = panelState.measuredHeight
         dispatchPanel(.heightMeasured(Double(rawHeight)))
-        if abs(prev - panelState.measuredHeight) <= 0.5, panelState.isVisibleOrOpening, menuBarPanel.isVisible,
-           abs(Double(menuBarPanel.frame.height) - panelState.measuredHeight) > 0.5 { applyPanelHeightSync(panelState.measuredHeight) }
+        if abs(prev - panelState.measuredHeight) <= 0.5, panelState.isVisibleOrOpening, let panel = menuBarPanel, panel.isVisible,
+           abs(Double(panel.frame.height) - panelState.measuredHeight) > 0.5 { applyPanelHeightSync(panelState.measuredHeight) }
     }
 
     private func reconcileMenuBarPanelForScreenChange() {
-        guard panelState.isVisibleOrOpening, menuBarPanel.isVisible else { return }
+        guard panelState.isVisibleOrOpening, menuBarPanel?.isVisible == true else { return }
         let (descs, byId, _) = currentDisplayDescriptors()
         guard let hostId = panelState.anchorMode.displayId, let host = descs.first(where: { $0.displayId == hostId }) else {
             closeMenuBarPanel(animated: false)

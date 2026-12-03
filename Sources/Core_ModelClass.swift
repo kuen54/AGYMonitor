@@ -1,6 +1,6 @@
 import Foundation
 
-// Single source of truth for Antigravity model-class taxonomy (matches `analyze_usage.py`).
+// Single source of truth for Antigravity model-class taxonomy (matches `Core_NativeScanner.swift`).
 public enum ModelClass: String, Codable, CaseIterable, Sendable {
     case carbon   = "carbon"
     case argon    = "argon"

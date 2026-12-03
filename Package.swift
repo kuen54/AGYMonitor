@@ -30,6 +30,7 @@ let package = Package(
                 "GlobalHotKey.swift",
                 "Localization.swift",
                 "Models.swift",
+                "NativeUsageScanner.swift",
                 "NotchController.swift",
                 "NotchFullscreen.swift",
                 "NotchView.swift",
@@ -43,7 +44,6 @@ let package = Package(
                 "Theme.swift",
                 "UpdateService.swift",
                 "UsageArchive.swift",
-                "UsageScriptClient.swift",
                 "UsageStore.swift",
                 "Views.swift",
                 "Views_Cards.swift",
@@ -85,6 +85,7 @@ let package = Package(
                 "Core_LiveTelemetry.swift",
                 "Core_CraftState.swift",
                 "Core_GitOutcome.swift",
+                "Core_NativeScanner.swift",
                 "Core_Replay.swift",
             ]
         ),

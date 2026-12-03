@@ -51,6 +51,7 @@ class UsageStore: ObservableObject {
     @Published var craftPreferences: CraftPreferences = .default
     @Published var isPanelVisible = false {
         didSet {
+            panelVisibleBox.set(isPanelVisible ? 1 : 0)
             if isPanelVisible && !oldValue && selectedTab == .cost {
                 refreshGitOutcomesIfNeeded(force: true)
             }
@@ -73,14 +74,15 @@ class UsageStore: ObservableObject {
 
     private static let maxYearCache = 6
     private var yearTimeCache: [Int: [String: Int]] = [:]
-    private let scriptClient = UsageScriptClient(), archive = UsageArchive()
+    private let usageScanner = NativeUsageScanner.shared, archive = UsageArchive()
     private lazy var gitOutcomeService = GitOutcomeService()
     private let drillDownGenBox = AtomicIntBox()
     private let gitOutcomeGenBox = AtomicIntBox()
+    private let panelVisibleBox = AtomicIntBox()
     private var lastGitOutcomeRequestKey: String?
     private var lastGitOutcomeRangeKey: String?
     private var currentWeekStartKey: String?
-    private let scriptQueue = DispatchQueue(label: "com.kuen54.AGYMonitor.scripts", qos: .utility)
+    private let scannerQueue = DispatchQueue(label: "com.kuen54.AGYMonitor.scanner", qos: .utility)
 
     private final class AtomicIntBox: @unchecked Sendable {
         private let lock = NSLock()
@@ -650,6 +652,13 @@ class UsageStore: ObservableObject {
         sessionStore.setActive(active)
     }
 
+    func trimIdleMemory() {
+        sessionStore.trimIdleMemory()
+        scannerQueue.async { [weak self] in
+            self?.usageScanner.trimIdleMemory()
+        }
+    }
+
     private func invalidateYearCache() {
         yearTimeCache.removeAll()
         yearLoadGate.invalidateAll()
@@ -706,13 +715,19 @@ class UsageStore: ObservableObject {
             AppDate.gregorian.date(byAdding: .day, value: -2, to: now).map { min(hwm, AppDate.dayKey($0)) }
         }) ?? AppDate.gregorian.date(byAdding: .day, value: -200, to: now).map(AppDate.dayKey) ?? todayKey
 
-        scriptQueue.async { [weak self] in
+        scannerQueue.async { [weak self] in
             guard let self = self else { return }
-            let json = self.scriptClient.runScript(["--json", "--no-sessions", "--range", "\(startKey):\(todayKey)"])
-            let daily = json.flatMap(UsageParser.parseAllDailyBreakdown), time = json.flatMap(UsageParser.parseTimeSection)
+            let (daily, time, ok) = autoreleasepool { () -> ([DailyUsage]?, TimeData?, Bool) in
+                let report = self.usageScanner.scanRange("\(startKey):\(todayKey)", now: now)
+                let d = report.map { $0.dailyBreakdown.isEmpty ? nil : $0.dailyBreakdown } ?? nil
+                return (d, report?.time, report != nil)
+            }
+            if !self.panelVisibleBox.matches(1) {
+                self.usageScanner.trimIdleMemory()
+            }
             DispatchQueue.main.async { [weak self] in
-                guard let self = self, self.archiveSweepGate.finish(generation: gen, succeeded: json != nil),
-                      self.archiveHistoryLocally, json != nil else { return }
+                guard let self = self, self.archiveSweepGate.finish(generation: gen, succeeded: ok),
+                      self.archiveHistoryLocally, ok else { return }
                 self.archive.merge(daily: daily, time: time)
                 UserDefaults.standard.set(todayKey, forKey: "archiveSweptThrough")
             }
@@ -756,7 +771,7 @@ class UsageStore: ObservableObject {
         if !force { viewingTimeData = nil }
         historicalMonthLoadPhase = force ? historicalMonthLoadPhase.transitioningToLoading() : .loading(cached: nil)
         syncActiveLoadingFlag()
-        scriptQueue.async { [weak self] in
+        scannerQueue.async { [weak self] in
             guard let self = self else { return }
             let (data, daily, time) = self.fetchMonthData(AppDate.monthDateRange(year: y, month: m), yearMonth: ym)
             DispatchQueue.main.async {
@@ -790,7 +805,7 @@ class UsageStore: ObservableObject {
             }
         } else if force || historicalMonthLoadPhase == .idle { loadHistoricalMonth(force: force) }
         let req = refreshQueue.request(force: force)
-        if req.shouldStartNow { startCurrentMonthScriptRefresh(force: req.effectiveForce) }
+        if req.shouldStartNow { startCurrentMonthScanRefresh(force: req.effectiveForce) }
         archiveSweepIfNeeded(force: force)
     }
 
@@ -820,8 +835,8 @@ class UsageStore: ObservableObject {
         completeRefreshQueueAndCheckFollowUp()
     }
 
-    private func startCurrentMonthScriptRefresh(force: Bool) {
-        scriptQueue.async { [weak self] in
+    private func startCurrentMonthScanRefresh(force: Bool) {
+        scannerQueue.async { [weak self] in
             guard let self = self else { return }
             let now = Date(), y = self.calYear(now), m = AppDate.gregorian.component(.month, from: now)
             let ym = self.ymKey(y, m), monday = AppDate.mondayOfWeek(containing: now)
@@ -831,10 +846,25 @@ class UsageStore: ObservableObject {
                 return
             }
 
-            let (monthUsage, daily, monthTime) = self.fetchMonthData("month", yearMonth: ym)
-            guard let validMonth = monthUsage else {
+            let (resOpt, weekStart): (ScanResults?, String?) = autoreleasepool {
+                let (monthUsage, daily, monthTime) = self.fetchMonthData("month", yearMonth: ym, now: now)
+                guard let validMonth = monthUsage else { return (nil, nil) }
+                let t = AppDate.deriveToday(daily, now: now)
+                var w = AppDate.deriveWeek(daily, now: now), crossTime: TimeData?
+                let ws = monday.map(AppDate.dayKey)
+                if let monday = monday, let sk = ws, AppDate.monthKey(monday) != ym {
+                    if let crossReport = self.usageScanner.scanRange("\(sk):\(AppDate.dayKey(now))", now: now),
+                       crossReport.period.cost >= w.cost {
+                        w = crossReport.period
+                        crossTime = crossReport.time
+                    } else { fp = nil }
+                }
+                return (ScanResults(today: t, week: w, month: validMonth, daily: daily, time: UsageParser.mergeTimeData(base: monthTime, override: crossTime)), ws)
+            }
+            guard let res = resOpt else {
                 self.lastScanFingerprint = nil
                 self.lastScanResults = nil
+                if !self.panelVisibleBox.matches(1) { self.usageScanner.trimIdleMemory() }
                 DispatchQueue.main.async {
                     let c = self.currentMonthLoadPhase.value
                     let failed = UsageStateLogic.classifyCurrentMonth(today: c?.today, week: c?.week, month: nil, dailyBreakdown: c?.dailyBreakdown, time: c?.time, scriptSucceeded: false, cached: c)
@@ -843,20 +873,9 @@ class UsageStore: ObservableObject {
                 }
                 return
             }
-
-            let t = AppDate.deriveToday(daily)
-            var w = AppDate.deriveWeek(daily), crossTime: TimeData?
-            let weekStart = monday.map(AppDate.dayKey)
-            if let monday = monday, let sk = weekStart, AppDate.monthKey(monday) != ym {
-                if let json = self.scriptClient.runScript(["--json", "--no-sessions", "--range", "\(sk):\(AppDate.dayKey(now))"]),
-                   let cw = UsageParser.parsePeriod(json), cw.cost >= w.cost {
-                    w = cw
-                    crossTime = UsageParser.parseTimeSection(json)
-                } else { fp = nil }
-            }
-            let res = ScanResults(today: t, week: w, month: validMonth, daily: daily, time: UsageParser.mergeTimeData(base: monthTime, override: crossTime))
             self.lastScanFingerprint = fp
             self.lastScanResults = res
+            if !self.panelVisibleBox.matches(1) { self.usageScanner.trimIdleMemory() }
             DispatchQueue.main.async { self.applyCurrentMonthResults(res, fetchedYear: y, fetchedMonth: m, weekStart: weekStart, persist: true) }
         }
     }
@@ -866,7 +885,7 @@ class UsageStore: ObservableObject {
         case .runFollowUp(let force):
             currentMonthLoadPhase = currentMonthLoadPhase.transitioningToLoading()
             syncActiveLoadingFlag()
-            startCurrentMonthScriptRefresh(force: force)
+            startCurrentMonthScanRefresh(force: force)
         case .idle:
             syncActiveLoadingFlag()
             checkDailyWallpaperIfNeeded()
@@ -884,7 +903,7 @@ class UsageStore: ObservableObject {
         snap.weekStart = weekStart
         snap.time = time
         let path = cachePath(year: year, month: month)
-        scriptQueue.async { if let raw = UsageParser.encodeSnapshot(snap) { try? raw.write(to: URL(fileURLWithPath: path), options: .atomic) } }
+        scannerQueue.async { if let raw = UsageParser.encodeSnapshot(snap) { try? raw.write(to: URL(fileURLWithPath: path), options: .atomic) } }
     }
 
     private func loadCacheSnapshot(year: Int, month: Int) -> MonthlySnapshot? {
@@ -933,10 +952,10 @@ class UsageStore: ObservableObject {
         for k in order.prefix(yearTimeCache.count - Self.maxYearCache) { yearTimeCache.removeValue(forKey: k) }
     }
 
-    private func fetchYearTimeOffMain(year: Int, completion: @escaping ((days: [String: Int]?, scriptFailed: Bool)) -> Void) {
-        scriptQueue.async { [weak self] in
+    private func fetchYearTimeOffMain(year: Int, completion: @escaping ((days: [String: Int]?, scanFailed: Bool)) -> Void) {
+        scannerQueue.async { [weak self] in
             guard let self = self else { return }
-            let json = self.scriptClient.runScript(["--time-year", "\(year)"]), parsed = json.flatMap(UsageParser.parseYearTime)
+            let parsed = self.usageScanner.scanYearTime(year: year)
             DispatchQueue.main.async { [weak self] in
                 guard let self = self else { return }
                 if let parsed = parsed, parsed.year == year {
@@ -947,7 +966,7 @@ class UsageStore: ObservableObject {
                     } else { completion((parsed.days, false)) }
                 } else {
                     let archived = self.archiveHistoryLocally ? self.archive.yearSeconds(year: year) : [:]
-                    completion((archived.isEmpty ? nil : archived, json == nil || parsed == nil))
+                    completion((archived.isEmpty ? nil : archived, parsed == nil))
                 }
             }
         }
@@ -972,7 +991,7 @@ class UsageStore: ObservableObject {
                 self.storeYearTimeCache(days, for: clamped)
                 self.applyLoadedYearDays(days)
             } else {
-                self.yearLoadPhase = res.scriptFailed ? .failed(.scriptFailed, cached: self.yearTimeCache[clamped]) : .loaded([:])
+                self.yearLoadPhase = res.scanFailed ? .failed(.scriptFailed, cached: self.yearTimeCache[clamped]) : .loaded([:])
                 self.yearTimeDays = self.yearLoadPhase.value
                 self.syncActiveLoadingFlag()
             }
@@ -997,21 +1016,23 @@ class UsageStore: ObservableObject {
         selectedWeekMonday = weeks[min(max(idx + offset, 0), weeks.count - 1)]
     }
 
-    private func fetchMonthData(_ range: String, yearMonth: String) -> (PeriodUsage?, [DailyUsage]?, TimeData?) {
-        guard let json = scriptClient.runScript(["--json", "--no-sessions", "--range", range]) else { return (nil, nil, nil) }
-        return (UsageParser.parsePeriod(json), UsageParser.parseDailyBreakdown(json, yearMonth: yearMonth), UsageParser.parseTimeSection(json))
+    private func fetchMonthData(_ range: String, yearMonth: String, now: Date = Date()) -> (PeriodUsage?, [DailyUsage]?, TimeData?) {
+        guard let report = usageScanner.scanRange(range, now: now) else { return (nil, nil, nil) }
+        return (report.period, report.dailyBreakdown(forYearMonth: yearMonth), report.time)
     }
 
     private func computeScanFingerprint(monthKey: String, dayKey: String, weekCrossesMonth: Bool) -> String? {
         var hasher = Hasher(), count = 0, sawAnyRoot = false
+        let home = NSHomeDirectory()
         func addStat(_ path: String, _ tag: UInt8) {
             guard let st = AppFS.stat(path), !st.isDir else { return }
             hasher.combine(tag)
+            hasher.combine(path)
             hasher.combine(st.mtime.bitPattern)
             hasher.combine(st.size)
             count += 1
         }
-        for brainRoot in AGYLocator.brainDirs(home: NSHomeDirectory()) where AppFS.isDir(brainRoot) {
+        for brainRoot in AGYLocator.brainDirs(home: home) where AppFS.isDir(brainRoot) {
             sawAnyRoot = true
             guard let convIds = try? FileManager.default.contentsOfDirectory(atPath: brainRoot) else { return nil }
             let dbDir = ((brainRoot as NSString).deletingLastPathComponent as NSString).appendingPathComponent("conversations")
@@ -1024,6 +1045,26 @@ class UsageStore: ObservableObject {
                 addStat(db + "-wal", 3)
             }
         }
-        return sawAnyRoot ? "\(hasher.finalize())|n=\(count)|\(monthKey)|\(dayKey)|w=\(weekCrossesMonth)|\(scriptClient.scriptPath)" : nil
+        for (_, summaryDB) in AGYLocator.conversationSummariesDBPaths(home: home) {
+            addStat(summaryDB, 4)
+            addStat(summaryDB + "-wal", 5)
+        }
+        for surface in AGYSurface.allCases {
+            let root = AGYLocator.surfaceRoot(home: home, surface: surface)
+            let convSummaryDB = ((root as NSString).appendingPathComponent("conversations") as NSString)
+                .appendingPathComponent("conversation_summaries.db")
+            addStat(convSummaryDB, 6)
+            addStat(convSummaryDB + "-wal", 7)
+            let metaJSON = ((root as NSString).appendingPathComponent("cache") as NSString)
+                .appendingPathComponent("conversation_metadata.json")
+            addStat(metaJSON, 8)
+        }
+        let pricingPath = (AGYLocator.cacheDir(home: home) as NSString)
+            .appendingPathComponent(NativeUsageScanner.pricingCacheFileName)
+        addStat(pricingPath, 9)
+        let tzStamp = NativeScannerLogic.timeZoneStamp(for: .autoupdatingCurrent)
+        return sawAnyRoot
+            ? "\(hasher.finalize())|n=\(count)|\(monthKey)|\(dayKey)|w=\(weekCrossesMonth)|tz=\(tzStamp)|native-v\(NativeScannerLogic.version)"
+            : nil
     }
 }

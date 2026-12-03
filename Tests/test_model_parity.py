@@ -2,6 +2,7 @@
 """Cross-language parity, Package.swift manifest, and version-lockstep tests."""
 from __future__ import annotations
 
+from fractions import Fraction
 import importlib.util
 from pathlib import Path
 import plistlib
@@ -10,8 +11,10 @@ import unittest
 from typing import Dict, List, Set
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-SCRIPT_PATH = REPO_ROOT / "Resources" / "analyze_usage.py"
+SCRIPT_PATH = REPO_ROOT / "Tests" / "Fixtures" / "reference_scanner.py"
 MODEL_CLASS_SWIFT = REPO_ROOT / "Sources" / "Core_ModelClass.swift"
+NATIVE_SCANNER_CORE_SWIFT = REPO_ROOT / "Sources" / "Core_NativeScanner.swift"
+NATIVE_SCANNER_IO_SWIFT = REPO_ROOT / "Sources" / "NativeUsageScanner.swift"
 PACKAGE_SWIFT = REPO_ROOT / "Package.swift"
 INFO_PLIST = REPO_ROOT / "Info.plist"
 QUOTA_SERVICE_SWIFT = REPO_ROOT / "Sources" / "QuotaService.swift"
@@ -77,6 +80,68 @@ class TestCrossLanguageParity(unittest.TestCase):
         m = re.search(r'CFBundleShortVersionString[^\n]*\?\?\s*"([^"]+)"', quota_src)
         self.assertIsNotNone(m, "Fallback appVersion not found in Sources/QuotaService.swift")
         self.assertEqual(m.group(1), short_version)
+
+        native_core_src = NATIVE_SCANNER_CORE_SWIFT.read_text(encoding="utf-8")
+        m_native = re.search(r'public\s+static\s+let\s+version\s*=\s*"([^"]+)"', native_core_src)
+        self.assertIsNotNone(m_native, "NativeScannerLogic.version not found in Sources/Core_NativeScanner.swift")
+        assert m_native is not None
+        self.assertEqual(m_native.group(1), short_version)
+
+    def test_zero_python_runtime_and_no_usage_script_client(self) -> None:
+        self.assertFalse(
+            (REPO_ROOT / "Sources" / "UsageScriptClient.swift").exists(),
+            "Sources/UsageScriptClient.swift must not exist in zero-Python v3.0+",
+        )
+        resources_dir = REPO_ROOT / "Resources"
+        if resources_dir.exists():
+            py_files = sorted(str(p.relative_to(REPO_ROOT)) for p in resources_dir.rglob("*.py"))
+            self.assertEqual(py_files, [], f"Zero .py files may exist under Resources/: {py_files}")
+        self.assertTrue(SCRIPT_PATH.is_file(), "Golden Oracle fixture Tests/Fixtures/reference_scanner.py is missing")
+        self.assertTrue(NATIVE_SCANNER_CORE_SWIFT.is_file(), "Sources/Core_NativeScanner.swift is missing")
+        self.assertTrue(NATIVE_SCANNER_IO_SWIFT.is_file(), "Sources/NativeUsageScanner.swift is missing")
+
+    def test_native_scanner_cache_v3_and_fallback_pricing_parity(self) -> None:
+        native_core_src = NATIVE_SCANNER_CORE_SWIFT.read_text(encoding="utf-8")
+        self.assertRegex(
+            native_core_src,
+            r"public\s+static\s+let\s+scanCacheFormatVersion\s*:\s*UInt32\s*=\s*3\b",
+            msg="Core_NativeScanner.swift must define scanCacheFormatVersion: UInt32 = 3",
+        )
+        m_tbl = re.search(
+            r"public\s+static\s+let\s+fallbackClassPricing\s*:\s*\[ModelClass\s*:\s*NativeTokenRates\]\s*=\s*\[(.*?)\]",
+            native_core_src,
+            re.DOTALL,
+        )
+        self.assertIsNotNone(m_tbl, "NativePricingCatalog.fallbackClassPricing not found in Core_NativeScanner.swift")
+        assert m_tbl is not None
+
+        rate_pat = re.compile(
+            r"\.(\w+)\s*:\s*NativeTokenRates\(\s*"
+            r"inputPerM:\s*([0-9.]+)\s*,\s*"
+            r"outputPerM:\s*([0-9.]+)\s*,\s*"
+            r"cacheWritePerM:\s*([0-9.]+)\s*,\s*"
+            r"cacheReadPerM:\s*([0-9.]+)\s*\)"
+        )
+        swift_rates: Dict[str, Dict[str, Fraction]] = {}
+        for m in rate_pat.finditer(m_tbl.group(1)):
+            cls = m.group(1)
+            self.assertNotIn(cls, swift_rates, f"Duplicate fallbackClassPricing entry for .{cls}")
+            swift_rates[cls] = {
+                "input": Fraction(m.group(2)),
+                "output": Fraction(m.group(3)),
+                "cache_write": Fraction(m.group(4)),
+                "cache_read": Fraction(m.group(5)),
+            }
+
+        self.assertEqual(set(swift_rates.keys()), set(au.MODEL_CLASSES))
+        for cls in au.MODEL_CLASSES:
+            py_rates = au.FALLBACK_PRICING[cls]
+            for ch in ("input", "output", "cache_write", "cache_read"):
+                self.assertEqual(
+                    swift_rates[cls][ch],
+                    Fraction(str(py_rates[ch])),
+                    msg=f"NativePricingCatalog.fallbackClassPricing[.{cls}].{ch} drifts from reference_scanner.py",
+                )
 
     def test_package_swift_covers_all_sources(self) -> None:
         pkg_text = PACKAGE_SWIFT.read_text(encoding="utf-8")
@@ -227,11 +292,22 @@ class TestCrossLanguageParity(unittest.TestCase):
             "WorkspaceUsage",
             "ReplayPhaseAnatomy",
             "ReplayLogic.assembleSQLiteTrackData",
+            # Zero-Python Native Scanner v3.0 Core contracts
+            "NativeScannerLogic",
         ]
+        native_io_src = NATIVE_SCANNER_IO_SWIFT.read_text(encoding="utf-8")
+        is_native_scanner_stub = re.search(
+            r"func\s+runCLIArguments\([^\n]*\)\s*->\s*Data\?\s*\{\s*nil\s*\}",
+            native_io_src,
+        ) is not None
+        if not is_native_scanner_stub:
+            required_core_calls.append("PricingRefreshMachine")
         for sym in required_core_calls:
             self.assertIn(sym, app_sources, msg=f"Split-brain check failed: {sym} not wired into app layer")
         live_core = (REPO_ROOT / "Sources" / "Core_LiveTelemetry.swift").read_text(encoding="utf-8")
         self.assertIn("CacheThermalMachine.evaluate", live_core)
+        native_core = NATIVE_SCANNER_CORE_SWIFT.read_text(encoding="utf-8")
+        self.assertIn("enum PricingRefreshMachine", native_core)
 
     def test_opus_5_5_calibrated_fallback_and_scan_cache_v2(self) -> None:
         self.assertEqual(au.SCAN_CACHE_FORMAT_VERSION, 2)

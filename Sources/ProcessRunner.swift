@@ -169,6 +169,7 @@ enum AppSQLite {
             var db: OpaquePointer?
             if sqlite3_open_v2(uri, &db, flags, nil) == SQLITE_OK, let opened = db {
                 if idx == 0 { sqlite3_busy_timeout(opened, 200) }
+                _ = sqlite3_exec(opened, "PRAGMA cache_size = -256; PRAGMA temp_store = MEMORY; PRAGMA mmap_size = 0;", nil, nil, nil)
                 var probe: OpaquePointer?
                 let ok = sqlite3_prepare_v2(opened, "SELECT 1 FROM sqlite_master LIMIT 1", -1, &probe, nil) == SQLITE_OK
                 sqlite3_finalize(probe)

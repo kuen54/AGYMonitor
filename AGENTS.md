@@ -12,7 +12,7 @@ Native macOS (13+) menu bar & notch app monitoring Google Antigravity (`agy` CLI
 ## Core Purity Rules (`Sources/Core_*.swift`)
 
 1. **`import Foundation` only** — NEVER import `AppKit`, `SwiftUI`, `CoreGraphics`, `Combine`, `SQLite3`, or spawn `Process` / touch `FileManager`. Use `Double` instead of `CGFloat`.
-2. **All data-path dates use `AppDate.gregorian`** — never bare `Calendar.current` or shared `DateFormatter`s, so non-Gregorian system locales still match `analyze_usage.py` `"yyyy-MM-dd"` keys.
+2. **All data-path dates use `AppDate.gregorian`** — never bare `Calendar.current` or shared `DateFormatter`s, so non-Gregorian system locales still match canonical `"yyyy-MM-dd"` keys across the native scanner and Golden Oracle.
 3. **Sendable & Equatable** — state and value models in `AGYCore` must remain `Equatable` and `Sendable`.
 
 ## Explicit State Machines (No Shadow Booleans)
@@ -33,6 +33,7 @@ All non-trivial UI/lifecycle transitions are modeled as pure `AGYCore` state mac
 | Sessions deck & keys, cost drill-down drawer, cursor stack, dual-axis focus, time/chart inspection, panel height, bounded LRU, animation gate, banners & tab transitions | `Core_UIState.swift` (`SessionDeckMachine`, `SessionDeckMode`, `SessionKeyRouter`, `CostDrillDownMachine`, `CostDrillDownState`, `CostDrillDownPhase`, `CursorStackState`, `ModelFocusState`, `TokenFlowFocus`, `ChartInspectionState`, `PolarChronometerInspectionState`, `MonthElevationFocus`, `YearContourHoverTarget`, `PanelHeightState`, `BoundedLRUState`, `TransientBannerState`, `TabTransitionState`, `TelemetryAnimationGate`) | `Views.swift`, `Views_Time.swift`, `Views_Session.swift`, `Views_SessionReplay.swift`, `Views_Instrument*.swift`, `Views_Cards.swift`, `Views_Common.swift`, `UsageStore.swift`, `SessionStore.swift` |
 | Read-only local Git outcome parser, period windows & 150 ms probe | `Core_GitOutcome.swift` (`GitOutcomeLogic`) & `Core_Models.swift` (`WorkspaceGitOutcome`, `WorkspaceGitRepoStatus`, `GitOutcomeQueryWindow`) | `GitOutcomeService.swift`, `UsageStore.swift`, `Views_InstrumentCost.swift`, `Views_Cards.swift` |
 | GitHub Releases update checker, SemVer parser, manual-check state, skip/notify persistence & one-time system notification | `Core_UpdateState.swift` (`UpdateCheckerMachine`, `UpdateCheckerState`, `SemanticVersion`, `UpdateReleaseParser`, `UpdateBannerDisplay`) | `UpdateService.swift`, `UsageStore.swift`, `AppDelegate.swift`, `Views.swift`, `Views_Menus.swift` |
+| Zero-Python native usage scanner, LiteLLM pricing catalog, floor enforcement & pricing refresh/backoff | `Core_NativeScanner.swift` (`NativeScannerLogic`, `NativePricingCatalog`, `PricingRefreshMachine`, `PricingRefreshState`, `PricingRefreshPhase`, `PricingRefreshEvent`, `PricingRefreshEffect`) | `NativeUsageScanner.swift`, `UsageStore.swift` |
 
 Never add raw parallel booleans (like `preventClose`, `isStarted`+`fsHealthy`+`pollInterval`, `isPointingCursor`, `isChecking`, `displayedTab`, dead `NotchViewModel.anyBusy`, raw `NSCursor.push/pop`, or shared `isLoading`) in app shells when a state-machine transition belongs in `Core_*State.swift`. See `docs/STATE_MACHINES.md` for both the full registry and intentionally stateless/local boundaries.
 
@@ -43,19 +44,21 @@ Never add raw parallel booleans (like `preventClose`, `isStarted`+`fsHealthy`+`p
 
 ## Cross-Language & Version Lockstep
 
-- **Model tier order & classification**: `ModelClass.allCases` and `ModelClass.classify(_:)` in `Sources/Core_ModelClass.swift` MUST match `MODEL_CLASSES` and `classify_model(raw)` in `Resources/analyze_usage.py`:
+- **Zero bundled Python in `.app` (`v3.0.0+`)**: Usage/active-time scanning runs natively in Swift (`Core_NativeScanner.swift` + `NativeUsageScanner.swift` via `mmap`, SWAR UTF-8 pre-filtering, read-only `libsqlite3`, and `scan-cache-v3.bin`). `Sources/UsageScriptClient.swift` and `Resources/analyze_usage.py` are permanently removed; `scripts/check.sh --build` and CI enforce zero `.py` files inside `build/AGYMonitor.app`.
+- **Golden Oracle (`Tests/Fixtures/reference_scanner.py`)**: Test-only Python reference scanner used by `Tests/test_native_oracle_parity.py` to verify 100% differential parity (tokens, API-equivalent cost, cache cliffs, top workspaces, DST active time, and diagnostics) against `NativeUsageScanner`. Never bundle it in `.app`.
+- **Model tier order & classification**: `ModelClass.allCases` and `ModelClass.classify(_:)` in `Sources/Core_ModelClass.swift` MUST match `MODEL_CLASSES` and `classify_model(raw)` in `Tests/Fixtures/reference_scanner.py`:
   - Tier order (high → low): `carbon`, `argon`, `neon`, `hydrogen`, `flash`, `claude`, `other`.
   - Classification precedence: `hydrogen` / `flash-worker-agy` → `argon` → `neon` (BEFORE `orchestrator`!) → `carbon` / `orchestrator` / `gemini+pro` / `ultra` → `flash` / `lite` → `claude` / `opus` / `sonnet` / `haiku` → `other`.
-- **Version lockstep**: `Info.plist` (`CFBundleShortVersionString`), `Resources/analyze_usage.py` (`__version__`), and `Sources/QuotaService.swift` (`appVersion` fallback) must stay identical.
-- **Archive schema (`UsageArchiveData.currentSchema`)**: Bump whenever `ModelClass` keys or daily aggregation semantics change so stale shards and `scan-cache.json` cleanly rebuild.
-- **Compatibility floors**: macOS 13+ for Swift; macOS system Python 3.9+ for `Resources/analyze_usage.py` (`from __future__ import annotations`, no `match`/`case`).
+- **Version lockstep**: `Info.plist` (`CFBundleShortVersionString`), `Sources/Core_NativeScanner.swift` (`NativeScannerLogic.version`), `Sources/QuotaService.swift` (`appVersion` fallback), and `Tests/Fixtures/reference_scanner.py` (`__version__`) must stay identical.
+- **Archive & scan-cache schemas (`UsageArchiveData.currentSchema`, `NativeScannerLogic.scanCacheFormatVersion`)**: Bump whenever `ModelClass` keys or aggregation/cache semantics change so stale archive shards and `scan-cache-v3.bin` cleanly rebuild.
+- **Compatibility floors**: macOS 13+ for Swift; macOS system Python 3.9+ for the test-only Golden Oracle `Tests/Fixtures/reference_scanner.py` and `Tests/test_*.py` (`from __future__ import annotations`, no `match`/`case`).
 
 ## Verification Commands
 
 ```bash
-# Fast daily check (plist + py_compile + Python unit/parity tests + swift test)
+# Fast daily check (plist + py_compile Golden Oracle & tests + Python unit/parity/oracle tests + swift test)
 bash scripts/check.sh
 
-# Full CI-equivalent check including universal app build + strict codesign verify
+# Full CI-equivalent check including universal app build, zero-Python bundle guard & strict codesign verify
 bash scripts/check.sh --build
 ```
