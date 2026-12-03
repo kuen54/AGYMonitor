@@ -505,7 +505,11 @@ struct DemoPopover: View {
                     UsageOverviewSection(
                         store: store,
                         gitOutcomes: store.workspaceGitOutcomes,
-                        drillDownPhase: store.costDrillDown.phase
+                        drillDownPhase: store.costDrillDown.phase,
+                        onToggleDay: { _, _ in },
+                        onToggleWorkspace: { _ in },
+                        onCollapseDrillDown: {},
+                        onOpenReplay: { _ in }
                     )
                 case .time:
                     TimeTabView(store: store)
@@ -532,7 +536,7 @@ struct DemoPopover: View {
                 }
                 Spacer()
                 HStack(spacing: 4) {
-                    Text("EN")
+                    Text(loc.language.displayName)
                         .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
                         .foregroundColor(theme.inkSecondary)
                         .frame(width: 26, height: 22)
@@ -657,7 +661,7 @@ struct DemoNotch: View {
         thinkVM.closedNotchSize = CGSize(width: 185, height: 28)
         thinkVM.activeWing = nil
 
-        return VStack(spacing: 10) {
+        return HStack(spacing: 16) {
             VStack(spacing: 5) {
                 Text("LIVE WING // WAITING TOOL GATE")
                     .font(.system(size: 8.5, weight: .bold, design: .monospaced))
@@ -707,11 +711,11 @@ struct DemoNotch: View {
         ZStack(alignment: .top) {
             wallpaper
             menuBar
-            VStack(spacing: 14) {
+            VStack(spacing: 10) {
                 DemoPopover(store: store, loc: loc, dark: true, notch: true)
                     .padding(.horizontal, 18)
                     .padding(.top, menuBarHeight + 4)
-                    .padding(.bottom, 14)
+                    .padding(.bottom, 12)
                     .background(Color.black)
                     .overlay(shape.stroke(Color.white.opacity(0.14), lineWidth: 1))
                     .clipShape(shape)
@@ -721,7 +725,7 @@ struct DemoNotch: View {
                     .environment(\.colorScheme, .dark)
             }
         }
-        .frame(width: 720, height: 760)
+        .frame(width: 720, height: 848, alignment: .top)
     }
 }
 

@@ -105,7 +105,7 @@ struct CostInstrumentView: View {
 enum SignalPlotKind: Hashable {
     case costRelief, tokenSpectrogram
     var isCost: Bool { self == .costRelief }
-    var plotHeight: CGFloat { isCost ? 146 : 118 }
+    var plotHeight: CGFloat { isCost ? 140 : 118 }
     var topPad: CGFloat { isCost ? 22 : 20 }
     var layerCount: Int { isCost ? 8 : 5 }
     var samplesPerDay: Int { isCost ? 8 : 6 }
@@ -514,14 +514,14 @@ struct TopographicSignalPlot: View {
             let topPad = kind.topPad, baseY = size.height - 1, usableH = max(20, baseY - topPad), count = max(1, daysInMonth)
             let outerPoints = ridge.layers.first?.points ?? []
             func toPt(_ p: Point2D) -> CGPoint { CGPoint(x: plotMinX + CGFloat(p.x) * plotW, y: baseY - CGFloat(p.y) * usableH) }
-            func drawHUD(l1: String, l2: String, l2Col: Color, right: Bool, refX: CGFloat, refY: CGFloat, gap: CGFloat) {
+            func drawHUD(l1: String, l2: String, l2Col: Color, right: Bool, refX: CGFloat, refY: CGFloat, gap: CGFloat, withBackdrop: Bool = false) {
                 let r1 = context.resolve(monoText(l1, 8, weight: .semibold, color: theme.accent)), r2 = context.resolve(monoText(l2, 6.8, color: l2Col))
                 let s1 = r1.measure(in: size), s2 = r2.measure(in: size), w = max(s1.width, s2.width)
-                let pad: CGFloat = kind.isCost ? 2 : 5, minX = plotMinX + pad, maxX = plotMaxX - pad
+                let pad: CGFloat = (kind.isCost && !withBackdrop) ? 2 : 5, minX = plotMinX + pad, maxX = plotMaxX - pad
                 let rightLimit = max(minX, maxX - w)
                 let leftLimit = min(maxX, minX + w)
                 let tagX = right ? min(rightLimit, max(minX, refX + gap)) : max(leftLimit, min(maxX, refX - gap))
-                if !kind.isCost {
+                if !kind.isCost || withBackdrop {
                     let mw = w + 6
                     let rawMX = right ? (tagX - 3) : (tagX - mw + 3)
                     let maxMX = max(plotMinX + 2, plotMaxX - 2 - mw)
@@ -584,7 +584,7 @@ struct TopographicSignalPlot: View {
                 let valStr = kind.isCost ? formatCostTabular(val) : formatTokensShort(safeRoundedInt(val, min: 0)).uppercased()
                 let l1 = String(format: "◆ D%02d  %@", sel, valStr)
                 let l2 = (!kind.isCost ? dayCacheHit[idx].map { String(format: "HIT %d%%  PIN", $0) } : nil) ?? String(format: "X%.2f  Y%.2f", anchor.x, anchor.y)
-                drawHUD(l1: l1, l2: l2, l2Col: theme.inkMuted, right: anchor.x < 0.62, refX: pt.x, refY: max(11, min(baseY - 18, pt.y - 7)), gap: 10)
+                drawHUD(l1: l1, l2: l2, l2Col: theme.inkMuted, right: anchor.x < 0.62, refX: pt.x, refY: max(11, min(baseY - 18, pt.y - 7)), gap: 10, withBackdrop: true)
             } else if focusedModelId == nil, let pIdx = ridge.peakIndex, pIdx < ridge.dayAnchors.count, (kind.isCost || ridge.peakValue > 0) {
                 let a = ridge.dayAnchors[pIdx], pt = toPt(a), r: CGFloat = kind.isCost ? 6.5 : 6.0
                 if theme.isDark { context.fillCircle(at: pt, radius: 8, color: theme.accent.opacity(0.18)) }
@@ -946,14 +946,20 @@ private struct WorkspaceOutcomeRow: View {
 
     private var tooltipText: String {
         let tokStr = formatTokensShort(max(0, workspace.tokens)).uppercased()
-        let base = String(format: loc("workspaceSessionsTokensFmt"), max(0, workspace.sessions), tokStr)
+        var base = String(format: loc("workspaceSessionsTokensFmt"), max(0, workspace.sessions), tokStr)
+        if loc.language == .en && workspace.sessions == 1 {
+            base = base.replacingOccurrences(of: "1 sessions", with: "1 session")
+        }
         guard let outcome else { return base }
         switch outcome.status {
         case .gitRepo:
             if outcome.commitCount > 0 {
                 let avg = GitOutcomeLogic.averageCostPerCommit(cost: workspace.cost, commitCount: outcome.commitCount)
                 let avgStr = formatCostTabular(avg ?? 0)
-                let summary = String(format: loc("gitTooltipSummaryFmt"), outcome.commitCount, outcome.insertions, outcome.deletions, avgStr)
+                var summary = String(format: loc("gitTooltipSummaryFmt"), outcome.commitCount, outcome.insertions, outcome.deletions, avgStr)
+                if loc.language == .en && outcome.commitCount == 1 {
+                    summary = summary.replacingOccurrences(of: "1 commits", with: "1 commit")
+                }
                 return "\(summary)\n\(base)"
             }
             var lines = [loc("gitTooltipZeroFmt")]
@@ -1125,7 +1131,7 @@ struct CostDrillDownDrawerView: View {
                 .padding(.horizontal, 8)
                 .padding(.vertical, 7)
         case .empty:
-            Text(loc("drillDownEmptyDay"))
+            Text(phase.activeWorkspaceName != nil ? loc("noData") : loc("drillDownEmptyDay"))
                 .font(.system(size: 8.6))
                 .foregroundColor(theme.inkMuted)
                 .lineLimit(2)

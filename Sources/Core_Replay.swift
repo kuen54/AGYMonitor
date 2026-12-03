@@ -1052,7 +1052,29 @@ public enum ReplayLogic {
             i = cleaned.index(after: i)
         }
 
-        let collapsed = out.components(separatedBy: .whitespacesAndNewlines).filter { !$0.isEmpty }.joined(separator: " ")
+        let rawTokens = out.components(separatedBy: .whitespacesAndNewlines).filter { !$0.isEmpty }
+        var safeTokens: [String] = []
+        safeTokens.reserveCapacity(rawTokens.count)
+        var redactNext = false
+        for tok in rawTokens {
+            if redactNext {
+                redactNext = false
+                continue
+            }
+            let lower = tok.lowercased()
+            if lower == "bearer" {
+                redactNext = true
+                continue
+            }
+            let stripped = tok.trimmingCharacters(in: CharacterSet(charactersIn: "\"'(),;[]{}<>"))
+            if stripped.hasPrefix("sk-") || stripped.hasPrefix("ghp_") || stripped.hasPrefix("gho_")
+                || stripped.hasPrefix("AIza") || stripped.hasPrefix("ya29.")
+                || lower.hasPrefix("password=") || lower.hasPrefix("token=") || lower.hasPrefix("api_key=") {
+                continue
+            }
+            safeTokens.append(tok)
+        }
+        let collapsed = safeTokens.joined(separator: " ")
         return capString(collapsed, maxLen: maxSanitizedTitleChars)
     }
 

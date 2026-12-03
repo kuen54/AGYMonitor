@@ -87,7 +87,9 @@ struct SessionReplayDeckView: View {
     private var isPlaybackActive: Bool { isActiveMode && isPanelVisible && !isStaticRender }
     private var verifyCol: Color { theme.isMultiColorSpectrum ? theme.accentQuaternary : theme.accentSecondary }
     private var currentMissionIndex: Int? {
-        if let selId = sessionStore.selectedReplayMissionId ?? timelinePhase.missionId, let i = missions.firstIndex(where: { $0.id == selId }) { return i }
+        if let selId = sessionStore.selectedReplayMissionId ?? timelinePhase.missionId {
+            return missions.firstIndex(where: { $0.id == selId })
+        }
         return missions.isEmpty ? nil : 0
     }
 
@@ -237,7 +239,7 @@ struct SessionReplayDeckView: View {
     }
 
     private var missionSelectorStrip: some View {
-        let tl = timelinePhase.timeline, idx = currentMissionIndex ?? 0
+        let tl = timelinePhase.timeline
         let summary = currentMissionIndex.flatMap { missions.indices.contains($0) ? missions[$0] : nil }
         let topology = tl?.topology ?? summary?.topology ?? .solo, title = tl?.title ?? summary?.title ?? loc("sessionUntitled")
         let trackCount = tl?.tracks.count ?? summary?.trackCount ?? 1, durSec = tl?.totalDurationSec ?? summary?.durationSec ?? 0
@@ -279,9 +281,15 @@ struct SessionReplayDeckView: View {
             Spacer(minLength: 4)
             if missions.count > 1 {
                 HStack(spacing: 3) {
-                    missionStepButton("replay-mission-prev", glyph: "‹", enabled: idx > 0, help: loc("replayPrevMissionHelp"), targetIdx: idx - 1)
-                    monoText(String(format: "%02d/%02d", idx + 1, missions.count), 7.5, weight: .medium, color: theme.inkMuted, tabular: true).frame(minWidth: 28)
-                    missionStepButton("replay-mission-next", glyph: "›", enabled: idx + 1 < missions.count, help: loc("replayNextMissionHelp"), targetIdx: idx + 1)
+                    if let curIdx = currentMissionIndex {
+                        missionStepButton("replay-mission-prev", glyph: "‹", enabled: curIdx > 0, help: loc("replayPrevMissionHelp"), targetIdx: curIdx - 1)
+                        monoText(String(format: "%02d/%02d", curIdx + 1, missions.count), 7.5, weight: .medium, color: theme.inkMuted, tabular: true).frame(minWidth: 28)
+                        missionStepButton("replay-mission-next", glyph: "›", enabled: curIdx + 1 < missions.count, help: loc("replayNextMissionHelp"), targetIdx: curIdx + 1)
+                    } else {
+                        missionStepButton("replay-mission-prev", glyph: "‹", enabled: !missions.isEmpty, help: loc("replayPrevMissionHelp"), targetIdx: 0)
+                        monoText(String(format: "··/%02d", missions.count), 7.5, weight: .medium, color: theme.inkMuted, tabular: true).frame(minWidth: 28)
+                        missionStepButton("replay-mission-next", glyph: "›", enabled: false, help: loc("replayNextMissionHelp"), targetIdx: 0)
+                    }
                 }
                 .fixedSize()
             }
@@ -1209,7 +1217,11 @@ private func formatSegmentDigestLine(segment seg: ReplaySegment, loc: Localizer)
             if d.editedFiles.count == 1 {
                 parts.append(String(format: loc("replayDigestEditedOneFmt"), first))
             } else {
-                parts.append(String(format: loc("replayDigestEditedManyFmt"), first, digestManyCount(d.editedFiles.count, language: loc.language)))
+                var formatted = String(format: loc("replayDigestEditedManyFmt"), first, digestManyCount(d.editedFiles.count, language: loc.language))
+                if loc.language == .en && d.editedFiles.count == 2 {
+                    formatted = formatted.replacingOccurrences(of: "+1 files", with: "+1 file")
+                }
+                parts.append(formatted)
             }
         }
         if !d.commands.isEmpty && parts.count < 2 {
@@ -1220,7 +1232,11 @@ private func formatSegmentDigestLine(segment seg: ReplaySegment, loc: Localizer)
             if d.readFiles.count == 1 {
                 parts.append(String(format: loc("replayDigestReadOneFmt"), first))
             } else {
-                parts.append(String(format: loc("replayDigestReadManyFmt"), first, digestManyCount(d.readFiles.count, language: loc.language)))
+                var formatted = String(format: loc("replayDigestReadManyFmt"), first, digestManyCount(d.readFiles.count, language: loc.language))
+                if loc.language == .en && d.readFiles.count == 2 {
+                    formatted = formatted.replacingOccurrences(of: "+1 files", with: "+1 file")
+                }
+                parts.append(formatted)
             }
         }
         if parts.isEmpty && !d.toolCounts.isEmpty {

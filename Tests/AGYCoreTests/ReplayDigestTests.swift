@@ -224,6 +224,7 @@ struct ReplayDigestTests {
         #expect(ReplayLogic.sanitizeSessionTitle("Temp /private/var/folders/aa/bb/T/dump.log", homeDir: home) == "Temp dump.log")
         #expect(ReplayLogic.sanitizeSessionTitle("Check /users/secret/key.txt") == "Check key.txt")
         #expect(ReplayLogic.sanitizeSessionTitle("Bare /home/secretuser/") == "Bare ~")
+        #expect(ReplayLogic.sanitizeSessionTitle("Debug auth Bearer eyJsecret sk-ant-99999 ghp_abc123 ya29.tok AIzaKey123 ok") == "Debug auth ok")
 
         let longTitle = "Refactor " + String(repeating: "very-long-module-", count: 8)
         let capped = ReplayLogic.sanitizeSessionTitle(longTitle, homeDir: home)

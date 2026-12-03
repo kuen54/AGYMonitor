@@ -55,7 +55,7 @@ final class GitOutcomeService {
     private let homeDir: String
     private let standardizedHomeDir: String
     private let envDataDir: String?
-    private let queue = DispatchQueue(label: "com.kuen54.AGYMonitor.gitOutcome", qos: .utility)
+    private let queue = DispatchQueue(label: "com.kuen54.AGYMonitor.gitOutcome", qos: .userInitiated)
 
     // Mutable caches accessed exclusively on `queue`.
     private var cachedSQLiteByPath: [String: (stamp: AppFS.DBWalStamp, pathsByName: [String: [String: Double]])] = [:]
@@ -189,6 +189,7 @@ final class GitOutcomeService {
             "log",
             "--branches",
             "--no-merges",
+            "--no-renames",
             "--since=\(startISO)",
             "--until=\(endISO)",
             "--shortstat",
@@ -211,7 +212,7 @@ final class GitOutcomeService {
             guard isCurrent?() ?? true else { return nil }
             if let statusResult = ProcessRunner.runDetailed(
                 Self.gitExecutable,
-                ["-C", repoRoot, "--no-optional-locks", "status", "--porcelain", "-uno"],
+                ["-C", repoRoot, "--no-optional-locks", "status", "--porcelain"],
                 timeout: Self.statusTimeoutSeconds,
                 environment: Self.readOnlyGitEnvironment
             ), !statusResult.timedOut, statusResult.status == 0 {
@@ -227,7 +228,10 @@ final class GitOutcomeService {
             deletions: parsed.deletions,
             hasUncommittedChanges: hasUncommitted
         )
-        outcomeCache.set(outcome, for: cacheKey)
+        // Cache commit-bearing outcomes strictly by gitStamp; 0-commit repos re-check working-tree dirtiness on next explicit probe.
+        if parsed.commitCount > 0 {
+            outcomeCache.set(outcome, for: cacheKey)
+        }
         return outcome
     }
 

@@ -52,7 +52,7 @@ class UsageStore: ObservableObject {
     @Published var isPanelVisible = false {
         didSet {
             if isPanelVisible && !oldValue && selectedTab == .cost {
-                refreshGitOutcomesIfNeeded()
+                refreshGitOutcomesIfNeeded(force: true)
             }
         }
     }
@@ -317,8 +317,9 @@ class UsageStore: ObservableObject {
                     self?.dispatchDrillDown(.resultsLoaded(generation: gen, targetKey: targetKey, sessions: rows))
                 }
             case .openReplay(let missionId):
+                let alreadyListed = sessionStore.replayMissions.contains { $0.id == missionId }
                 sessionStore.deckMode = .blackBox
-                sessionStore.openBlackBox(preferredMissionId: missionId)
+                sessionStore.openBlackBox(preferredMissionId: missionId, force: !alreadyListed)
                 selectedTab = .session
             }
         }
