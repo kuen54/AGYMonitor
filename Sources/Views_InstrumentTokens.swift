@@ -11,6 +11,10 @@ struct TokensInstrumentView: View {
     let year: Int
     let month: Int
     @Binding var focusedModelId: String?
+    var drillDownPhase: CostDrillDownPhase = .collapsed
+    var onToggleDay: ((Int, DailyUsage?) -> Void)? = nil
+    var onCollapseDrillDown: (() -> Void)? = nil
+    var onOpenReplay: ((String) -> Void)? = nil
 
     var body: some View {
         InstrumentUsageShell(metric: .tokens, usage: usage, bundle: bundle, dailyOverride: dailyOverride, selectedScope: selectedScope, year: year, month: month) { daily, activeScope in
@@ -18,7 +22,22 @@ struct TokensInstrumentView: View {
             FoldedTokenFlowChart(usage: usage, scopeKey: "\(year)-\(month)-\(activeScope.rawValue)", focusedModelId: $focusedModelId)
             if let daily, !daily.isEmpty {
                 HairlineRule(showCrosshairs: true)
-                TopographicSignalPlot(kind: .tokenSpectrogram, data: daily, year: year, month: month, focusedModelId: focusedModelId)
+                TopographicSignalPlot(
+                    kind: .tokenSpectrogram,
+                    data: daily,
+                    year: year,
+                    month: month,
+                    focusedModelId: focusedModelId,
+                    selectedDay: drillDownPhase.activeDay,
+                    onSelectDay: onToggleDay
+                )
+                if drillDownPhase.activeDay != nil {
+                    CostDrillDownDrawerView(
+                        phase: drillDownPhase,
+                        onCollapse: onCollapseDrillDown,
+                        onOpenReplay: onOpenReplay
+                    )
+                }
             }
         }
     }

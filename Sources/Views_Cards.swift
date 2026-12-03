@@ -10,6 +10,12 @@ private struct UsageFocusScope: Equatable, Sendable {
 struct UsageOverviewSection: View {
     @ObservedObject var store: UsageStore
     var metricOverride: DisplayTab? = nil
+    var gitOutcomes: [String: WorkspaceGitOutcome] = [:]
+    var drillDownPhase: CostDrillDownPhase = .collapsed
+    var onToggleDay: ((Int, DailyUsage?) -> Void)? = nil
+    var onToggleWorkspace: ((WorkspaceUsage) -> Void)? = nil
+    var onCollapseDrillDown: (() -> Void)? = nil
+    var onOpenReplay: ((String) -> Void)? = nil
     @Environment(\.localizer) private var loc
     @Environment(\.agyTheme) private var theme
     @Environment(\.telemetryPanelVisible) private var isPanelVisible
@@ -76,13 +82,38 @@ struct UsageOverviewSection: View {
     private func usageContent(usage: PeriodUsage, bundle: CurrentMonthBundle?, daily: [DailyUsage]?, scope: UsagePeriodScope, selectedScope: Binding<UsagePeriodScope>?) -> some View {
         if store.visualMode == .instrument && (activeMetric == .cost || activeMetric == .tokens) {
             if activeMetric == .cost {
-                CostInstrumentView(usage: usage, bundle: bundle, dailyOverride: daily, selectedScope: selectedScope,
-                                   year: store.viewingYear, month: store.viewingMonth, focusedModelId: focusedModelIdBinding)
+                CostInstrumentView(
+                    usage: usage,
+                    bundle: bundle,
+                    dailyOverride: daily,
+                    selectedScope: selectedScope,
+                    year: store.viewingYear,
+                    month: store.viewingMonth,
+                    focusedModelId: focusedModelIdBinding,
+                    gitOutcomes: gitOutcomes,
+                    drillDownPhase: drillDownPhase,
+                    onToggleDay: onToggleDay,
+                    onToggleWorkspace: onToggleWorkspace,
+                    onCollapseDrillDown: onCollapseDrillDown,
+                    onOpenReplay: onOpenReplay
+                )
             } else {
-                TokensInstrumentView(usage: usage, bundle: bundle, dailyOverride: daily, selectedScope: selectedScope,
-                                     year: store.viewingYear, month: store.viewingMonth, focusedModelId: focusedModelIdBinding)
+                TokensInstrumentView(
+                    usage: usage,
+                    bundle: bundle,
+                    dailyOverride: daily,
+                    selectedScope: selectedScope,
+                    year: store.viewingYear,
+                    month: store.viewingMonth,
+                    focusedModelId: focusedModelIdBinding,
+                    drillDownPhase: drillDownPhase,
+                    onToggleDay: onToggleDay,
+                    onCollapseDrillDown: onCollapseDrillDown,
+                    onOpenReplay: onOpenReplay
+                )
             }
         } else {
+            let effectiveWorkspaces = activeMetric == .cost ? resolveEffectiveWorkspaces(usage: usage, scope: scope, daily: daily) : []
             VStack(spacing: 0) {
                 UsageHeroHeader(isInstrument: false, metric: activeMetric, scope: scope, usage: usage, dailyBreakdown: daily, focusedModelId: focusedModelId)
                 if let bundle, let selectedScope {
@@ -93,7 +124,42 @@ struct UsageOverviewSection: View {
                 ModelLedgerSection(metric: activeMetric, usage: usage, focusedModelId: focusedModelIdBinding)
                 if let daily, !daily.isEmpty {
                     HairlineRule(showCrosshairs: true)
-                    DailyChart(data: daily, mode: activeMetric, year: store.viewingYear, month: store.viewingMonth, focusedModelId: focusedModelId)
+                    DailyChart(
+                        data: daily,
+                        mode: activeMetric,
+                        year: store.viewingYear,
+                        month: store.viewingMonth,
+                        focusedModelId: focusedModelId,
+                        selectedDay: drillDownPhase.activeDay,
+                        onSelectDay: onToggleDay
+                    )
+                    if drillDownPhase.activeDay != nil {
+                        CostDrillDownDrawerView(
+                            phase: drillDownPhase,
+                            isClassic: true,
+                            onCollapse: onCollapseDrillDown,
+                            onOpenReplay: onOpenReplay
+                        )
+                    }
+                }
+                if activeMetric == .cost && !effectiveWorkspaces.isEmpty {
+                    HairlineRule(showCrosshairs: true)
+                    TopWorkspacesSection(
+                        workspaces: effectiveWorkspaces,
+                        totalCost: usage.cost,
+                        gitOutcomes: gitOutcomes,
+                        selectedWorkspaceName: drillDownPhase.activeWorkspaceName,
+                        isClassic: true,
+                        onSelectWorkspace: onToggleWorkspace
+                    )
+                    if drillDownPhase.activeWorkspaceName != nil {
+                        CostDrillDownDrawerView(
+                            phase: drillDownPhase,
+                            isClassic: true,
+                            onCollapse: onCollapseDrillDown,
+                            onOpenReplay: onOpenReplay
+                        )
+                    }
                 }
                 if activeMetric == .cost {
                     HairlineRule(showCrosshairs: false)
@@ -378,13 +444,18 @@ struct ModelLedgerSection: View {
 struct DailyChart: View {
     let data: [DailyUsage], mode: DisplayTab, year: Int, month: Int
     var focusedModelId: String? = nil
+    var selectedDay: Int? = nil
+    var onSelectDay: ((Int, DailyUsage?) -> Void)? = nil
 
     @Environment(\.localizer) private var loc
     @Environment(\.agyTheme) private var theme
     @Environment(\.telemetryPanelVisible) private var isPanelVisible
+    @Environment(\.telemetryStaticRender) private var isStaticRender
+    @Environment(\.craftHapticsEnabled) private var hapticsEnabled
     @State private var inspection = ChartInspectionState<String, Int>(scope: "")
 
     private var inspectionScope: String { "\(year)-\(month)-\(mode.rawValue)" }
+    private var cursorToken: String { "dailyChart-\(mode.rawValue)" }
     private var hoveredDay: Int? { inspection.scope == inspectionScope ? inspection.target : nil }
 
     var body: some View {
@@ -403,11 +474,18 @@ struct DailyChart: View {
             HStack(spacing: 4) {
                 monoText("\(loc("dailyTelemetry")) // \(String(format: "%04d.%02d", year, month))", 9, weight: .semibold, color: theme.inkSecondary, tracking: 0.5)
                 Spacer()
-                HStack(spacing: 3) {
-                    monoText("\(String(format: loc("avgFmt"), avgText))/D", 8.5, weight: .medium, color: theme.accentSecondary.opacity(theme.isDark ? 0.90 : 0.86), tabular: true)
-                    monoText("· \(String(format: loc("maxFmt"), maxText))", 8.5, weight: .medium, color: theme.inkMuted, tabular: true)
+                if hoveredDay == nil, let sel = selectedDay, sel >= 1, sel <= daysInMonth {
+                    let selUsage = lookup[sel]
+                    let selVal = isCost ? formatCostTabular(selUsage?.cost ?? 0) : formatTokensShort(selUsage?.totalTokens ?? 0).uppercased()
+                    monoText(String(format: "◆ D%02d · %@", sel, selVal), 8.5, weight: .semibold, color: theme.accent, tabular: true)
+                } else {
+                    HStack(spacing: 3) {
+                        monoText("\(String(format: loc("avgFmt"), avgText))/D", 8.5, weight: .medium, color: theme.accentSecondary.opacity(theme.isDark ? 0.90 : 0.86), tabular: true)
+                        monoText("· \(String(format: loc("maxFmt"), maxText))", 8.5, weight: .medium, color: theme.inkMuted, tabular: true)
+                    }
                 }
             }
+            .help(onSelectDay != nil ? loc("drillDownClickHint") : "")
             ZStack(alignment: .top) {
                 ZStack {
                     DotGraticuleBackground(spacing: 11)
@@ -418,7 +496,14 @@ struct DailyChart: View {
                             context.strokeLine(CGPoint(x: 0, y: y), CGPoint(x: size.width, y: y), color: theme.accentSecondary.opacity(theme.isDark ? 0.62 : 0.55), lineWidth: 1, dash: [3, 3])
                         }
                         for day in 1...daysInMonth {
-                            let cx = (CGFloat(day) - 0.5) * slotW, x = cx - barW * 0.5, isHov = (hoveredDay == day), dimmed = (hoveredDay != nil && !isHov)
+                            let cx = (CGFloat(day) - 0.5) * slotW, x = cx - barW * 0.5
+                            let isHov = (hoveredDay == day), isSel = (selectedDay == day)
+                            let hoverDim = (hoveredDay != nil && !isHov && !isSel)
+                            let selDim = (hoveredDay == nil && selectedDay != nil && !isSel)
+                            if isSel {
+                                context.fillRect(CGRect(x: cx - slotW * 0.44, y: 0, width: slotW * 0.88, height: size.height),
+                                                 color: theme.accent.opacity(theme.isDark ? (isHov || hoveredDay == nil ? 0.14 : 0.08) : (isHov || hoveredDay == nil ? 0.09 : 0.05)))
+                            }
                             if let usage = lookup[day], (isCost ? usage.cost : Double(usage.totalTokens)) > 0, maxValue > 0 {
                                 let total = isCost ? usage.cost : Double(usage.totalTokens), totalH = max(2.5, CGFloat(total / maxValue) * (size.height - 4))
                                 var cursorY = size.height
@@ -427,12 +512,25 @@ struct DailyChart: View {
                                     guard mv > 0 else { continue }
                                     let segH = max(0.8, CGFloat(mv / total) * totalH), segY = cursorY - segH
                                     var col = theme.modelColor(m.modelClass, focused: focusedModelId == m.id, anyFocused: focusedModelId != nil)
-                                    if dimmed { col = col.opacity(0.28) }
+                                    if hoverDim { col = col.opacity(0.28) } else if selDim { col = col.opacity(0.52) }
                                     var ctx = context
                                     drawStrataRect(in: &ctx, rect: CGRect(x: x, y: segY, width: barW, height: segH), color: col, pattern: theme.modelPattern(m.modelClass))
                                     cursorY = segY - 0.5
                                 }
-                                context.fillRect(CGRect(x: x, y: max(0, cursorY), width: barW, height: 1.2), color: isHov ? theme.inkPrimary : theme.accent.opacity(dimmed ? 0.25 : 0.9))
+                                let capColor = (isHov || isSel) ? theme.inkPrimary : theme.accent.opacity(hoverDim ? 0.25 : (selDim ? 0.45 : 0.9))
+                                context.fillRect(CGRect(x: x, y: max(0, cursorY), width: barW, height: isSel ? 1.6 : 1.2), color: capColor)
+                                if isSel && !isHov {
+                                    let peakY = max(2.5, cursorY)
+                                    context.strokeLine(CGPoint(x: cx, y: 0), CGPoint(x: cx, y: peakY), color: theme.accent.opacity(0.55), lineWidth: 0.75, dash: [2, 2])
+                                    var diamond = Path()
+                                    let r: CGFloat = 2.8
+                                    diamond.move(to: CGPoint(x: cx, y: peakY - r))
+                                    diamond.addLine(to: CGPoint(x: cx + r, y: peakY))
+                                    diamond.addLine(to: CGPoint(x: cx, y: peakY + r))
+                                    diamond.addLine(to: CGPoint(x: cx - r, y: peakY))
+                                    diamond.closeSubpath()
+                                    context.fill(diamond, with: .color(theme.accent))
+                                }
                                 if isHov {
                                     let peakY = max(2, cursorY)
                                     context.strokeLine(CGPoint(x: cx, y: 0), CGPoint(x: cx, y: size.height), color: theme.reticle)
@@ -440,7 +538,11 @@ struct DailyChart: View {
                                     context.fillRect(.centered(at: CGPoint(x: cx, y: peakY), size: 4), color: theme.accent)
                                 }
                             } else {
-                                context.fillRect(CGRect(x: x, y: size.height - 1, width: barW, height: 1), color: isHov ? theme.hairlineStrong : theme.hairline)
+                                context.fillRect(CGRect(x: x, y: size.height - 1, width: barW, height: isSel ? 1.5 : 1),
+                                                 color: isSel ? theme.accent : (isHov ? theme.hairlineStrong : theme.hairline))
+                                if isSel && !isHov {
+                                    context.strokeLine(CGPoint(x: cx, y: 0), CGPoint(x: cx, y: size.height), color: theme.accent.opacity(0.50), lineWidth: 0.75, dash: [2, 2])
+                                }
                                 if isHov { context.strokeLine(CGPoint(x: cx, y: 0), CGPoint(x: cx, y: size.height), color: theme.reticle.opacity(0.65)) }
                             }
                         }
@@ -450,10 +552,20 @@ struct DailyChart: View {
                         Color.clear.contentShape(Rectangle())
                             .onContinuousHover(coordinateSpace: .local) { phase in
                                 if case .active(let pt) = phase {
+                                    PointingCursorCoordinator.shared.setPointing(onSelectDay != nil, token: cursorToken)
                                     let day = min(daysInMonth, max(1, Int(pt.x / max(1, geo.size.width / CGFloat(max(1, daysInMonth)))) + 1))
                                     inspection.syncScope(inspectionScope)
                                     if inspection.target != day { inspection.setTarget(day) }
-                                } else { inspection.reset() }
+                                } else {
+                                    PointingCursorCoordinator.shared.setPointing(false, token: cursorToken)
+                                    inspection.reset()
+                                }
+                            }
+                            .onTapGesture(coordinateSpace: .local) { pt in
+                                guard let onSelectDay else { return }
+                                let day = min(daysInMonth, max(1, Int(pt.x / max(1, geo.size.width / CGFloat(max(1, daysInMonth)))) + 1))
+                                CraftEngine.shared.perform(.chronometerPin, enabled: hapticsEnabled && !isStaticRender)
+                                onSelectDay(day, lookup[day])
                             }
                     }
                 }
@@ -463,7 +575,10 @@ struct DailyChart: View {
             CalibratedDayAxis(daysInMonth: daysInMonth, labelDays: labels.sorted(), todayDay: todayDay, showTicks: false)
         }
         .padding(.horizontal, 12).padding(.vertical, 9)
-        .syncInspection($inspection, scope: inspectionScope, panelVisible: isPanelVisible)
+        .syncInspection($inspection, scope: inspectionScope, panelVisible: isPanelVisible, cursorToken: cursorToken)
+        .onChange(of: onSelectDay != nil) { enabled in
+            if !enabled { PointingCursorCoordinator.shared.setPointing(false, token: cursorToken) }
+        }
     }
 
     private func tooltip(day: Int, daysInMonth: Int, usage: DailyUsage?, isCost: Bool) -> some View {
