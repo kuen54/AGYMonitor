@@ -650,6 +650,13 @@ class UsageStore: ObservableObject {
         sessionStore.setActive(active)
     }
 
+    func trimIdleMemory() {
+        sessionStore.trimIdleMemory()
+        scannerQueue.async { [weak self] in
+            self?.usageScanner.trimIdleMemory()
+        }
+    }
+
     private func invalidateYearCache() {
         yearTimeCache.removeAll()
         yearLoadGate.invalidateAll()
@@ -708,12 +715,17 @@ class UsageStore: ObservableObject {
 
         scannerQueue.async { [weak self] in
             guard let self = self else { return }
-            let report = self.usageScanner.scanRange("\(startKey):\(todayKey)", now: now)
-            let daily = report.map { $0.dailyBreakdown.isEmpty ? nil : $0.dailyBreakdown } ?? nil
-            let time = report?.time
+            let (daily, time, ok) = autoreleasepool { () -> ([DailyUsage]?, TimeData?, Bool) in
+                let report = self.usageScanner.scanRange("\(startKey):\(todayKey)", now: now)
+                let d = report.map { $0.dailyBreakdown.isEmpty ? nil : $0.dailyBreakdown } ?? nil
+                return (d, report?.time, report != nil)
+            }
+            if !self.isPanelVisible {
+                self.usageScanner.trimIdleMemory()
+            }
             DispatchQueue.main.async { [weak self] in
-                guard let self = self, self.archiveSweepGate.finish(generation: gen, succeeded: report != nil),
-                      self.archiveHistoryLocally, report != nil else { return }
+                guard let self = self, self.archiveSweepGate.finish(generation: gen, succeeded: ok),
+                      self.archiveHistoryLocally, ok else { return }
                 self.archive.merge(daily: daily, time: time)
                 UserDefaults.standard.set(todayKey, forKey: "archiveSweptThrough")
             }
@@ -832,10 +844,25 @@ class UsageStore: ObservableObject {
                 return
             }
 
-            let (monthUsage, daily, monthTime) = self.fetchMonthData("month", yearMonth: ym, now: now)
-            guard let validMonth = monthUsage else {
+            let (resOpt, weekStart): (ScanResults?, String?) = autoreleasepool {
+                let (monthUsage, daily, monthTime) = self.fetchMonthData("month", yearMonth: ym, now: now)
+                guard let validMonth = monthUsage else { return (nil, nil) }
+                let t = AppDate.deriveToday(daily, now: now)
+                var w = AppDate.deriveWeek(daily, now: now), crossTime: TimeData?
+                let ws = monday.map(AppDate.dayKey)
+                if let monday = monday, let sk = ws, AppDate.monthKey(monday) != ym {
+                    if let crossReport = self.usageScanner.scanRange("\(sk):\(AppDate.dayKey(now))", now: now),
+                       crossReport.period.cost >= w.cost {
+                        w = crossReport.period
+                        crossTime = crossReport.time
+                    } else { fp = nil }
+                }
+                return (ScanResults(today: t, week: w, month: validMonth, daily: daily, time: UsageParser.mergeTimeData(base: monthTime, override: crossTime)), ws)
+            }
+            guard let res = resOpt else {
                 self.lastScanFingerprint = nil
                 self.lastScanResults = nil
+                if !self.isPanelVisible { self.usageScanner.trimIdleMemory() }
                 DispatchQueue.main.async {
                     let c = self.currentMonthLoadPhase.value
                     let failed = UsageStateLogic.classifyCurrentMonth(today: c?.today, week: c?.week, month: nil, dailyBreakdown: c?.dailyBreakdown, time: c?.time, scriptSucceeded: false, cached: c)
@@ -844,20 +871,9 @@ class UsageStore: ObservableObject {
                 }
                 return
             }
-
-            let t = AppDate.deriveToday(daily, now: now)
-            var w = AppDate.deriveWeek(daily, now: now), crossTime: TimeData?
-            let weekStart = monday.map(AppDate.dayKey)
-            if let monday = monday, let sk = weekStart, AppDate.monthKey(monday) != ym {
-                if let crossReport = self.usageScanner.scanRange("\(sk):\(AppDate.dayKey(now))", now: now),
-                   crossReport.period.cost >= w.cost {
-                    w = crossReport.period
-                    crossTime = crossReport.time
-                } else { fp = nil }
-            }
-            let res = ScanResults(today: t, week: w, month: validMonth, daily: daily, time: UsageParser.mergeTimeData(base: monthTime, override: crossTime))
             self.lastScanFingerprint = fp
             self.lastScanResults = res
+            if !self.isPanelVisible { self.usageScanner.trimIdleMemory() }
             DispatchQueue.main.async { self.applyCurrentMonthResults(res, fetchedYear: y, fetchedMonth: m, weekStart: weekStart, persist: true) }
         }
     }

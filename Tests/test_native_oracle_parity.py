@@ -1520,6 +1520,52 @@ class TestNativeOracleParity(unittest.TestCase):
             finally:
                 rconn.close()
 
+            # 5b) Atomic inode-changing rewrite (tmp -> os.replace) + >32KB gen_metadata streaming BLOB parity
+            old_ino = temp_conv_path.stat().st_ino
+            tmp_replace = temp_conv_path.parent / "transcript.jsonl.tmp_atomic"
+            tmp_replace.write_text(
+                temp_conv_path.read_text(encoding="utf-8")
+                + json.dumps({
+                    "step_index": 3,
+                    "type": "PLANNER_RESPONSE",
+                    "status": "DONE",
+                    "created_at": "2026-01-15T11:08:00Z",
+                    "model": "gemini-4-neon-high",
+                    "input_tokens": 2_500,
+                    "output_tokens": 300,
+                }) + "\n",
+                encoding="utf-8",
+            )
+            os.replace(tmp_replace, temp_conv_path)
+            self.assertNotEqual(temp_conv_path.stat().st_ino, old_ino)
+
+            # Also insert a >32 KB (96 KB) gen_metadata row to exercise incremental sqlite3_blob_open streaming
+            beta_db_path = conv_dir / "conv-beta.db"
+            bconn = sqlite3.connect(str(beta_db_path))
+            bconn.execute("CREATE TABLE gen_metadata (idx INT PRIMARY KEY, data BLOB, size INT)")
+            inner_big = (
+                _encode_len_field(1, b"X" * 98_304)
+                + _encode_len_field(4, _encode_varint_field(2, 2_500) + _encode_varint_field(3, 300) + _encode_varint_field(4, 4_100))
+                + _encode_len_field(19, b"gemini-4-neon-high")
+            )
+            big_blob = _encode_len_field(2, _encode_varint(3)) + _encode_len_field(1, inner_big)
+            bconn.execute("INSERT INTO gen_metadata VALUES (?, ?, ?)", (0, big_blob, len(big_blob)))
+            bconn.commit()
+            bconn.close()
+
+            py_rep1, sw_rep1, _ = self._run_both(jan_warm_args, py_cache=py_cache, native_cache=sw_cache, tz="UTC")
+            self.assertOracleEquivalent(py_rep1, sw_rep1, include_sessions=True, label="t5_atomic_replace_scan1")
+            self.assertEqual(sw_rep1["diagnostics"]["cache_pruned_files"], py_rep1["diagnostics"]["cache_pruned_files"])
+            self.assertEqual(sw_rep1["diagnostics"]["cache_pruned_files"], 0)
+            self.assertEqual(sw_rep1["totals_by_model"]["neon"]["cache_write"], 4_100)
+
+            # Second warm scan with no FS changes MUST be a 100% cache hit (0 misses, 0 pruned)!
+            py_rep2, sw_rep2, _ = self._run_both(jan_warm_args, py_cache=py_cache, native_cache=sw_cache, tz="UTC")
+            self.assertOracleEquivalent(py_rep2, sw_rep2, include_sessions=True, label="t5_atomic_replace_scan2")
+            self.assertEqual(sw_rep2["diagnostics"]["cache_miss_files"], 0)
+            self.assertEqual(sw_rep2["diagnostics"]["cache_pruned_files"], 0)
+            self.assertGreaterEqual(sw_rep2["diagnostics"]["cache_hit_files"], 2)
+
             # 6) --project filter parity (case-insensitive)
             proj_args = [
                 "--json",
@@ -1543,7 +1589,7 @@ class TestNativeOracleParity(unittest.TestCase):
             self.assertEqual(sw_yr["gap_minutes"], py_yr["gap_minutes"])
             self.assertEqual(sw_yr["days"], py_yr["days"])
             self.assertEqual(len(sw_yr["days"]), 365)
-            self.assertEqual(sw_yr["days"]["2026-01-15"], 540)  # 300s (conv-ce08) + 240s (conv-beta)
+            self.assertEqual(sw_yr["days"]["2026-01-15"], 780)  # 300s (conv-ce08) + 480s (conv-beta 11:00..11:08)
 
             # 8) Deleted file pruning from scan-cache-v3.bin
             temp_conv_path.unlink()

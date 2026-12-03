@@ -1941,6 +1941,194 @@ public enum NativeScannerLogic {
         return (stepIndices, Int(min(bestCW, UInt64(Int.max))), !modelId.isEmpty ? modelId : modelLabel)
     }
 
+    /// Streaming zero-bloat protobuf decoder for multi-megabyte SQLite `gen_metadata.data` rows (up to 60+ MB).
+    /// Validates every wire tag/length identically to `decodeGenMetadataRow` while skipping large unrelated
+    /// length-delimited payloads inside `field 1` without reading or allocating their overflow pages.
+    public static func decodeGenMetadataStream(
+        totalBytes: Int,
+        readSlice: (_ offset: Int, _ count: Int, _ into: UnsafeMutableBufferPointer<UInt8>) -> Bool
+    ) -> (stepIndices: [Int], cacheWrite: Int, model: String) {
+        guard totalBytes > 0 else { return ([], 0, "") }
+
+        struct WindowReader {
+            let total: Int
+            var win: [UInt8]
+            var winStart: Int = -1
+            var winLen: Int = 0
+
+            init(total: Int) {
+                self.total = total
+                self.win = [UInt8](repeating: 0, count: min(4096, max(64, total)))
+            }
+
+            mutating func byte(
+                at pos: Int,
+                _ readSlice: (_ offset: Int, _ count: Int, _ into: UnsafeMutableBufferPointer<UInt8>) -> Bool
+            ) -> UInt8? {
+                guard pos >= 0 && pos < total else { return nil }
+                if pos < winStart || pos >= winStart &+ winLen {
+                    let req = min(win.count, total &- pos)
+                    let ok = win.withUnsafeMutableBufferPointer { buf in
+                        readSlice(pos, req, UnsafeMutableBufferPointer(rebasing: buf[0..<req]))
+                    }
+                    guard ok else { return nil }
+                    winStart = pos
+                    winLen = req
+                }
+                return win[pos &- winStart]
+            }
+
+            mutating func readVarint(
+                _ pos: inout Int,
+                _ lim: Int,
+                _ readSlice: (_ offset: Int, _ count: Int, _ into: UnsafeMutableBufferPointer<UInt8>) -> Bool
+            ) -> UInt64? {
+                guard pos < lim, let b0 = byte(at: pos, readSlice) else { return nil }
+                pos &+= 1
+                if b0 < 0x80 { return UInt64(b0) }
+                var result = UInt64(b0 & 0x7F)
+                var shift: UInt64 = 7
+                while shift < 64 {
+                    guard pos < lim, let b = byte(at: pos, readSlice) else { return nil }
+                    pos &+= 1
+                    if shift == 63 && b > 1 { return nil } // CE-13n >64-bit overflow reject
+                    result |= UInt64(b & 0x7F) << shift
+                    if b < 0x80 { return result }
+                    shift &+= 7
+                }
+                return nil
+            }
+
+            mutating func skipField(
+                pos: Int,
+                lim: Int,
+                wireType: UInt64,
+                _ readSlice: (_ offset: Int, _ count: Int, _ into: UnsafeMutableBufferPointer<UInt8>) -> Bool
+            ) -> Int? {
+                switch wireType {
+                case 0:
+                    var p = pos
+                    guard readVarint(&p, lim, readSlice) != nil else { return nil }
+                    return p
+                case 1:
+                    return pos &+ 8 <= lim ? pos &+ 8 : nil
+                case 2:
+                    var p = pos
+                    guard let ln = readVarint(&p, lim, readSlice), ln <= UInt64(lim &- p) else { return nil }
+                    return p &+ Int(ln)
+                case 5:
+                    return pos &+ 4 <= lim ? pos &+ 4 : nil
+                default:
+                    return nil
+                }
+            }
+
+            mutating func readPrintableString(
+                start: Int,
+                len: Int,
+                _ readSlice: (_ offset: Int, _ count: Int, _ into: UnsafeMutableBufferPointer<UInt8>) -> Bool
+            ) -> String {
+                guard len > 0 && len <= 4096 else { return "" }
+                var tmp = [UInt8](repeating: 0, count: len)
+                let ok = tmp.withUnsafeMutableBufferPointer { buf in
+                    readSlice(start, len, buf)
+                }
+                guard ok else { return "" }
+                return tmp.withUnsafeBufferPointer { buf in
+                    NativeScannerLogic.decodePrintableUTF8(buf, start: 0, end: len)
+                }
+            }
+        }
+
+        var reader = WindowReader(total: totalBytes)
+        var stepIndices: [Int] = []
+        var bestCW: UInt64 = 0
+        var modelId = ""
+        var modelLabel = ""
+        var pos = 0
+        let end = totalBytes
+
+        while pos < end {
+            guard let tag = reader.readVarint(&pos, end, readSlice), (tag >> 3) > 0 else { return ([], 0, "") }
+            let fnum = tag >> 3
+            let wtype = tag & 7
+
+            if fnum == 2 && wtype == 2 {
+                guard let ln = reader.readVarint(&pos, end, readSlice), ln <= UInt64(end &- pos) else { return ([], 0, "") }
+                var sp = pos
+                let se = pos &+ Int(ln)
+                pos = se
+                while sp < se {
+                    let before = sp
+                    guard let v = reader.readVarint(&sp, se, readSlice), sp > before else { break }
+                    if v <= UInt64(Int.max) { stepIndices.append(Int(v)) }
+                }
+            } else if fnum == 2 && wtype == 0 {
+                guard let val = reader.readVarint(&pos, end, readSlice) else { return ([], 0, "") }
+                if val <= UInt64(Int.max) { stepIndices.append(Int(val)) }
+            } else if fnum == 1 && wtype == 2 {
+                guard let ln = reader.readVarint(&pos, end, readSlice), ln <= UInt64(end &- pos) else { return ([], 0, "") }
+                var cp = pos
+                let ce = pos &+ Int(ln)
+                pos = ce
+                var cCW = bestCW
+                var cMid = modelId
+                var cMlab = modelLabel
+                var cOk = true
+
+                while cp < ce {
+                    guard let t2 = reader.readVarint(&cp, ce, readSlice), (t2 >> 3) > 0 else { cOk = false; break }
+                    let f2 = t2 >> 3
+                    let w2 = t2 & 7
+                    if w2 == 2 {
+                        guard let l2 = reader.readVarint(&cp, ce, readSlice), l2 <= UInt64(ce &- cp) else { cOk = false; break }
+                        let fieldLen = Int(l2)
+                        if f2 == 4 {
+                            var up = cp
+                            let ue = cp &+ fieldLen
+                            cp = ue
+                            var uCW = cCW
+                            var uOk = true
+                            while up < ue {
+                                guard let t3 = reader.readVarint(&up, ue, readSlice), (t3 >> 3) > 0 else { uOk = false; break }
+                                let f3 = t3 >> 3
+                                let w3 = t3 & 7
+                                if w3 == 0 {
+                                    guard let v3 = reader.readVarint(&up, ue, readSlice) else { uOk = false; break }
+                                    if f3 == 4 && v3 > uCW { uCW = v3 }
+                                } else {
+                                    guard let unxt = reader.skipField(pos: up, lim: ue, wireType: w3, readSlice) else { uOk = false; break }
+                                    up = unxt
+                                }
+                            }
+                            if uOk { cCW = uCW }
+                        } else if f2 == 19 && cMid.isEmpty {
+                            cMid = reader.readPrintableString(start: cp, len: fieldLen, readSlice)
+                            cp &+= fieldLen
+                        } else if f2 == 21 && cMlab.isEmpty {
+                            cMlab = reader.readPrintableString(start: cp, len: fieldLen, readSlice)
+                            cp &+= fieldLen
+                        } else {
+                            cp &+= fieldLen
+                        }
+                    } else {
+                        guard let cnxt = reader.skipField(pos: cp, lim: ce, wireType: w2, readSlice) else { cOk = false; break }
+                        cp = cnxt
+                    }
+                }
+                if cOk {
+                    bestCW = cCW
+                    modelId = cMid
+                    modelLabel = cMlab
+                }
+            } else {
+                guard let nxt = reader.skipField(pos: pos, lim: end, wireType: wtype, readSlice) else { return ([], 0, "") }
+                pos = nxt
+            }
+        }
+        return (stepIndices, Int(min(bestCW, UInt64(Int.max))), !modelId.isEmpty ? modelId : modelLabel)
+    }
+
     public static func mergeGenMetadataRows(_ rows: [(index: Int, data: Data)]) -> (cacheWritesByStep: [Int: Int], modelsByStep: [Int: String]) {
         var cwMap: [Int: Int] = [:]
         var modelMap: [Int: String] = [:]
@@ -3470,8 +3658,23 @@ public enum NativeScannerLogic {
 
     private struct MutableWorkspaceAccum {
         var cost = 0.0
+        var costComp = 0.0
         var tokens = 0
         var sessions = 0
+
+        @inline(__always)
+        mutating func addCost(_ c: Double) {
+            let t = cost + c
+            if abs(cost) >= abs(c) {
+                costComp += (cost - t) + c
+            } else {
+                costComp += (c - t) + cost
+            }
+            cost = t
+        }
+
+        @inline(__always)
+        var effectiveCost: Double { cost + costComp }
     }
 
     private static func formatModelUsages(_ map: [ModelClass: MutableModelUsage]) -> (models: [ModelUsage], unroundedTotalCost: Double, totalMessages: Int, totalTokens: Int) {
@@ -3508,16 +3711,18 @@ public enum NativeScannerLogic {
     }
 
     private static func formatTopWorkspaces(_ map: [String: MutableWorkspaceAccum], limit: Int = 5) -> [WorkspaceUsage] {
-        let filtered = map.filter { $0.value.sessions > 0 && ($0.value.cost > 0.0 || $0.value.tokens > 0) }
+        let filtered = map.filter { $0.value.sessions > 0 && ($0.value.effectiveCost > 0.0 || $0.value.tokens > 0) }
         guard !filtered.isEmpty else { return [] }
         let ranked = filtered.sorted { a, b in
-            if a.value.cost != b.value.cost { return a.value.cost > b.value.cost }
+            let ac = a.value.effectiveCost
+            let bc = b.value.effectiveCost
+            if ac != bc { return ac > bc }
             if a.value.tokens != b.value.tokens { return a.value.tokens > b.value.tokens }
             if a.value.sessions != b.value.sessions { return a.value.sessions > b.value.sessions }
             return a.key < b.key
         }
         return ranked.prefix(limit).map { (name, acc) in
-            WorkspaceUsage(name: name, cost: safeCost(acc.cost), tokens: acc.tokens, sessions: acc.sessions)
+            WorkspaceUsage(name: name, cost: safeCost(acc.effectiveCost), tokens: acc.tokens, sessions: acc.sessions)
         }
     }
 
@@ -3824,7 +4029,7 @@ public enum NativeScannerLogic {
                 if dTok > 0 || dCost > 0.0 {
                     var dwMap = dayWs[dk] ?? [:]
                     var cur = dwMap[wsName] ?? MutableWorkspaceAccum()
-                    cur.cost += dCost
+                    cur.addCost(dCost)
                     cur.tokens &+= dTok
                     cur.sessions &+= 1
                     dwMap[wsName] = cur
@@ -3840,17 +4045,27 @@ public enum NativeScannerLogic {
             }
 
             var sCostAcc = 0.0
+            var sCostComp = 0.0
             var sTokAcc = 0
-            for (mc, mu) in sd.models {
+            for mc in ModelClass.allCases {
+                guard let mu = sd.models[mc] else { continue }
                 var cur = grand[mc] ?? MutableModelUsage()
                 cur.add(mu)
                 grand[mc] = cur
-                sCostAcc += mu.cost
+                let mcCost = mu.effectiveCost
+                let t = sCostAcc + mcCost
+                if abs(sCostAcc) >= abs(mcCost) {
+                    sCostComp += (sCostAcc - t) + mcCost
+                } else {
+                    sCostComp += (mcCost - t) + sCostAcc
+                }
+                sCostAcc = t
                 sTokAcc &+= mu.totalTokens
             }
-            if sTokAcc > 0 || sCostAcc > 0.0 {
+            let sCostTotal = sCostAcc + sCostComp
+            if sTokAcc > 0 || sCostTotal > 0.0 {
                 var cur = wsTotals[wsName] ?? MutableWorkspaceAccum()
-                cur.cost += sCostAcc
+                cur.addCost(sCostTotal)
                 cur.tokens &+= sTokAcc
                 cur.sessions &+= 1
                 wsTotals[wsName] = cur

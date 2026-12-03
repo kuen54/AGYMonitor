@@ -789,5 +789,25 @@ struct NativeScannerTests {
         #expect(NativeScannerLogic.safeCost(aboveHalfway) == 3.5638)
         #expect(NativeScannerLogic.safeCost(0.00006) == 0.0001)
         #expect(NativeScannerLogic.safeCost(0.00004) == 0.0)
+
+        // 5. Streaming >32KB gen_metadata decoder skips huge unrelated payloads while matching decodeGenMetadataRow
+        let bigUnrelated = pbLenField(1, [UInt8](repeating: 0x5A, count: 120_000))
+        let usageMsg = pbVarintField(1, 5000) + pbVarintField(4, 12_345)
+        let innerBytes = pbLenField(2, [2, 7])
+            + pbLenField(1, bigUnrelated + pbLenField(4, usageMsg) + pbLenField(19, Array("gemini-4-neon-xhigh".utf8)))
+        let inner = Data(innerBytes)
+        var readBytesTotal = 0
+        let streamDecoded = NativeScannerLogic.decodeGenMetadataStream(totalBytes: inner.count) { off, cnt, outBuf in
+            guard off >= 0, cnt >= 0, off + cnt <= inner.count else { return false }
+            readBytesTotal += cnt
+            inner.copyBytes(to: outBuf, from: off..<(off + cnt))
+            return true
+        }
+        let directDecoded = NativeScannerLogic.decodeGenMetadataRow(inner)
+        #expect(streamDecoded.stepIndices == directDecoded.stepIndices)
+        #expect(streamDecoded.cacheWrite == directDecoded.cacheWrite)
+        #expect(streamDecoded.model == directDecoded.model)
+        #expect(streamDecoded.cacheWrite == 12_345)
+        #expect(readBytesTotal < 12_000) // Never reads the 120 KB skipped payload!
     }
 }
