@@ -12,6 +12,7 @@ struct TokensInstrumentView: View {
     let month: Int
     @Binding var focusedModelId: String?
     var drillDownPhase: CostDrillDownPhase = .collapsed
+    var showSourceBadge: Bool = false
     var onToggleDay: ((Int, DailyUsage?) -> Void)? = nil
     var onCollapseDrillDown: (() -> Void)? = nil
     var onOpenReplay: ((String) -> Void)? = nil
@@ -34,6 +35,7 @@ struct TokensInstrumentView: View {
                 if drillDownPhase.activeDay != nil {
                     CostDrillDownDrawerView(
                         phase: drillDownPhase,
+                        showSourceBadge: showSourceBadge,
                         onCollapse: onCollapseDrillDown,
                         onOpenReplay: onOpenReplay
                     )
@@ -150,6 +152,12 @@ struct FoldedTokenFlowChart: View {
         }
     }
 
+    private func resolvedModelColor(_ id: String) -> Color {
+        if let m = modelById[id] { return theme.modelColor(m.modelClass) }
+        if let ext = ExternalModelBucket(rawValue: id.lowercased()) { return theme.modelColor(ext.fallbackModelClass) }
+        return theme.modelColor(id)
+    }
+
     private var leftModelColumn: some View {
         let curId = activeFocusedModelId, anyF = (curId != nil || hoveredChannel != nil)
         let linked = hoveredChannel.map { ch in Set(layout.links.filter { $0.channel == ch }.map(\.modelId)) } ?? []
@@ -157,12 +165,13 @@ struct FoldedTokenFlowChart: View {
             ForEach(Array(layout.leftNodes.enumerated()), id: \.element.id) { idx, node in
                 let isF = (curId == node.id), emph = isF || (node.id == dominantModelId && !anyF)
                 let dimmed = curId.map { $0 != node.id } ?? (hoveredChannel != nil && !linked.contains(node.id))
-                let nc = theme.isMultiColorSpectrum ? theme.modelColor(node.id) : theme.accent
+                let nc = theme.isMultiColorSpectrum ? resolvedModelColor(node.id) : theme.accent
+                let labelCode = modelById[node.id]?.shortCode ?? ExternalModelBucket(rawValue: node.id.lowercased())?.shortCode ?? node.label
                 HStack(spacing: 3) {
                     monoText(String(format: "%02d", idx + 1), 7,
                              color: isF ? nc : (theme.isMultiColorSpectrum ? nc.opacity(0.88) : (emph ? theme.accent.opacity(0.88) : theme.inkMuted.opacity(0.75))))
                         .frame(width: 12, alignment: .leading)
-                    monoText(node.label, 8.5, weight: emph ? .medium : .regular, color: isF ? nc : (theme.isMultiColorSpectrum ? nc : theme.inkPrimary)).lineLimit(1)
+                    monoText(labelCode, 8.5, weight: emph ? .medium : .regular, color: isF ? nc : (theme.isMultiColorSpectrum ? nc : theme.inkPrimary)).lineLimit(1)
                     Spacer(minLength: 2)
                     monoText(formatTokensShort(node.value).uppercased(), 8.5, weight: emph ? .medium : .regular,
                              color: isF ? nc : (emph ? nc.opacity(0.92) : theme.inkSecondary), tabular: true).lineLimit(1)
@@ -247,14 +256,14 @@ struct FoldedTokenFlowChart: View {
                     let avgT = CGFloat(((link.srcY1 - link.srcY0) + (link.dstY1 - link.dstY0)) * 0.5) * h
                     var rp = RibbonPaths()
                     Self.appendLink(link, size: size, into: &rp, includeStipple: avgT >= 14)
-                    drawStyledRibbon(in: context, paths: rp, x0: x0, x1: x1, src: theme.modelColor(link.modelId), dst: theme.tokenChannelColor(link.channel), tier: .normal, isSpectrum: true)
+                    drawStyledRibbon(in: context, paths: rp, x0: x0, x1: x1, src: resolvedModelColor(link.modelId), dst: theme.tokenChannelColor(link.channel), tier: .normal, isSpectrum: true)
                 }
                 if let dom {
                     var rp = RibbonPaths()
                     Self.appendLink(dom, size: size, into: &rp, includeStipple: true)
-                    drawStyledRibbon(in: context, paths: rp, x0: x0, x1: x1, src: theme.modelColor(dom.modelId), dst: theme.tokenChannelColor(dom.channel), tier: .dominant, isSpectrum: true)
+                    drawStyledRibbon(in: context, paths: rp, x0: x0, x1: x1, src: resolvedModelColor(dom.modelId), dst: theme.tokenChannelColor(dom.channel), tier: .dominant, isSpectrum: true)
                 }
-                for n in layout.leftNodes { context.fillRect(Self.barRect(x: Self.leftBarX, y0: n.y0, y1: n.y1, height: h), color: theme.modelColor(n.id)) }
+                for n in layout.leftNodes { context.fillRect(Self.barRect(x: Self.leftBarX, y0: n.y0, y1: n.y1, height: h), color: resolvedModelColor(n.id)) }
                 for n in layout.rightNodes { context.fillRect(Self.barRect(x: w - Self.barW, y0: n.y0, y1: n.y1, height: h), color: theme.tokenChannelColor(Self.channelFromNodeId(n.id) ?? .cacheRead)) }
                 return
             }

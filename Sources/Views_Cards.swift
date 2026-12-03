@@ -4,7 +4,7 @@ import AppKit
 // Cost / Tokens overview router, shared Hero & Scope Strip, and Classic telemetry cards.
 
 private struct UsageFocusScope: Equatable, Sendable {
-    let tab: DisplayTab, period: UsagePeriodScope, monthKey: String, visualMode: TelemetryVisualMode, isPanelVisible: Bool
+    let tab: DisplayTab, period: UsagePeriodScope, monthKey: String, visualMode: TelemetryVisualMode, usageFilter: UsageSourceFilter, isPanelVisible: Bool
 }
 
 struct UsageOverviewSection: View {
@@ -20,13 +20,13 @@ struct UsageOverviewSection: View {
     @Environment(\.agyTheme) private var theme
     @Environment(\.telemetryPanelVisible) private var isPanelVisible
     @State private var modelFocus = ChartInspectionState<UsageFocusScope, String>(
-        scope: UsageFocusScope(tab: .cost, period: .month, monthKey: "", visualMode: .instrument, isPanelVisible: false)
+        scope: UsageFocusScope(tab: .cost, period: .month, monthKey: "", visualMode: .instrument, usageFilter: .all, isPanelVisible: false)
     )
 
     private var activeMetric: DisplayTab { metricOverride ?? store.selectedTab }
     private var focusScope: UsageFocusScope {
         UsageFocusScope(tab: activeMetric, period: store.selectedPeriodScope, monthKey: "\(store.viewingYear)-\(store.viewingMonth)",
-                        visualMode: store.visualMode, isPanelVisible: isPanelVisible)
+                        visualMode: store.visualMode, usageFilter: store.dataSources.usageFilter, isPanelVisible: isPanelVisible)
     }
     private var focusedModelId: String? { (isPanelVisible && modelFocus.scope == focusScope) ? modelFocus.target : nil }
     private var focusedModelIdBinding: Binding<String?> {
@@ -62,12 +62,43 @@ struct UsageOverviewSection: View {
     }
 
     var body: some View {
-        Group {
+        VStack(spacing: 0) {
+            if store.dataSources.hasMultipleSources {
+                UsageSourceFilterStrip(
+                    filters: store.dataSources.visibleUsageFilters,
+                    selection: store.dataSources.usageFilter,
+                    onSelect: { store.selectUsageSourceFilter($0) }
+                )
+            }
             switch resolved {
             case .ready(let usage, let bundle, let daily, let scope, let selectable):
-                usageContent(usage: usage, bundle: bundle, daily: daily, scope: scope, selectedScope: selectable ? $store.selectedPeriodScope : nil)
+                if store.dataSources.hasMultipleSources,
+                   let src = store.dataSources.usageFilter.agentSource,
+                   src != .antigravity,
+                   usage.totalTokens == 0 && usage.cost == 0 && (daily?.isEmpty ?? true) {
+                    TelemetryStateBox(
+                        icon: "tray",
+                        tint: theme.inkSecondary,
+                        text: String(format: loc("externalSourceEmptyFmt"), src.displayName, src.homeDirectoryHint),
+                        height: 130
+                    )
+                } else {
+                    usageContent(usage: usage, bundle: bundle, daily: daily, scope: scope, selectedScope: selectable ? $store.selectedPeriodScope : nil)
+                }
             case .loading: TelemetrySkeleton()
-            case .empty: TelemetryStateBox(icon: "tray", tint: theme.inkSecondary, text: loc("noMonthData"), height: 130, invertedRetry: true)
+            case .empty:
+                if store.dataSources.hasMultipleSources,
+                   let src = store.dataSources.usageFilter.agentSource,
+                   src != .antigravity {
+                    TelemetryStateBox(
+                        icon: "tray",
+                        tint: theme.inkSecondary,
+                        text: String(format: loc("externalSourceEmptyFmt"), src.displayName, src.homeDirectoryHint),
+                        height: 130
+                    )
+                } else {
+                    TelemetryStateBox(icon: "tray", tint: theme.inkSecondary, text: loc("noMonthData"), height: 130, invertedRetry: true)
+                }
             case .failed:
                 TelemetryStateBox(icon: "exclamationmark.triangle", tint: theme.signalAmber, text: loc("loadFailed"), height: 130, invertedRetry: true) {
                     store.refresh(force: true)
@@ -80,6 +111,7 @@ struct UsageOverviewSection: View {
 
     @ViewBuilder
     private func usageContent(usage: PeriodUsage, bundle: CurrentMonthBundle?, daily: [DailyUsage]?, scope: UsagePeriodScope, selectedScope: Binding<UsagePeriodScope>?) -> some View {
+        let showSourceBadges = store.dataSources.hasMultipleSources
         if store.visualMode == .instrument && (activeMetric == .cost || activeMetric == .tokens) {
             if activeMetric == .cost {
                 CostInstrumentView(
@@ -92,6 +124,7 @@ struct UsageOverviewSection: View {
                     focusedModelId: focusedModelIdBinding,
                     gitOutcomes: gitOutcomes,
                     drillDownPhase: drillDownPhase,
+                    showSourceBadge: showSourceBadges,
                     onToggleDay: onToggleDay,
                     onToggleWorkspace: onToggleWorkspace,
                     onCollapseDrillDown: onCollapseDrillDown,
@@ -107,6 +140,7 @@ struct UsageOverviewSection: View {
                     month: store.viewingMonth,
                     focusedModelId: focusedModelIdBinding,
                     drillDownPhase: drillDownPhase,
+                    showSourceBadge: showSourceBadges,
                     onToggleDay: onToggleDay,
                     onCollapseDrillDown: onCollapseDrillDown,
                     onOpenReplay: onOpenReplay
@@ -137,6 +171,7 @@ struct UsageOverviewSection: View {
                         CostDrillDownDrawerView(
                             phase: drillDownPhase,
                             isClassic: true,
+                            showSourceBadge: showSourceBadges,
                             onCollapse: onCollapseDrillDown,
                             onOpenReplay: onOpenReplay
                         )
@@ -156,6 +191,7 @@ struct UsageOverviewSection: View {
                         CostDrillDownDrawerView(
                             phase: drillDownPhase,
                             isClassic: true,
+                            showSourceBadge: showSourceBadges,
                             onCollapse: onCollapseDrillDown,
                             onOpenReplay: onOpenReplay
                         )
@@ -172,6 +208,71 @@ struct UsageOverviewSection: View {
                 }
             }
         }
+    }
+}
+
+// MARK: - Multi-Harness Source Filter Strip (26 pt, 0 px when single-source)
+
+struct UsageSourceFilterStrip: View {
+    let filters: [UsageSourceFilter]
+    let selection: UsageSourceFilter
+    let onSelect: (UsageSourceFilter) -> Void
+
+    @Environment(\.agyTheme) private var theme
+    @Environment(\.telemetryStaticRender) private var isStaticRender
+    @Environment(\.telemetryReduceMotion) private var reduceMotion
+    @Environment(\.craftHapticsEnabled) private var hapticsEnabled
+    @Namespace private var filterNS
+    @State private var hovered: UsageSourceFilter?
+
+    var body: some View {
+        let anim: Animation? = isStaticRender ? nil : (reduceMotion ? TelemetryMotion.reduced : TelemetryMotion.popoverTabIndicator)
+        VStack(spacing: 0) {
+            DividedRow(items: filters, dividerOpacity: 0.75) { _, filter in
+                let selected = (filter == selection)
+                let isHovered = (filter == hovered)
+                HStack(spacing: 4) {
+                    if selected {
+                        Rectangle().fill(theme.accent).frame(width: 3.5, height: 3.5)
+                    }
+                    monoText(
+                        filter.pillLabel,
+                        8.5,
+                        weight: selected ? .semibold : .regular,
+                        color: selected ? theme.inkPrimary : (isHovered ? theme.inkPrimary.opacity(0.88) : theme.inkSecondary),
+                        tracking: 0.75
+                    )
+                    .lineLimit(1)
+                }
+                .frame(maxWidth: .infinity)
+                .frame(height: 25)
+                .background(ZStack(alignment: .bottom) {
+                    if selected {
+                        Rectangle().fill(theme.surfaceRaised.opacity(theme.isDark ? 0.42 : 0.65))
+                            .matchedGeometryEffect(id: "usageSrcPlate", in: filterNS)
+                        Rectangle().fill(theme.accent).frame(height: 1.5)
+                            .matchedGeometryEffect(id: "usageSrcRule", in: filterNS)
+                    } else if isHovered {
+                        Rectangle().fill(theme.surfaceRaised.opacity(0.36))
+                    }
+                })
+                .contentShape(Rectangle())
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel(filter.pillLabel)
+                .accessibilityAddTraits(selected ? [.isButton, .isSelected] : .isButton)
+                .pointingCursor("usage-src-filter-\(filter.rawValue)") { inside in
+                    hovered = inside ? filter : (hovered == filter ? nil : hovered)
+                }
+                .onTapGesture {
+                    guard selection != filter else { return }
+                    CraftEngine.shared.perform(.tabDetent, enabled: hapticsEnabled && !isStaticRender)
+                    onSelect(filter)
+                }
+            }
+            .animation(anim, value: selection)
+            HairlineRule(showCrosshairs: false)
+        }
+        .onDisappear { hovered = nil }
     }
 }
 

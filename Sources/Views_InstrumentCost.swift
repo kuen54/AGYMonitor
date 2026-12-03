@@ -50,6 +50,7 @@ struct CostInstrumentView: View {
     @Binding var focusedModelId: String?
     var gitOutcomes: [String: WorkspaceGitOutcome] = [:]
     var drillDownPhase: CostDrillDownPhase = .collapsed
+    var showSourceBadge: Bool = false
     var onToggleDay: ((Int, DailyUsage?) -> Void)? = nil
     var onToggleWorkspace: ((WorkspaceUsage) -> Void)? = nil
     var onCollapseDrillDown: (() -> Void)? = nil
@@ -72,6 +73,7 @@ struct CostInstrumentView: View {
                 if drillDownPhase.activeDay != nil {
                     CostDrillDownDrawerView(
                         phase: drillDownPhase,
+                        showSourceBadge: showSourceBadge,
                         onCollapse: onCollapseDrillDown,
                         onOpenReplay: onOpenReplay
                     )
@@ -91,6 +93,7 @@ struct CostInstrumentView: View {
                 if drillDownPhase.activeWorkspaceName != nil {
                     CostDrillDownDrawerView(
                         phase: drillDownPhase,
+                        showSourceBadge: showSourceBadge,
                         onCollapse: onCollapseDrillDown,
                         onOpenReplay: onOpenReplay
                     )
@@ -176,7 +179,7 @@ struct TopographicSignalPlot: View {
         var totalVals = [Double](repeating: 0, count: totalDays), focusedVals = [Double](repeating: 0, count: totalDays)
         var topCodes = [String?](repeating: nil, count: totalDays), hits = [Int?](repeating: nil, count: totalDays)
         var cliffs = [Int](repeating: 0, count: totalDays)
-        let fidLower = focusedModelId?.lowercased(), targetClass = fidLower.flatMap { ModelClass.parse($0) }
+        let fidLower = focusedModelId?.lowercased(), targetClass = fidLower.flatMap { ExternalModelBucket(rawValue: $0)?.fallbackModelClass ?? ModelClass.parse($0) }
 
         for day in 1...totalDays {
             let idx = day - 1
@@ -287,7 +290,9 @@ struct TopographicSignalPlot: View {
                     }
                 }
             } else if let fid = focusedModelId {
-                monoText("\((ModelClass(rawValue: fid.lowercased()) ?? ModelClass.classify(fid)).shortCode) · ISOLATED", 8, weight: .semibold, color: theme.accent)
+                let code = ExternalModelBucket(rawValue: fid.lowercased())?.shortCode
+                    ?? (ModelClass(rawValue: fid.lowercased()) ?? ModelClass.classify(fid)).shortCode
+                monoText("\(code) · ISOLATED", 8, weight: .semibold, color: theme.accent)
             } else {
                 HStack(spacing: 3) {
                     monoText("\(String(format: loc("avgFmt"), avgText))/D", 8,
@@ -1050,6 +1055,7 @@ private struct WorkspaceOutcomeRow: View {
 struct CostDrillDownDrawerView: View {
     let phase: CostDrillDownPhase
     var isClassic: Bool = false
+    var showSourceBadge: Bool = false
     var onCollapse: (() -> Void)? = nil
     var onOpenReplay: ((String) -> Void)? = nil
 
@@ -1142,7 +1148,7 @@ struct CostDrillDownDrawerView: View {
             let rows = Array(sessions.prefix(CostDrillDownMachine.maxSessions))
             let list = VStack(spacing: 1) {
                 ForEach(rows) { session in
-                    DrillDownSessionRow(session: session, onOpenReplay: onOpenReplay)
+                    DrillDownSessionRow(session: session, showSourceBadge: showSourceBadge, onOpenReplay: onOpenReplay)
                 }
             }
             .padding(.horizontal, 4)
@@ -1162,6 +1168,7 @@ struct CostDrillDownDrawerView: View {
 
 private struct DrillDownSessionRow: View {
     let session: SessionSummaryDigest
+    var showSourceBadge: Bool = false
     var onOpenReplay: ((String) -> Void)? = nil
 
     @Environment(\.localizer) private var loc
@@ -1191,6 +1198,9 @@ private struct DrillDownSessionRow: View {
         let topoCol = topologyColor
 
         HStack(spacing: 4) {
+            if showSourceBadge {
+                AgentSourceMicroBadge(source: session.source, fontSize: 6.4)
+            }
             monoText(session.topology.badgeCode, 6.2, weight: .semibold, color: topoCol, tracking: 0.35)
                 .padding(.horizontal, 3.5)
                 .padding(.vertical, 1.5)
