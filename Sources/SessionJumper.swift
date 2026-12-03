@@ -41,7 +41,7 @@ final class SessionJumper {
 
     private func perform(session: SessionInfo, target: SessionTarget, knownTitle: String?, gen: Int, completion: @escaping (JumpOutcome) -> Void) {
         guard isLatest(gen) else { return }
-        let surface = target.surface ?? session.entrypoint ?? ""
+        let surface = target.surface ?? session.surface ?? session.entrypoint ?? ""
         if surface == "antigravity" || surface == "antigravity-ide" || target.terminal == .antigravity
             || (target.terminal == .unknown && target.appName?.lowercased().contains("antigravity") == true) {
             let isIDE = surface == "antigravity-ide" || target.appName?.lowercased().contains("ide") == true
@@ -50,6 +50,26 @@ final class SessionJumper {
                 bundleIds: [target.bundleId, isIDE ? "com.google.antigravity.ide" : "com.google.antigravity", isIDE ? "com.google.antigravity-ide" : nil].compactMap { $0 },
                 names: isIDE ? ["Antigravity IDE", "Antigravity"] : ["Antigravity", "Antigravity IDE"],
                 appPaths: isIDE ? ["/Applications/Antigravity IDE.app", "/Applications/Antigravity.app"] : ["/Applications/Antigravity.app", "/Applications/Antigravity IDE.app"],
+                bundleId: target.bundleId, appName: target.appName, gen: gen, onSuccess: .focusedPane, completion: completion
+            )
+            return
+        }
+        let bundleLow = (target.bundleId ?? "").lowercased()
+        let appLow = (target.appName ?? "").lowercased()
+        if surface == "codex-app"
+            || bundleLow.hasPrefix("com.openai.chat")
+            || bundleLow.hasPrefix("com.openai.codex")
+            || (target.terminal == .unknown && (appLow == "chatgpt" || appLow == "codex")) {
+            let isCodexApp = bundleLow.hasPrefix("com.openai.codex") || appLow == "codex"
+            activateOrLaunch(
+                pid: target.appPid,
+                bundleIds: [
+                    target.bundleId,
+                    isCodexApp ? "com.openai.codex" : "com.openai.chat",
+                    isCodexApp ? "com.openai.chat" : "com.openai.codex",
+                ].compactMap { $0 },
+                names: isCodexApp ? ["Codex", "ChatGPT"] : ["ChatGPT", "Codex"],
+                appPaths: isCodexApp ? ["/Applications/Codex.app", "/Applications/ChatGPT.app"] : ["/Applications/ChatGPT.app", "/Applications/Codex.app"],
                 bundleId: target.bundleId, appName: target.appName, gen: gen, onSuccess: .focusedPane, completion: completion
             )
             return
