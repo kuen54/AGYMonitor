@@ -80,12 +80,13 @@ public struct ReplaySegment: Equatable, Identifiable, Sendable {
     public let decodeSec: Double
     public let toolName: String?
     public let isError: Bool
+    public let digest: ReplayStepDigest?
     public var durationSec: Double { max(0, endSec - startSec) }
     public init(
         id: String, kind: ReplaySegmentKind, startSec: Double, endSec: Double, stepCount: Int,
         errorCount: Int = 0, estimatedCostUSD: Double = 0, label: String? = nil,
         thinkingTokens: Int = 0, ttftSec: Double = 0, decodeSec: Double = 0,
-        toolName: String? = nil, isError: Bool = false
+        toolName: String? = nil, isError: Bool = false, digest: ReplayStepDigest? = nil
     ) {
         (self.id, self.kind, self.startSec, self.endSec, self.stepCount, self.errorCount, self.estimatedCostUSD, self.label) =
             (id, kind, startSec, endSec, stepCount, errorCount, estimatedCostUSD, label)
@@ -94,6 +95,7 @@ public struct ReplaySegment: Equatable, Identifiable, Sendable {
         self.decodeSec = CoreKit.nonNeg(decodeSec)
         self.toolName = CoreKit.nonEmpty(toolName)
         self.isError = isError
+        self.digest = digest
     }
 }
 
@@ -235,13 +237,20 @@ public struct ReplayRawStep: Equatable, Sendable {
     public let thinkingTokens, responseTokens: Int
     public let ttftSec, decodeSec, toolSec, gateWaitSec: Double
     public let hasErrorDetails: Bool
+    public let editedFiles: [String]
+    public let readFiles: [String]
+    public let commands: [String]
+    public let errorCategory: String?
+    public let gateToolName: String?
     public init(
         stepIndex: Int, timestamp: Double, type: String, status: String, model: String? = nil,
         inputTokens: Int = 0, cacheReadTokens: Int = 0, cacheWriteTokens: Int = 0, outputTokens: Int = 0,
         toolNames: [String] = [], workflowDescriptions: [String] = [], subagentTargets: [String] = [],
         thinkingTokens: Int = 0, responseTokens: Int = 0,
         ttftSec: Double = 0, decodeSec: Double = 0, toolSec: Double = 0, gateWaitSec: Double = 0,
-        hasErrorDetails: Bool = false
+        hasErrorDetails: Bool = false,
+        editedFiles: [String] = [], readFiles: [String] = [], commands: [String] = [],
+        errorCategory: String? = nil, gateToolName: String? = nil
     ) {
         (self.stepIndex, self.timestamp, self.type, self.status, self.model) = (stepIndex, timestamp, type, status, model)
         (self.inputTokens, self.cacheReadTokens, self.cacheWriteTokens, self.outputTokens, self.toolNames, self.workflowDescriptions, self.subagentTargets) =
@@ -253,6 +262,11 @@ public struct ReplayRawStep: Equatable, Sendable {
         self.toolSec = CoreKit.nonNeg(toolSec)
         self.gateWaitSec = CoreKit.nonNeg(gateWaitSec)
         self.hasErrorDetails = hasErrorDetails
+        self.editedFiles = editedFiles
+        self.readFiles = readFiles
+        self.commands = commands
+        self.errorCategory = CoreKit.nonEmpty(errorCategory)
+        self.gateToolName = CoreKit.nonEmpty(gateToolName)
     }
 }
 
@@ -418,13 +432,690 @@ public enum ReplayLogic {
         }
     }
 
-    public static func parseTranscriptSteps(jsonlText: String) -> [ReplayRawStep] {
+    // MARK: - Pure Privacy Sanitizers (Step Digest & Session Title)
+
+    private static let maxSanitizedPathChars = 64
+    private static let maxSanitizedCommandChars = 44
+    private static let maxSanitizedTitleChars = 72
+    private static let maxDigestEditedFiles = 12
+    private static let maxDigestReadFiles = 12
+    private static let maxDigestCommands = 8
+
+    private static let editToolNames: Set<String> = [
+        "edit_file", "write_file", "write_to_file", "replace_file_content", "multi_replace_file_content",
+    ]
+    private static let readToolNames: Set<String> = [
+        "read_file", "view_file", "view_file_outline", "view_code_item",
+        "grep_search", "find_by_name", "list_dir",
+    ]
+    private static let inlineCodeFlags: Set<String> = [
+        "-c", "-e", "-lc", "-cl", "-ec", "-ce", "--eval", "--command",
+    ]
+    private static let secretLongFlags: Set<String> = [
+        "--token", "--password", "--passwd", "--secret", "--api-key", "--apikey",
+        "--auth", "--authorization", "--header", "--cookie", "--bearer",
+        "--access-token", "--refresh-token", "--client-secret", "--user", "--proxy-user",
+    ]
+    private static let secretShortFlags: Set<String> = ["-H", "-u", "-p", "-b", "-U"]
+    private static let secretTokenPrefixes = [
+        "sk-", "ghp_", "gho_", "ghs_", "ghu_", "github_pat_", "AIza", "ya29.",
+        "xoxb-", "xoxp-", "AKIA", "glpat-", "npm_",
+    ]
+    private static let unsafeWorkspaceRoots: Set<String> = [
+        "/", "/Users", "/home", "/private", "/private/var", "/private/var/folders", "/var/folders",
+    ]
+
+    private static func hasControlScalar(_ s: String) -> Bool {
+        s.unicodeScalars.contains { $0.value < 0x20 || $0.value == 0x7F }
+    }
+
+    private static func decodeFileURI(_ raw: String) -> String? {
+        let low = raw.lowercased()
+        guard low.hasPrefix("file://") else { return raw }
+        if low.contains("%00") { return nil }
+        if let url = URL(string: raw), url.isFileURL {
+            if let host = url.host, !host.isEmpty, host.lowercased() != "localhost" { return nil }
+            return url.path
+        }
+        var rest = String(raw.dropFirst(7))
+        if rest.lowercased().hasPrefix("localhost/") {
+            rest = String(rest.dropFirst(9))
+        }
+        guard rest.hasPrefix("/"), let decoded = rest.removingPercentEncoding else { return nil }
+        return decoded
+    }
+
+    private static func collapseSlashes(_ s: String) -> String {
+        guard s.contains("//") else { return s }
+        var out = String()
+        out.reserveCapacity(s.count)
+        var prevSlash = false
+        for ch in s {
+            if ch == "/" {
+                if !prevSlash { out.append(ch) }
+                prevSlash = true
+            } else {
+                out.append(ch)
+                prevSlash = false
+            }
+        }
+        return out
+    }
+
+    private static func normalizeDirPrefix(_ raw: String?, homeNormalized: String?) -> String? {
+        guard let raw else { return nil }
+        let trimmed = raw.trimmingCharacters(in: CharacterSet(charactersIn: " "))
+        guard !trimmed.isEmpty, !hasControlScalar(trimmed),
+              var decoded = decodeFileURI(trimmed), !hasControlScalar(decoded) else { return nil }
+        if let home = homeNormalized, !home.isEmpty {
+            if decoded == "~" { decoded = home }
+            else if decoded.hasPrefix("~/") { decoded = home + String(decoded.dropFirst(1)) }
+        }
+        decoded = collapseSlashes(decoded)
+        while decoded.count > 1 && decoded.hasSuffix("/") { decoded.removeLast() }
+        return decoded.isEmpty ? nil : decoded
+    }
+
+    private static func isBareUserRootComponents(_ comps: [String]) -> Bool {
+        guard !comps.isEmpty else { return true }
+        let c0 = comps[0].lowercased()
+        if (c0 == "users" || c0 == "home") && comps.count <= 2 { return true }
+        if comps.count == 1 && (c0 == "~" || c0 == "." || c0 == "..") { return true }
+        if comps.count == 2 && c0 == "private" && comps[1].lowercased() == "var" { return true }
+        if comps.count <= 3 && c0 == "private" && comps[1].lowercased() == "var" && comps[2].lowercased() == "folders" { return true }
+        return false
+    }
+
+    private static func containsSensitiveComponentSequence(_ comps: [String]) -> Bool {
+        for i in comps.indices {
+            let low = comps[i].lowercased()
+            if (low == "users" || low == "home") && i + 1 < comps.count { return true }
+            if low == "folders" && i >= 1 && comps[i - 1].lowercased() == "var" { return true }
+            if low == "~" || comps[i].hasPrefix("~/") { return true }
+        }
+        return false
+    }
+
+    private static func safeBasename(fromComponents comps: [String], homeUserLower: String?) -> String? {
+        guard !isBareUserRootComponents(comps) else { return nil }
+        for idx in comps.indices.reversed() {
+            let part = comps[idx].trimmingCharacters(in: CharacterSet(charactersIn: " "))
+            if part.isEmpty || part == "." || part == ".." || part == "~" { continue }
+            // Never return the username segment immediately following /Users or /home.
+            if idx >= 1 {
+                let prev = comps[idx - 1].lowercased()
+                if prev == "users" || prev == "home" { return nil }
+            }
+            if let hu = homeUserLower, !hu.isEmpty, part.lowercased() == hu, idx <= 1 { return nil }
+            return part
+        }
+        return nil
+    }
+
+    private static func capString(_ s: String, maxLen: Int) -> String {
+        guard s.count > maxLen, maxLen >= 1 else { return s }
+        return maxLen == 1 ? "…" : String(s.prefix(maxLen - 1)) + "…"
+    }
+
+    public static func resolveWorkspaceDisplayName(_ rawPath: String, homeDir: String) -> String {
+        var p = CoreKit.trim(rawPath)
+        if p.lowercased().hasPrefix("file://"), let decoded = decodeFileURI(p) {
+            p = CoreKit.trim(decoded)
+        }
+        p = collapseSlashes(p)
+        while p.count > 1 && p.hasSuffix("/") { p.removeLast() }
+        if p.isEmpty { return "unknown" }
+        var hs = CoreKit.trim(homeDir)
+        hs = collapseSlashes(hs)
+        while hs.count > 1 && hs.hasSuffix("/") { hs.removeLast() }
+        if p == hs || p == "~" { return "~" }
+        if !hs.isEmpty && p.hasPrefix(hs + "/") {
+            p = "~" + String(p.dropFirst(hs.count))
+        }
+        if let slash = p.lastIndex(of: "/") {
+            let base = CoreKit.trim(String(p[p.index(after: slash)...]))
+            if !base.isEmpty { return base }
+        }
+        return p
+    }
+
+    public static func sanitizeFilePath(_ raw: String, workspacePath: String? = nil, homeDir: String? = nil) -> String? {
+        let trimmed = raw.trimmingCharacters(in: CharacterSet(charactersIn: " "))
+        guard !trimmed.isEmpty, !hasControlScalar(trimmed) else { return nil }
+        if trimmed.contains("://") && !trimmed.lowercased().hasPrefix("file://") { return nil }
+        guard var path = decodeFileURI(trimmed), !path.isEmpty, !hasControlScalar(path) else { return nil }
+
+        let homeNorm = normalizeDirPrefix(homeDir, homeNormalized: nil)
+        let wsNorm = normalizeDirPrefix(workspacePath, homeNormalized: homeNorm)
+        let homeUserLower: String? = homeNorm.flatMap { h in
+            let hc = h.split(separator: "/").map(String.init)
+            guard hc.count >= 2 else { return nil }
+            let c0 = hc[0].lowercased()
+            return (c0 == "users" || c0 == "home") ? hc[1].lowercased() : nil
+        }
+
+        let originallyTilde = (path == "~" || path.hasPrefix("~/"))
+        if let home = homeNorm, originallyTilde {
+            path = path == "~" ? home : (home + String(path.dropFirst(1)))
+        }
+        path = collapseSlashes(path)
+        while path.count > 1 && path.hasSuffix("/") { path.removeLast() }
+        guard !path.isEmpty, path != "/", path != "~", path != ".", path != ".." else { return nil }
+        if let home = homeNorm, path == home { return nil }
+
+        let isAbsolute = path.hasPrefix("/")
+        let rawComps = path.split(separator: "/").map(String.init)
+        guard !rawComps.isEmpty else { return nil }
+        let hasTraversal = rawComps.contains("..")
+
+        // Try clean workspace-relative path first (only when no `..` traversal and safe workspace root).
+        if !hasTraversal, let ws = wsNorm, !unsafeWorkspaceRoots.contains(ws), path.hasPrefix(ws + "/") {
+            let relRaw = String(path.dropFirst(ws.count + 1))
+            let relComps = relRaw.split(separator: "/").map(String.init).filter { !$0.isEmpty && $0 != "." }
+            if !relComps.isEmpty && !relComps.contains("..") && !containsSensitiveComponentSequence(relComps) {
+                let rel = relComps.joined(separator: "/")
+                if !rel.hasPrefix("/") && !rel.hasPrefix("~") {
+                    if rel.count <= maxSanitizedPathChars { return rel }
+                    if let base = relComps.last, !base.isEmpty {
+                        return capString(base, maxLen: maxSanitizedPathChars)
+                    }
+                }
+            }
+        }
+
+        // Clean relative path (no leading `/`, no `~`, no `..`, no sensitive path prefixes).
+        if !isAbsolute && !originallyTilde && !hasTraversal && !containsSensitiveComponentSequence(rawComps) {
+            let cleanComps = rawComps.filter { !$0.isEmpty && $0 != "." }
+            guard !cleanComps.isEmpty else { return nil }
+            let clean = cleanComps.joined(separator: "/")
+            if clean.count <= maxSanitizedPathChars { return clean }
+            if let base = cleanComps.last, !base.isEmpty {
+                return capString(base, maxLen: maxSanitizedPathChars)
+            }
+            return nil
+        }
+
+        // Absolute, tilde, traversal, or sensitive path -> emit safe basename only.
+        guard let base = safeBasename(fromComponents: rawComps, homeUserLower: homeUserLower),
+              !hasControlScalar(base), !base.contains(".."), !base.hasPrefix("~"), !base.hasPrefix("/") else {
+            return nil
+        }
+        return capString(base, maxLen: maxSanitizedPathChars)
+    }
+
+    private enum ShellTok: Equatable {
+        case word(String, startsQuoted: Bool, hasSub: Bool)
+        case sep(String) // "&&", ";", "\n"
+        case hardStop    // "|", "||", ">", ">>", "<", "<<", "`", "$("
+    }
+
+    private static func lexShellHead(_ raw: String) -> [ShellTok] {
+        var tokens: [ShellTok] = []
+        let chars = Array(raw)
+        let n = chars.count
+        var i = 0
+
+        func isSpace(_ c: Character) -> Bool { c == " " || c == "\t" }
+        func isDigitsOnly(_ s: String) -> Bool { !s.isEmpty && s.allSatisfy { $0.isASCII && $0.isNumber } }
+
+        while i < n && tokens.count < 48 {
+            let ch = chars[i]
+            if isSpace(ch) { i += 1; continue }
+            if ch == "\n" || ch == "\r" {
+                tokens.append(.sep("\n"))
+                i += 1
+                continue
+            }
+            if ch == "#" {
+                while i < n && chars[i] != "\n" && chars[i] != "\r" { i += 1 }
+                continue
+            }
+            if ch == ";" { tokens.append(.sep(";")); i += 1; continue }
+            if ch == "&" {
+                if i + 1 < n && chars[i + 1] == "&" { tokens.append(.sep("&&")); i += 2 }
+                else { tokens.append(.hardStop); i += 1 }
+                continue
+            }
+            if ch == "|" {
+                tokens.append(.hardStop)
+                i += (i + 1 < n && chars[i + 1] == "|") ? 2 : 1
+                continue
+            }
+            if ch == ">" || ch == "<" {
+                tokens.append(.hardStop)
+                i += (i + 1 < n && chars[i + 1] == ch) ? 2 : 1
+                continue
+            }
+            if ch == "`" { tokens.append(.hardStop); i += 1; continue }
+            if ch == "$" && i + 1 < n && chars[i + 1] == "(" { tokens.append(.hardStop); i += 2; continue }
+
+            var buf = String()
+            let startsQuoted = (ch == "'" || ch == "\"")
+            var wasQuoted = startsQuoted
+            var hasSub = false
+            while i < n {
+                let c = chars[i]
+                if isSpace(c) || c == "\n" || c == "\r" || c == ";" || c == "|" || c == "&" { break }
+                if c == ">" || c == "<" {
+                    if !wasQuoted && isDigitsOnly(buf) {
+                        buf = ""
+                        tokens.append(.hardStop)
+                        i += (i + 1 < n && chars[i + 1] == c) ? 2 : 1
+                    }
+                    break
+                }
+                if c == "`" { hasSub = true; break }
+                if c == "$" && i + 1 < n && chars[i + 1] == "(" { hasSub = true; break }
+                if c == "'" {
+                    wasQuoted = true
+                    i += 1
+                    while i < n && chars[i] != "'" {
+                        buf.append(chars[i])
+                        i += 1
+                    }
+                    if i < n { i += 1 }
+                } else if c == "\"" {
+                    wasQuoted = true
+                    i += 1
+                    while i < n && chars[i] != "\"" {
+                        let dc = chars[i]
+                        if dc == "\\" && i + 1 < n {
+                            buf.append(chars[i + 1])
+                            i += 2
+                        } else if dc == "`" || (dc == "$" && i + 1 < n && chars[i + 1] == "(") {
+                            hasSub = true
+                            i += (dc == "$") ? 2 : 1
+                        } else {
+                            buf.append(dc)
+                            i += 1
+                        }
+                    }
+                    if i < n { i += 1 }
+                } else if c == "\\" && i + 1 < n {
+                    buf.append(chars[i + 1])
+                    i += 2
+                } else {
+                    buf.append(c)
+                    i += 1
+                }
+            }
+            if !buf.isEmpty || wasQuoted {
+                tokens.append(.word(buf, startsQuoted: startsQuoted, hasSub: hasSub))
+            }
+            if hasSub && i < n && (chars[i] == "`" || chars[i] == "$") {
+                tokens.append(.hardStop)
+                i += (chars[i] == "$") ? 2 : 1
+            }
+        }
+        return tokens
+    }
+
+    private static func isShellAssignment(_ word: String) -> Bool {
+        guard let eq = word.firstIndex(of: "="), eq > word.startIndex else { return false }
+        let name = word[..<eq]
+        guard let first = name.first, first.isASCII && (first.isLetter || first == "_") else { return false }
+        return name.allSatisfy { $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "_") }
+    }
+
+    private static func containsSecretValue(_ tok: String) -> Bool {
+        if tok.contains("=") || tok.contains("://") || tok.contains("`") || tok.contains("$(") || tok.contains("${") { return true }
+        let low = tok.lowercased()
+        if low.contains("bearer") { return true }
+        for pref in secretTokenPrefixes where tok.contains(pref) { return true }
+        if tok.contains("@") && tok.contains(":") { return true }
+        return false
+    }
+
+    private static func sanitizeCommandToken(_ tok: String, isExecutable: Bool) -> String? {
+        let t = tok.trimmingCharacters(in: CharacterSet(charactersIn: " "))
+        guard !t.isEmpty, !hasControlScalar(t), !containsSecretValue(t) else { return nil }
+        if t.contains("/") || t.hasPrefix("~") || t.contains("..") {
+            guard let clean = sanitizeFilePath(t), !clean.contains(" ") else { return nil }
+            return clean
+        }
+        if !isExecutable && t.contains(" ") { return nil }
+        if isExecutable && (t.contains(" ") || t.hasPrefix("-")) { return nil }
+        // Drop long opaque secret-like tokens (>= 32 chars without path/extension separators).
+        if !isExecutable && t.count >= 32 && !t.contains("/") && !t.contains(".") && !t.hasPrefix("--") {
+            return nil
+        }
+        return t
+    }
+
+    public static func sanitizeCommandHead(_ raw: String) -> String? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        if trimmed.unicodeScalars.contains(where: { v in
+            let c = v.value
+            return (c < 0x20 && c != 0x09 && c != 0x0A && c != 0x0D) || c == 0x7F
+        }) { return nil }
+
+        let tokens = lexShellHead(trimmed)
+        guard !tokens.isEmpty else { return nil }
+
+        var idx = 0
+        func skipToNextSep() -> Bool {
+            while idx < tokens.count {
+                if case .sep = tokens[idx] { idx += 1; return true }
+                if case .hardStop = tokens[idx] { return false }
+                idx += 1
+            }
+            return false
+        }
+
+        // Skip leading `cd <dir> &&`, `export K=V &&`, `unset ... &&`, `KEY=VALUE`, and `env K=V`.
+        var guardLoops = 0
+        while idx < tokens.count && guardLoops < 32 {
+            guardLoops += 1
+            switch tokens[idx] {
+            case .sep:
+                idx += 1
+                continue
+            case .hardStop:
+                return nil
+            case .word(let w, let quoted, _):
+                let baseCmd = w.contains("/") ? (w.split(separator: "/").last.map(String.init) ?? w) : w
+                if !quoted && (baseCmd == "cd" || baseCmd == "pushd" || baseCmd == "export" || baseCmd == "unset") {
+                    guard skipToNextSep() else { return nil }
+                    continue
+                }
+                if !quoted && isShellAssignment(w) {
+                    idx += 1
+                    continue
+                }
+                if !quoted && baseCmd == "env" {
+                    idx += 1
+                    while idx < tokens.count {
+                        guard case .word(let ew, let eq, _) = tokens[idx] else { break }
+                        if !eq && (ew == "-u" || ew == "--unset") {
+                            idx += 2
+                            continue
+                        }
+                        if !eq && (ew.hasPrefix("-") || isShellAssignment(ew)) {
+                            idx += 1
+                            continue
+                        }
+                        break
+                    }
+                    continue
+                }
+            }
+            break
+        }
+
+        guard idx < tokens.count, case .word(let execRaw, _, let execHasSub) = tokens[idx], !execHasSub else {
+            return nil
+        }
+        guard let execClean = sanitizeCommandToken(execRaw, isExecutable: true) else { return nil }
+        idx += 1
+
+        var resultParts = [execClean]
+        while idx < tokens.count && resultParts.count < 3 {
+            switch tokens[idx] {
+            case .sep, .hardStop:
+                idx = tokens.count
+            case .word(let w, let quoted, let hasSub):
+                if hasSub {
+                    idx = tokens.count
+                    break
+                }
+                let low = w.lowercased()
+                if !quoted && inlineCodeFlags.contains(low) {
+                    idx = tokens.count
+                    break
+                }
+                // Secret-bearing flags consuming the next argument token.
+                if !quoted && (secretLongFlags.contains(low) || secretShortFlags.contains(w)) {
+                    idx += 2
+                    continue
+                }
+                if !quoted && w.hasPrefix("--") && secretLongFlags.contains(where: { low.hasPrefix($0 + "=") }) {
+                    idx += 1
+                    continue
+                }
+                if !quoted && !w.hasPrefix("--") && w.count > 2 && secretShortFlags.contains(String(w.prefix(2))) {
+                    idx += 1
+                    continue
+                }
+                if containsSecretValue(w) {
+                    idx += 1
+                    continue
+                }
+                if let cleanArg = sanitizeCommandToken(w, isExecutable: false) {
+                    resultParts.append(cleanArg)
+                }
+                idx += 1
+            }
+        }
+
+        let joined = capString(resultParts.joined(separator: " "), maxLen: maxSanitizedCommandChars)
+        let jLow = joined.lowercased()
+        guard !joined.isEmpty, !hasControlScalar(joined),
+              !jLow.contains("/users/"), !jLow.contains("/home/"), !jLow.contains("/private/var/folders/"),
+              !joined.contains("~/"), !containsSecretValue(joined) else {
+            return nil
+        }
+        return joined
+    }
+
+    private static func containsWordToken(_ haystack: String, _ needle: String) -> Bool {
+        let h = Array(haystack.utf8), n = Array(needle.utf8)
+        guard !n.isEmpty, h.count >= n.count else { return false }
+        func isWordByte(_ b: UInt8) -> Bool {
+            (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 45 || b == 95
+        }
+        var i = 0
+        while i <= h.count - n.count {
+            var match = true
+            for j in 0..<n.count where h[i + j] != n[j] { match = false; break }
+            if match {
+                let leftOK = (i == 0) || !isWordByte(h[i - 1])
+                let rightOK = (i + n.count == h.count) || !isWordByte(h[i + n.count])
+                if leftOK && rightOK { return true }
+            }
+            i += 1
+        }
+        return false
+    }
+
+    public static func sanitizeErrorCategory(_ raw: String?) -> String? {
+        guard let trimmed = CoreKit.nonEmpty(raw) else { return nil }
+        let low = trimmed.lowercased()
+
+        if low.contains("rate limit") || low.contains("rate_limit") || low.contains("too many requests")
+            || low.contains("resource_exhausted") || low.contains("quota exceeded") || containsWordToken(low, "429") {
+            return "HTTP 429"
+        }
+        if low.contains("5xx") || low.contains("internal server error") || low.contains("bad gateway")
+            || low.contains("service unavailable") || low.contains("overloaded")
+            || ["500", "501", "502", "503", "504", "507", "508", "520", "521", "522", "523", "524", "525", "526"].contains(where: { containsWordToken(low, $0) }) {
+            return "HTTP 5XX"
+        }
+        if low.contains("4xx") || low.contains("bad request") || low.contains("unprocessable")
+            || low.contains("unauthorized") || low.contains("forbidden")
+            || ["400", "401", "402", "403", "404", "405", "408", "409", "410", "413", "415", "422"].contains(where: { containsWordToken(low, $0) }) {
+            return "HTTP 4XX"
+        }
+        if low.contains("timeout") || low.contains("timed out") || low.contains("timed_out")
+            || low.contains("time out") || low.contains("deadline_exceeded") || low.contains("deadline exceeded")
+            || low.contains("etimedout") {
+            return "TIMEOUT"
+        }
+        if low.contains("permission") || low.contains("eperm") || low.contains("eacces")
+            || low.contains("access denied") || low.contains("not permitted") || low.contains("unauthenticated")
+            || low.contains("denied") {
+            return "PERMISSION"
+        }
+        if low.contains("not found") || low.contains("not_found") || low.contains("enoent")
+            || low.contains("no such file") || low.contains("does not exist") || low.contains("missing file") {
+            return "NOT_FOUND"
+        }
+        if low.contains("exit_error") || low.contains("exit code") || low.contains("exit status")
+            || low.contains("exited with") || low.contains("non-zero") || low.contains("nonzero")
+            || low.contains("command failed") || low.contains("return code") || low.contains("returncode")
+            || low.contains("sigkill") || low.contains("sigterm") || low.contains("sigsegv") {
+            return "EXIT_ERROR"
+        }
+        return "STEP_ERROR"
+    }
+
+    private static func isTitlePathDelimiter(_ ch: Character) -> Bool {
+        if ch.isWhitespace || ch.isNewline { return true }
+        switch ch {
+        case "\"", "'", "`", ")", "]", "}", ",", ";", ">", "<",
+             "，", "。", "）", "】", "、", "：", "；", "「", "」", "《", "》", "！", "？":
+            return true
+        default:
+            return false
+        }
+    }
+
+    public static func sanitizeSessionTitle(_ raw: String, homeDir: String? = nil) -> String {
+        guard !raw.isEmpty else { return "" }
+        var cleaned = String()
+        cleaned.reserveCapacity(min(raw.count, 256))
+        for scalar in raw.unicodeScalars {
+            let v = scalar.value
+            if v == 0x09 || v == 0x0A || v == 0x0D {
+                cleaned.append(" ")
+            } else if v < 0x20 || v == 0x7F {
+                continue
+            } else {
+                cleaned.unicodeScalars.append(scalar)
+            }
+        }
+
+        let homeNorm = normalizeDirPrefix(homeDir, homeNormalized: nil)
+        let prefixes: [String] = {
+            var list = ["file:///users/", "file:///home/", "file:///private/var/folders/",
+                        "/users/", "/home/", "/private/var/folders/", "/var/folders/"]
+            if let h = homeNorm, h.count > 1, !unsafeWorkspaceRoots.contains(h) {
+                let hl = h.lowercased()
+                list.insert("file://" + hl, at: 0)
+                list.insert(hl, at: 1)
+            }
+            return list
+        }()
+
+        func hasASCIIPrefixCaseInsensitive(_ slice: Substring, _ lowerPrefix: String) -> String.Index? {
+            var si = slice.startIndex
+            var pi = lowerPrefix.startIndex
+            while pi < lowerPrefix.endIndex {
+                guard si < slice.endIndex else { return nil }
+                let sc = slice[si], pc = lowerPrefix[pi]
+                if sc != pc && sc.lowercased() != String(pc) { return nil }
+                si = slice.index(after: si)
+                pi = lowerPrefix.index(after: pi)
+            }
+            return si
+        }
+
+        var out = String()
+        out.reserveCapacity(min(cleaned.count, 160))
+        var i = cleaned.startIndex
+        while i < cleaned.endIndex {
+            var match: (pref: String, after: String.Index)?
+            for pref in prefixes {
+                if let after = hasASCIIPrefixCaseInsensitive(cleaned[i...], pref) {
+                    match = (pref, after)
+                    break
+                }
+            }
+            if let (pref, afterPref) = match {
+                // Only match bare home prefix at boundary (`/` or delimiter or end).
+                let boundaryOK = pref.hasSuffix("/") || afterPref == cleaned.endIndex
+                    || cleaned[afterPref] == "/" || isTitlePathDelimiter(cleaned[afterPref])
+                if boundaryOK {
+                    var j = afterPref
+                    while j < cleaned.endIndex && !isTitlePathDelimiter(cleaned[j]) {
+                        j = cleaned.index(after: j)
+                    }
+                    let token = String(cleaned[i..<j])
+                    let decoded = decodeFileURI(token) ?? token
+                    var norm = collapseSlashes(decoded)
+                    while norm.count > 1 && norm.hasSuffix("/") { norm.removeLast() }
+                    let comps = norm.split(separator: "/").map(String.init)
+                    if let h = homeNorm, norm.lowercased() == h.lowercased() {
+                        out.append("~")
+                    } else if isBareUserRootComponents(comps) {
+                        out.append("~")
+                    } else if let base = sanitizeFilePath(token, workspacePath: nil, homeDir: homeNorm) {
+                        out.append(base)
+                    } else {
+                        out.append("~")
+                    }
+                    i = j
+                    continue
+                }
+            }
+            out.append(cleaned[i])
+            i = cleaned.index(after: i)
+        }
+
+        let rawTokens = out.components(separatedBy: .whitespacesAndNewlines).filter { !$0.isEmpty }
+        var safeTokens: [String] = []
+        safeTokens.reserveCapacity(rawTokens.count)
+        var redactNext = false
+        for tok in rawTokens {
+            if redactNext {
+                redactNext = false
+                continue
+            }
+            let lower = tok.lowercased()
+            if lower == "bearer" {
+                redactNext = true
+                continue
+            }
+            let stripped = tok.trimmingCharacters(in: CharacterSet(charactersIn: "\"'(),;[]{}<>"))
+            if stripped.hasPrefix("sk-") || stripped.hasPrefix("ghp_") || stripped.hasPrefix("gho_")
+                || stripped.hasPrefix("AIza") || stripped.hasPrefix("ya29.")
+                || lower.hasPrefix("password=") || lower.hasPrefix("token=") || lower.hasPrefix("api_key=") {
+                continue
+            }
+            safeTokens.append(tok)
+        }
+        let collapsed = safeTokens.joined(separator: " ")
+        return capString(collapsed, maxLen: maxSanitizedTitleChars)
+    }
+
+    private static func appendUnique(_ value: String?, to array: inout [String], seen: inout Set<String>, limit: Int) {
+        guard let v = value, !v.isEmpty, array.count < limit, seen.insert(v).inserted else { return }
+        array.append(v)
+    }
+
+    private static func preferErrorCategory(_ current: String?, _ incoming: String?) -> String? {
+        guard let inc = CoreKit.nonEmpty(incoming) else { return current }
+        guard let cur = CoreKit.nonEmpty(current) else { return inc }
+        if cur == "STEP_ERROR" && inc != "STEP_ERROR" { return inc }
+        return cur
+    }
+
+    private static func extractTranscriptErrorHint(from obj: [String: Any]) -> String? {
+        if let code = obj["status_code"] as? Int, (400...599).contains(code) { return "HTTP \(code)" }
+        if let s = CoreKit.nonEmptyStr(obj, "error_category", "error_code", "error_message", "error") { return s }
+        if let errDict = CoreKit.dict(obj, "error") {
+            if let code = errDict["code"] as? Int, (400...599).contains(code) { return "HTTP \(code)" }
+            if let code = errDict["status_code"] as? Int, (400...599).contains(code) { return "HTTP \(code)" }
+            if let s = CoreKit.nonEmptyStr(errDict, "status", "code", "type", "category", "message", "error") { return s }
+        }
+        return CoreKit.nonEmptyStr(obj, "message", "content")
+    }
+
+    public static func parseTranscriptSteps(
+        jsonlText: String,
+        workspacePath: String? = nil,
+        homeDir: String? = nil
+    ) -> [ReplayRawStep] {
         var (steps, fallbackIdx) = ([ReplayRawStep](), 0)
         forEachJSONLLine(jsonlText) { obj in
             guard let ts = AppDate.parseISO8601(CoreKit.str(obj, "created_at", "timestamp"))?.timeIntervalSince1970, ts > 0 else { return }
             let stepIndex = (obj["step_index"] as? Int) ?? fallbackIdx
             fallbackIdx += 1
+            let stepType = CoreKit.nonEmpty(obj["type"] as? String)?.uppercased() ?? "UNKNOWN"
+            let stepStatus = CoreKit.nonEmpty(obj["status"] as? String)?.uppercased() ?? "UNKNOWN"
             var (tools, wfDescs, subTargets) = ([String](), [String](), [String]())
+            var (edited, read, cmds) = ([String](), [String](), [String]())
+            var (seenEdited, seenRead, seenCmds) = (Set<String>(), Set<String>(), Set<String>())
             for call in (obj["tool_calls"] as? [[String: Any]]) ?? [] {
                 guard let raw = CoreKit.str(call, "name", "tool_name") else { continue }
                 let trimmed = CoreKit.trim(raw)
@@ -437,17 +1128,34 @@ public enum ReplayLogic {
                         let t = CoreKit.nonEmptyStr(args, "Role", "role", "TypeName", "type_name", "Name", "name", "AgentName", "agent_name", "Recipient", "recipient", "Target", "target", "ConversationId", "conversation_id") {
                     subTargets.append(t)
                 }
+                if editToolNames.contains(name),
+                   let p = CoreKit.nonEmptyStr(args, "Path", "path", "TargetFile", "target_file", "AbsolutePath", "absolute_path", "DirectoryPath", "directory_path", "SearchPath", "search_path", "FilePath", "file_path") {
+                    appendUnique(sanitizeFilePath(p, workspacePath: workspacePath, homeDir: homeDir), to: &edited, seen: &seenEdited, limit: maxDigestEditedFiles)
+                } else if readToolNames.contains(name),
+                          let p = CoreKit.nonEmptyStr(args, "Path", "path", "TargetFile", "target_file", "AbsolutePath", "absolute_path", "DirectoryPath", "directory_path", "SearchPath", "search_path", "FilePath", "file_path") {
+                    appendUnique(sanitizeFilePath(p, workspacePath: workspacePath, homeDir: homeDir), to: &read, seen: &seenRead, limit: maxDigestReadFiles)
+                } else if name == "run_command",
+                          let cmd = CoreKit.nonEmptyStr(args, "CommandLine", "command_line", "command", "cmd") {
+                    appendUnique(sanitizeCommandHead(cmd), to: &cmds, seen: &seenCmds, limit: maxDigestCommands)
+                }
             }
+            let errCat: String? = (stepType == "ERROR_MESSAGE" || stepType == "ERROR" || stepStatus == "ERROR")
+                ? (sanitizeErrorCategory(extractTranscriptErrorHint(from: obj)) ?? "STEP_ERROR")
+                : nil
+            let gateTool: String? = (stepStatus == "WAITING")
+                ? normalizeToolName(CoreKit.nonEmptyStr(obj, "waiting_tool_name", "waiting_tool", "tool_name") ?? tools.last)
+                : nil
             steps.append(ReplayRawStep(
                 stepIndex: stepIndex, timestamp: ts,
-                type: CoreKit.nonEmpty(obj["type"] as? String)?.uppercased() ?? "UNKNOWN",
-                status: CoreKit.nonEmpty(obj["status"] as? String)?.uppercased() ?? "UNKNOWN",
+                type: stepType, status: stepStatus,
                 model: CoreKit.nonEmpty(obj["model"] as? String),
                 inputTokens: max(0, obj["input_tokens"] as? Int ?? 0),
                 cacheReadTokens: max(0, (obj["cache_read_tokens"] as? Int) ?? (obj["cache_read"] as? Int) ?? 0),
                 cacheWriteTokens: max(0, (obj["cache_write_tokens"] as? Int) ?? (obj["cache_write"] as? Int) ?? 0),
                 outputTokens: max(0, obj["output_tokens"] as? Int ?? 0),
-                toolNames: tools, workflowDescriptions: wfDescs, subagentTargets: subTargets
+                toolNames: tools, workflowDescriptions: wfDescs, subagentTargets: subTargets,
+                editedFiles: edited, readFiles: read, commands: cmds,
+                errorCategory: errCat, gateToolName: gateTool
             ))
         }
         return sortSteps(steps)
@@ -1033,6 +1741,8 @@ public enum ReplayLogic {
             let (think, resp) = effectiveThinkingAndResponse(from: usage)
             let effectiveOut = max(usage?.outputTokens ?? 0, think + resp)
             let isSwarmWait = step.toolName == "swarm_wait"
+            let gateTool: String? = (step.status == 9 || step.gateWaitSec > 0) ? step.toolName : nil
+            let errCat: String? = (step.stepType == 17 || step.status == 7 || step.hasErrorDetails) ? "STEP_ERROR" : nil
             out.append(ReplayRawStep(
                 stepIndex: step.index,
                 timestamp: ts,
@@ -1050,7 +1760,9 @@ public enum ReplayLogic {
                 decodeSec: dec,
                 toolSec: isSwarmWait ? 0 : step.toolActiveSec,
                 gateWaitSec: step.gateWaitSec,
-                hasErrorDetails: step.hasErrorDetails
+                hasErrorDetails: step.hasErrorDetails,
+                errorCategory: errCat,
+                gateToolName: gateTool
             ))
         }
         return sortSteps(out)
@@ -1084,6 +1796,9 @@ public enum ReplayLogic {
             let status = (sq.status == "ERROR" || sq.hasErrorDetails) ? "ERROR" : j.status
             let outTok = j.outputTokens > 0 ? j.outputTokens : sq.outputTokens
             let respTok = sq.responseTokens > 0 ? sq.responseTokens : max(0, outTok - sq.thinkingTokens)
+            let hasErr = j.hasErrorDetails || sq.hasErrorDetails
+            let mergedErrCat = preferErrorCategory(j.errorCategory, sq.errorCategory)
+                ?? ((type == "ERROR_MESSAGE" || status == "ERROR" || hasErr) ? "STEP_ERROR" : nil)
             merged.append(ReplayRawStep(
                 stepIndex: j.stepIndex,
                 timestamp: j.timestamp > 0 ? j.timestamp : sq.timestamp,
@@ -1103,7 +1818,12 @@ public enum ReplayLogic {
                 decodeSec: sq.decodeSec > 0 ? sq.decodeSec : j.decodeSec,
                 toolSec: sq.toolSec > 0 ? sq.toolSec : j.toolSec,
                 gateWaitSec: sq.gateWaitSec > 0 ? sq.gateWaitSec : j.gateWaitSec,
-                hasErrorDetails: j.hasErrorDetails || sq.hasErrorDetails
+                hasErrorDetails: hasErr,
+                editedFiles: j.editedFiles,
+                readFiles: j.readFiles,
+                commands: j.commands,
+                errorCategory: mergedErrCat,
+                gateToolName: j.gateToolName ?? sq.gateToolName
             ))
         }
 
@@ -1163,6 +1883,8 @@ public enum ReplayLogic {
             var toolCnt: [String: Int] = [:]
             var errorCount = 0
             var isError = false
+            var errorCategory: String?
+            var gateToolName: String?
         }
         var acc = Array(repeating: SegAccum(), count: track.segments.count)
 
@@ -1190,12 +1912,35 @@ public enum ReplayLogic {
             if isErrorStep(s) {
                 acc[idx].errorCount += 1
                 acc[idx].isError = true
+                acc[idx].errorCategory = preferErrorCategory(acc[idx].errorCategory, s.errorCategory ?? "STEP_ERROR")
+            }
+            if acc[idx].gateToolName == nil, let g = s.gateToolName {
+                acc[idx].gateToolName = g
             }
         }
 
         let enrichedSegments: [ReplaySegment] = track.segments.indices.map { i in
             let seg = track.segments[i], a = acc[i]
             let domTool = pickDominantTool(durationByName: a.toolDur, countByName: a.toolCnt) ?? seg.toolName
+            let mergedErr = seg.isError || a.isError || seg.errorCount > 0
+            let mergedDigest: ReplayStepDigest? = {
+                let ex = seg.digest
+                var counts: [String: Int] = [:]
+                for tc in ex?.toolCounts ?? [] { counts[tc.name] = tc.count }
+                for (k, v) in a.toolCnt { counts[k] = max(counts[k] ?? 0, v) }
+                let sortedCounts = sortedToolCallCounts(counts)
+                let errCat = preferErrorCategory(ex?.errorCategory, a.errorCategory) ?? (mergedErr ? "STEP_ERROR" : nil)
+                let gate = ex?.gateToolName ?? a.gateToolName
+                let candidate = ReplayStepDigest(
+                    editedFiles: ex?.editedFiles ?? [],
+                    readFiles: ex?.readFiles ?? [],
+                    commands: ex?.commands ?? [],
+                    toolCounts: sortedCounts,
+                    errorCategory: errCat,
+                    gateToolName: gate
+                )
+                return candidate.isEmpty ? nil : candidate
+            }()
             return ReplaySegment(
                 id: seg.id, kind: seg.kind, startSec: seg.startSec, endSec: seg.endSec,
                 stepCount: seg.stepCount, errorCount: max(seg.errorCount, a.errorCount),
@@ -1204,7 +1949,8 @@ public enum ReplayLogic {
                 ttftSec: max(seg.ttftSec, a.ttftSec),
                 decodeSec: max(seg.decodeSec, a.decodeSec),
                 toolName: domTool,
-                isError: seg.isError || a.isError || seg.errorCount > 0
+                isError: mergedErr,
+                digest: mergedDigest
             )
         }
         return ReplayTrack(
@@ -1581,6 +2327,14 @@ public enum ReplayLogic {
             var decodeSec: Double = 0
             var toolDur: [String: Double] = [:]
             var toolCnt: [String: Int] = [:]
+            var editedFiles: [String] = []
+            var seenEdited: Set<String> = []
+            var readFiles: [String] = []
+            var seenRead: Set<String> = []
+            var commands: [String] = []
+            var seenCommands: Set<String> = []
+            var errorCategory: String?
+            var gateToolName: String?
         }
         func addStepTelemetry(_ s: ReplayRawStep, to d: inout Draft) {
             d.thinkingTokens += s.thinkingTokens
@@ -1589,6 +2343,23 @@ public enum ReplayLogic {
             for tn in s.toolNames where tn != "swarm_wait" {
                 d.toolDur[tn, default: 0] += s.toolSec
                 d.toolCnt[tn, default: 0] += 1
+            }
+            for f in s.editedFiles {
+                appendUnique(f, to: &d.editedFiles, seen: &d.seenEdited, limit: maxDigestEditedFiles)
+            }
+            for f in s.readFiles {
+                appendUnique(f, to: &d.readFiles, seen: &d.seenRead, limit: maxDigestReadFiles)
+            }
+            for c in s.commands {
+                appendUnique(c, to: &d.commands, seen: &d.seenCommands, limit: maxDigestCommands)
+            }
+            if let ec = s.errorCategory {
+                d.errorCategory = preferErrorCategory(d.errorCategory, ec)
+            } else if isErrorStep(s) {
+                d.errorCategory = preferErrorCategory(d.errorCategory, "STEP_ERROR")
+            }
+            if d.gateToolName == nil, let gt = s.gateToolName {
+                d.gateToolName = gt
             }
         }
 
@@ -1606,7 +2377,12 @@ public enum ReplayLogic {
                 if curr.type.uppercased() == "USER_INPUT" && prev.type.uppercased() != "USER_INPUT" && gap >= humanWaitMinSec && gap <= humanWaitMaxSec {
                     flush()
                     let (ws, we) = (warp.map(prev.timestamp), warp.map(curr.timestamp))
-                    if we > ws { drafts.append(Draft(kind: .humanWait, startSec: ws, endSec: we, stepCount: 0, errorCount: 0, cost: 0, label: "Human Wait")) }
+                    if we > ws {
+                        drafts.append(Draft(
+                            kind: .humanWait, startSec: ws, endSec: we, stepCount: 0, errorCount: 0, cost: 0,
+                            label: "Human Wait", gateToolName: prev.gateToolName
+                        ))
+                    }
                 } else if gap > trackBurstSplitGapSec { flush() }
             }
             if let ci = retryAt[i] {
@@ -1647,11 +2423,21 @@ public enum ReplayLogic {
             }
             if d.kind == .retryLoop { (retryCount, retryWaste) = (retryCount + d.errorCount, retryWaste + d.cost) }
             let domTool = pickDominantTool(durationByName: d.toolDur, countByName: d.toolCnt)
+            let errCat = d.errorCategory ?? (d.errorCount > 0 ? "STEP_ERROR" : nil)
+            let rawDigest = ReplayStepDigest(
+                editedFiles: d.editedFiles,
+                readFiles: d.readFiles,
+                commands: d.commands,
+                toolCounts: sortedToolCallCounts(d.toolCnt),
+                errorCategory: errCat,
+                gateToolName: d.gateToolName
+            )
             return ReplaySegment(
                 id: "\(id)::seg-\(idx)", kind: d.kind, startSec: d.startSec, endSec: end,
                 stepCount: d.stepCount, errorCount: d.errorCount, estimatedCostUSD: d.cost, label: d.label,
                 thinkingTokens: d.thinkingTokens, ttftSec: d.ttftSec, decodeSec: d.decodeSec,
-                toolName: domTool, isError: d.errorCount > 0
+                toolName: domTool, isError: d.errorCount > 0,
+                digest: rawDigest.isEmpty ? nil : rawDigest
             )
         }
 
@@ -1952,6 +2738,13 @@ public enum ReplayLogic {
         return ReplayPlayheadSnapshot(progress: clamped, currentSec: curSec, trackStates: states, activeBeams: activeBeams, activeFault: fault, sweepAngleDeg: normalizeDegrees(sweepPhaseDeg ?? clamped * 720.0))
     }
 
+    private static func sortedToolCallCounts(_ counts: [String: Int]) -> [ReplayToolCallCount] {
+        counts.compactMap { k, v -> ReplayToolCallCount? in
+            let name = CoreKit.trim(k)
+            return (!name.isEmpty && v > 0) ? ReplayToolCallCount(name: name, count: v) : nil
+        }.sorted { $0.count != $1.count ? $0.count > $1.count : $0.name < $1.name }
+    }
+
     private static func segmentPriority(_ kind: ReplaySegmentKind) -> Int {
         switch kind {
         case .retryLoop: 4
@@ -1959,6 +2752,57 @@ public enum ReplayLogic {
         case .work: 2
         case .humanWait: 1
         }
+    }
+
+    private static func inspectionSegmentPriority(_ kind: ReplaySegmentKind) -> Int {
+        switch kind {
+        case .retryLoop: 4
+        case .humanWait: 3
+        case .verify: 2
+        case .work: 1
+        }
+    }
+
+    private static func bestOverlappingSegment(in track: ReplayTrack, at sec: Double) -> ReplaySegment? {
+        guard sec.isFinite else { return nil }
+        var best: ReplaySegment?
+        var bestPrio = -1
+        for seg in track.segments where sec >= seg.startSec && sec <= seg.endSec {
+            let p = inspectionSegmentPriority(seg.kind)
+            if p > bestPrio || (p == bestPrio && best.map({ seg.durationSec < $0.durationSec }) == true) {
+                bestPrio = p
+                best = seg
+            }
+        }
+        return best
+    }
+
+    public static func inspectedSegment(
+        in timeline: ReplayTimeline,
+        currentSec: Double,
+        hoveredTrackId: String?,
+        hoveredSec: Double?
+    ) -> (track: ReplayTrack, segment: ReplaySegment)? {
+        if let hid = hoveredTrackId, let track = timeline.tracks.first(where: { $0.id == hid }) {
+            if let hSec = hoveredSec, hSec.isFinite {
+                return bestOverlappingSegment(in: track, at: hSec).map { (track, $0) }
+            }
+            if currentSec.isFinite, let seg = bestOverlappingSegment(in: track, at: currentSec) {
+                return (track, seg)
+            }
+        }
+        guard currentSec.isFinite else { return nil }
+        var chosen: (track: ReplayTrack, segment: ReplaySegment)?
+        var chosenPrio = -1
+        for track in timeline.tracks {
+            guard let seg = bestOverlappingSegment(in: track, at: currentSec) else { continue }
+            let p = inspectionSegmentPriority(seg.kind)
+            if p > chosenPrio {
+                chosenPrio = p
+                chosen = (track, seg)
+            }
+        }
+        return chosen
     }
 
     public static func formatClock(_ seconds: Double) -> String {

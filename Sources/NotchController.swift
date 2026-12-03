@@ -191,7 +191,10 @@ final class NotchController: NSObject {
         }
         inst.vm.onTapWing = { [weak self] in self?.handleTapWing(sessionId: $0) }
         inst.vm.onRequestClose = { [weak self, weak inst] in if let i = inst { self?.dispatch(i, event: .explicitClose) } }
-        panel.onCancelOperation = { [weak self, weak inst] in if let i = inst { self?.dispatch(i, event: .escapePressed) } }
+        panel.onCancelOperation = { [weak self, weak inst] in
+            guard let self = self, let i = inst else { return }
+            if !self.store.dismissActiveDrillDownIfNeeded() { self.dispatch(i, event: .escapePressed) }
+        }
         inst.vm.onGeometryChanged = { [weak self, weak inst] in
             guard let self = self, let i = inst else { return }
             self.syncCompactFrameIfNeeded(for: i)

@@ -41,6 +41,7 @@ struct TelemetryStepper: View {
 struct PanelHeightKey: Hashable, Sendable {
     let tab: DisplayTab, visualMode: TelemetryVisualMode, timeRange: TimeRange?, isCurrentMonth: Bool, periodScope: UsagePeriodScope?
     let contentPhase: Int, sessionDeckMode: SessionDeckMode, sessionFilter: SessionStatusFilter, sessionBucket: Int, replayBucket: Int, monthWeekRows: Int
+    let hasDrillDown: Bool
 
     static func isReplayTransientLoading(_ s: ReplayStoreState) -> Bool {
         s.timelinePhase.isLoading || (s.indexPhase.isLoading && s.missions.isEmpty && s.timelinePhase.timeline == nil)
@@ -53,7 +54,7 @@ struct PanelHeightKey: Hashable, Sendable {
     }
 
     static func replayContentPhase(for s: ReplayStoreState) -> Int { (isReplayTransientLoading(s) || s.activeReplay != nil) ? 0 : 1 }
-    var shouldPersistToMemory: Bool { contentPhase == 0 && !(tab == .session && sessionDeckMode == .live && sessionFilter != .all) }
+    var shouldPersistToMemory: Bool { contentPhase == 0 && !hasDrillDown && !(tab == .session && sessionDeckMode == .live && sessionFilter != .all) }
 
     static func make(
         store: UsageStore, tabOverride: DisplayTab? = nil, timeRangeOverride: TimeRange? = nil,
@@ -89,7 +90,8 @@ struct PanelHeightKey: Hashable, Sendable {
             sessionFilter: isLive ? (sessionFilterOverride ?? .all) : .all,
             sessionBucket: isLive ? (liveSessionBucketOverride ?? min(store.sessionStore.sessions.count, 6)) : 0,
             replayBucket: isBB ? (replayBucketOverride ?? replayBucket(for: store.sessionStore.replayState)) : 0,
-            monthWeekRows: (tab == .time && range == .month) ? TimeLogic.weeksOfMonth(year: store.viewingYear, month: store.viewingMonth).count : 0
+            monthWeekRows: (tab == .time && range == .month) ? TimeLogic.weeksOfMonth(year: store.viewingYear, month: store.viewingMonth).count : 0,
+            hasDrillDown: (tab == .cost || tab == .tokens) && store.costDrillDown.isExpanded
         )
     }
 }
@@ -339,7 +341,17 @@ struct PopoverView: View {
                         if tabTransition.activeId == .session && sessionDeckMode == .live { applyPanelHeightSwitch(to: heightKey(sessionFilter: f)) }
                     }
                 case .subscription: SubscriptionView(store: store)
-                case .cost, .tokens, .time: UsageOverviewSection(store: store, metricOverride: tab)
+                case .cost, .tokens, .time:
+                    UsageOverviewSection(
+                        store: store,
+                        metricOverride: tab,
+                        gitOutcomes: store.workspaceGitOutcomes,
+                        drillDownPhase: store.costDrillDown.phase,
+                        onToggleDay: { store.toggleDayDrillDown(day: $0, daily: $1) },
+                        onToggleWorkspace: { store.toggleWorkspaceDrillDown($0) },
+                        onCollapseDrillDown: { store.collapseDrillDown() },
+                        onOpenReplay: { store.openDrillDownReplay(sessionId: $0) }
+                    )
                 }
             }
             .background(GeometryReader { Color.clear.preference(key: ContentHeightsKey.self, value: [key: $0.size.height]) })
@@ -444,7 +456,9 @@ struct PopoverView: View {
                 onClose?()
                 SpecimenWindowController.shared.present(store: store)
             }.keyboardShortcut("e", modifiers: .command)
-            Button("") { onClose?() }.keyboardShortcut(.escape, modifiers: [])
+            Button("") {
+                if !store.dismissActiveDrillDownIfNeeded() { onClose?() }
+            }.keyboardShortcut(.escape, modifiers: [])
         }
         .frame(width: 0, height: 0).opacity(0).allowsHitTesting(false)
     }

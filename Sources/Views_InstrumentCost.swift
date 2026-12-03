@@ -2,7 +2,14 @@ import SwiftUI
 import AppKit
 
 // Cost Tab Instrument & Shared Cost/Tokens Specimen Primitives:
-// - InstrumentUsageShell, TopographicSignalPlot, BoreholeModelSection
+// - InstrumentUsageShell, TopographicSignalPlot, BoreholeModelSection, TopWorkspacesSection, CostDrillDownDrawerView
+
+func resolveEffectiveWorkspaces(usage: PeriodUsage, scope: UsagePeriodScope, daily: [DailyUsage]?) -> [WorkspaceUsage] {
+    if !usage.workspaces.isEmpty { return usage.workspaces }
+    guard scope == .today else { return [] }
+    let todayKey = AppDate.dayKey(Date())
+    return daily?.first(where: { $0.dateString == todayKey })?.workspaces ?? []
+}
 
 struct InstrumentUsageShell<Content: View>: View {
     let metric: DisplayTab
@@ -41,15 +48,54 @@ struct CostInstrumentView: View {
     let year: Int
     let month: Int
     @Binding var focusedModelId: String?
+    var gitOutcomes: [String: WorkspaceGitOutcome] = [:]
+    var drillDownPhase: CostDrillDownPhase = .collapsed
+    var onToggleDay: ((Int, DailyUsage?) -> Void)? = nil
+    var onToggleWorkspace: ((WorkspaceUsage) -> Void)? = nil
+    var onCollapseDrillDown: (() -> Void)? = nil
+    var onOpenReplay: ((String) -> Void)? = nil
 
     var body: some View {
-        InstrumentUsageShell(metric: .cost, usage: usage, bundle: bundle, dailyOverride: dailyOverride, selectedScope: selectedScope, year: year, month: month) { daily, _ in
+        InstrumentUsageShell(metric: .cost, usage: usage, bundle: bundle, dailyOverride: dailyOverride, selectedScope: selectedScope, year: year, month: month) { daily, activeScope in
+            let effectiveWorkspaces = resolveEffectiveWorkspaces(usage: usage, scope: activeScope, daily: daily)
             if let daily, !daily.isEmpty {
                 HairlineRule(showCrosshairs: true)
-                TopographicSignalPlot(kind: .costRelief, data: daily, year: year, month: month, focusedModelId: focusedModelId)
+                TopographicSignalPlot(
+                    kind: .costRelief,
+                    data: daily,
+                    year: year,
+                    month: month,
+                    focusedModelId: focusedModelId,
+                    selectedDay: drillDownPhase.activeDay,
+                    onSelectDay: onToggleDay
+                )
+                if drillDownPhase.activeDay != nil {
+                    CostDrillDownDrawerView(
+                        phase: drillDownPhase,
+                        onCollapse: onCollapseDrillDown,
+                        onOpenReplay: onOpenReplay
+                    )
+                }
             }
             HairlineRule(showCrosshairs: true)
             BoreholeModelSection(usage: usage, focusedModelId: $focusedModelId)
+            if !effectiveWorkspaces.isEmpty {
+                HairlineRule(showCrosshairs: true)
+                TopWorkspacesSection(
+                    workspaces: effectiveWorkspaces,
+                    totalCost: usage.cost,
+                    gitOutcomes: gitOutcomes,
+                    selectedWorkspaceName: drillDownPhase.activeWorkspaceName,
+                    onSelectWorkspace: onToggleWorkspace
+                )
+                if drillDownPhase.activeWorkspaceName != nil {
+                    CostDrillDownDrawerView(
+                        phase: drillDownPhase,
+                        onCollapse: onCollapseDrillDown,
+                        onOpenReplay: onOpenReplay
+                    )
+                }
+            }
         }
     }
 }
@@ -59,7 +105,7 @@ struct CostInstrumentView: View {
 enum SignalPlotKind: Hashable {
     case costRelief, tokenSpectrogram
     var isCost: Bool { self == .costRelief }
-    var plotHeight: CGFloat { isCost ? 158 : 118 }
+    var plotHeight: CGFloat { isCost ? 140 : 118 }
     var topPad: CGFloat { isCost ? 22 : 20 }
     var layerCount: Int { isCost ? 8 : 5 }
     var samplesPerDay: Int { isCost ? 8 : 6 }
@@ -87,30 +133,46 @@ struct TopographicSignalPlot: View {
     let year: Int
     let month: Int
     var focusedModelId: String? = nil
+    var selectedDay: Int? = nil
+    var onSelectDay: ((Int, DailyUsage?) -> Void)? = nil
 
     @Environment(\.localizer) private var loc
     @Environment(\.agyTheme) private var theme
     @Environment(\.telemetryPanelVisible) private var isPanelVisible
+    @Environment(\.telemetryStaticRender) private var isStaticRender
     @Environment(\.craftHapticsEnabled) private var hapticsEnabled
     @State private var inspection = ChartInspectionState<String, Int>(scope: "")
 
     private var inspectionScope: String { "\(year)-\(month)-\(kind.isCost ? 0 : 1)" }
+    private var cursorToken: String { kind.isCost ? "signalPlot-cost" : "signalPlot-tokens" }
     private var hoveredDay: Int? { inspection.scope == inspectionScope ? inspection.target : nil }
 
     private let daysInMonth: Int, dailyKey: [Int], activeValues: [Double], dayTopCode: [String?], dayCacheHit: [Int?], dayCacheCliffs: [Int]
+    private let dayLookup: [Int: DailyUsage]
     private let maxValue: Double, avgValue: Double, ridge: TopographicRidgeResult, focusedRidge: TopographicRidgeResult?
     private let labelDays: [Int], todayDay: Int?
 
-    init(kind: SignalPlotKind, data: [DailyUsage], year: Int, month: Int, focusedModelId: String? = nil) {
+    init(
+        kind: SignalPlotKind,
+        data: [DailyUsage],
+        year: Int,
+        month: Int,
+        focusedModelId: String? = nil,
+        selectedDay: Int? = nil,
+        onSelectDay: ((Int, DailyUsage?) -> Void)? = nil
+    ) {
         self.kind = kind
         self.data = data
         self.year = year
         self.month = month
         self.focusedModelId = focusedModelId
+        self.selectedDay = selectedDay
+        self.onSelectDay = onSelectDay
 
         let totalDays = AppDate.daysInMonth(year: year, month: month) ?? 30
         self.daysInMonth = totalDays
         let lookup = Dictionary(data.map { ($0.day, $0) }, uniquingKeysWith: { _, l in l }), scale: Double = kind.isCost ? 1000.0 : 1.0
+        self.dayLookup = lookup
         var totalVals = [Double](repeating: 0, count: totalDays), focusedVals = [Double](repeating: 0, count: totalDays)
         var topCodes = [String?](repeating: nil, count: totalDays), hits = [Int?](repeating: nil, count: totalDays)
         var cliffs = [Int](repeating: 0, count: totalDays)
@@ -171,18 +233,28 @@ struct TopographicSignalPlot: View {
                     Color.clear.contentShape(Rectangle())
                         .onContinuousHover(coordinateSpace: .local) { phase in
                             if case .active(let pt) = phase {
+                                PointingCursorCoordinator.shared.setPointing(onSelectDay != nil, token: cursorToken)
                                 let nextDay = InstrumentMath.nearestDay(normalizedX: Double(pt.x) / max(1.0, Double(geo.size.width)), daysInMonth: max(1, daysInMonth))
                                 inspection.syncScope(inspectionScope)
                                 if inspection.target != nextDay {
                                     inspection.setTarget(nextDay)
                                     let idx = nextDay - 1, activeRidge = focusedRidge ?? ridge
                                     let isPeak = activeRidge.peakValue > 0 && activeRidge.peakIndex == idx
-                                    if kind.isCost { CraftEngine.shared.perform(isPeak ? .costRidgePeak : .costRidgeDay, enabled: hapticsEnabled) }
+                                    if kind.isCost { CraftEngine.shared.perform(isPeak ? .costRidgePeak : .costRidgeDay, enabled: hapticsEnabled && !isStaticRender) }
                                     else if idx >= 0 && idx < activeValues.count && activeValues[idx] > 0 {
-                                        CraftEngine.shared.perform(isPeak ? .tokenMatrixPeak : .tokenMatrixCell, enabled: hapticsEnabled)
+                                        CraftEngine.shared.perform(isPeak ? .tokenMatrixPeak : .tokenMatrixCell, enabled: hapticsEnabled && !isStaticRender)
                                     }
                                 }
-                            } else if inspection.target != nil { inspection.reset() }
+                            } else {
+                                PointingCursorCoordinator.shared.setPointing(false, token: cursorToken)
+                                if inspection.target != nil { inspection.reset() }
+                            }
+                        }
+                        .onTapGesture(coordinateSpace: .local) { pt in
+                            guard let onSelectDay else { return }
+                            let day = InstrumentMath.nearestDay(normalizedX: Double(pt.x) / max(1.0, Double(geo.size.width)), daysInMonth: max(1, daysInMonth))
+                            CraftEngine.shared.perform(.chronometerPin, enabled: hapticsEnabled && !isStaticRender)
+                            onSelectDay(day, dayLookup[day])
                         }
                 }
             }
@@ -190,20 +262,26 @@ struct TopographicSignalPlot: View {
             CalibratedDayAxis(daysInMonth: daysInMonth, labelDays: labelDays, todayDay: todayDay)
         }
         .padding(.horizontal, 14).padding(.top, 11).padding(.bottom, 9)
-        .syncInspection($inspection, scope: inspectionScope, panelVisible: isPanelVisible)
+        .syncInspection($inspection, scope: inspectionScope, panelVisible: isPanelVisible, cursorToken: cursorToken)
+        .onChange(of: onSelectDay != nil) { enabled in
+            if !enabled { PointingCursorCoordinator.shared.setPointing(false, token: cursorToken) }
+        }
     }
 
     private var headerRow: some View {
         let avgText = kind.isCost ? formatCost(avgValue) : formatTokensShort(safeRoundedInt(avgValue, min: 0)).uppercased()
         let maxText = kind.isCost ? formatCost(maxValue) : formatTokensShort(safeRoundedInt(maxValue, min: 0)).uppercased()
+        let inspectedDay = hoveredDay ?? selectedDay
+        let isPinnedOnly = (hoveredDay == nil && selectedDay != nil)
         return PlateHeaderRow(index: kind.isCost ? "01.1" : "02.2",
                               title: "\(loc(kind.isCost ? "topoRidgeTitle" : "densityMatrixTitle")) // \(String(format: "%04d.%02d", year, month))") {
-            if let day = hoveredDay, day >= 1, day <= daysInMonth {
+            if let day = inspectedDay, day >= 1, day <= daysInMonth {
                 let idx = day - 1, val = activeValues[idx]
                 let formatted = kind.isCost ? formatCostTabular(val) : formatTokensShort(safeRoundedInt(val, min: 0)).uppercased()
                 let suffix = (!kind.isCost ? dayCacheHit[idx].map { " · HIT \($0)%" } : nil) ?? dayTopCode[idx].map { " · \($0)" } ?? ""
+                let prefix = isPinnedOnly ? "◆ " : ""
                 HStack(spacing: 3) {
-                    monoText(String(format: "D%02d · %@%@", day, formatted, suffix), 8, weight: .semibold, color: theme.accent, tabular: true).lineLimit(1)
+                    monoText(String(format: "%@D%02d · %@%@", prefix, day, formatted, suffix), 8, weight: .semibold, color: theme.accent, tabular: true).lineLimit(1)
                     if !kind.isCost && dayCacheCliffs[idx] > 0 {
                         monoText("· CLIFF \(dayCacheCliffs[idx])", 8, weight: .semibold, color: theme.signalAmber, tabular: true).lineLimit(1)
                     }
@@ -218,6 +296,7 @@ struct TopographicSignalPlot: View {
                 }
             }
         }
+        .help(onSelectDay != nil ? loc("drillDownClickHint") : "")
     }
 
     private var staticPlotCanvas: some View {
@@ -435,14 +514,14 @@ struct TopographicSignalPlot: View {
             let topPad = kind.topPad, baseY = size.height - 1, usableH = max(20, baseY - topPad), count = max(1, daysInMonth)
             let outerPoints = ridge.layers.first?.points ?? []
             func toPt(_ p: Point2D) -> CGPoint { CGPoint(x: plotMinX + CGFloat(p.x) * plotW, y: baseY - CGFloat(p.y) * usableH) }
-            func drawHUD(l1: String, l2: String, l2Col: Color, right: Bool, refX: CGFloat, refY: CGFloat, gap: CGFloat) {
+            func drawHUD(l1: String, l2: String, l2Col: Color, right: Bool, refX: CGFloat, refY: CGFloat, gap: CGFloat, withBackdrop: Bool = false) {
                 let r1 = context.resolve(monoText(l1, 8, weight: .semibold, color: theme.accent)), r2 = context.resolve(monoText(l2, 6.8, color: l2Col))
                 let s1 = r1.measure(in: size), s2 = r2.measure(in: size), w = max(s1.width, s2.width)
-                let pad: CGFloat = kind.isCost ? 2 : 5, minX = plotMinX + pad, maxX = plotMaxX - pad
+                let pad: CGFloat = (kind.isCost && !withBackdrop) ? 2 : 5, minX = plotMinX + pad, maxX = plotMaxX - pad
                 let rightLimit = max(minX, maxX - w)
                 let leftLimit = min(maxX, minX + w)
                 let tagX = right ? min(rightLimit, max(minX, refX + gap)) : max(leftLimit, min(maxX, refX - gap))
-                if !kind.isCost {
+                if !kind.isCost || withBackdrop {
                     let mw = w + 6
                     let rawMX = right ? (tagX - 3) : (tagX - mw + 3)
                     let maxMX = max(plotMinX + 2, plotMaxX - 2 - mw)
@@ -454,17 +533,40 @@ struct TopographicSignalPlot: View {
                 context.draw(r2, at: CGPoint(x: tagX, y: refY + 8.8), anchor: anc)
             }
 
-            if let day = hoveredDay, day >= 1, day <= count {
-                let idx = day - 1, val = idx < activeValues.count ? activeValues[idx] : 0
-                let anchor: Point2D
+            func anchorFor(day: Int) -> Point2D {
+                let idx = day - 1
                 if !kind.isCost, let fRidge = focusedRidge, idx < fRidge.dayAnchors.count {
                     let fa = fRidge.dayAnchors[idx]
-                    anchor = Point2D(x: fa.x, y: fa.y * (maxValue > 0 ? min(1.0, fRidge.maxValue / maxValue) : 0))
-                } else if idx < ridge.dayAnchors.count { anchor = ridge.dayAnchors[idx] }
-                else {
-                    let nx = InstrumentMath.normalizedDayX(day: day, daysInMonth: count)
-                    anchor = Point2D(x: nx, y: sampleRidgeCrestNormY(outerPoints: outerPoints, at: nx))
+                    return Point2D(x: fa.x, y: fa.y * (maxValue > 0 ? min(1.0, fRidge.maxValue / maxValue) : 0))
+                } else if idx < ridge.dayAnchors.count { return ridge.dayAnchors[idx] }
+                let nx = InstrumentMath.normalizedDayX(day: day, daysInMonth: count)
+                return Point2D(x: nx, y: sampleRidgeCrestNormY(outerPoints: outerPoints, at: nx))
+            }
+            func diamondPath(at center: CGPoint, radius r: CGFloat) -> Path {
+                var p = Path()
+                p.move(to: CGPoint(x: center.x, y: center.y - r))
+                p.addLine(to: CGPoint(x: center.x + r, y: center.y))
+                p.addLine(to: CGPoint(x: center.x, y: center.y + r))
+                p.addLine(to: CGPoint(x: center.x - r, y: center.y))
+                p.closeSubpath()
+                return p
+            }
+
+            if let sel = selectedDay, sel >= 1, sel <= count {
+                let sAnchor = anchorFor(day: sel), sPt = toPt(sAnchor), isActiveOnly = (hoveredDay == nil)
+                let lineAlpha: Double = isActiveOnly ? 0.68 : 0.34
+                context.strokeLine(CGPoint(x: sPt.x, y: 0), CGPoint(x: sPt.x, y: sPt.y), color: theme.accent.opacity(lineAlpha * 0.55), lineWidth: 0.75, dash: [2, 2.5])
+                context.strokeLine(sPt, CGPoint(x: sPt.x, y: baseY), color: theme.accent.opacity(lineAlpha), lineWidth: isActiveOnly ? 1.15 : 0.85)
+                if hoveredDay != sel {
+                    if theme.isDark && isActiveOnly { context.fillCircle(at: sPt, radius: 7.5, color: theme.accent.opacity(0.18)) }
+                    context.fill(diamondPath(at: sPt, radius: isActiveOnly ? 3.8 : 2.9), with: .color(theme.accent.opacity(isActiveOnly ? 0.96 : 0.65)))
+                    context.fill(diamondPath(at: CGPoint(x: sPt.x, y: baseY), radius: 2.1), with: .color(theme.accent.opacity(isActiveOnly ? 0.9 : 0.55)))
                 }
+            }
+
+            if let day = hoveredDay, day >= 1, day <= count {
+                let idx = day - 1, val = idx < activeValues.count ? activeValues[idx] : 0
+                let anchor = anchorFor(day: day)
                 let pt = toPt(anchor)
                 context.strokeLine(CGPoint(x: pt.x, y: 0), CGPoint(x: pt.x, y: baseY), color: theme.accent.opacity(0.55), lineWidth: 0.75)
                 if kind.isCost || val > 0 {
@@ -476,6 +578,13 @@ struct TopographicSignalPlot: View {
                 let l1 = String(format: "D%02d  %@", day, kind.isCost ? formatCostTabular(val) : formatTokensShort(safeRoundedInt(val, min: 0)).uppercased())
                 let l2 = (!kind.isCost ? dayCacheHit[idx].map { String(format: "HIT %d%%  Y%.2f", $0, anchor.y) } : nil) ?? String(format: "X%.2f  Y%.2f", anchor.x, anchor.y)
                 drawHUD(l1: l1, l2: l2, l2Col: theme.inkSecondary, right: anchor.x < 0.62, refX: pt.x, refY: max(11, min(baseY - 18, pt.y - 7)), gap: 11)
+            } else if let sel = selectedDay, sel >= 1, sel <= count {
+                let idx = sel - 1, val = idx < activeValues.count ? activeValues[idx] : 0
+                let anchor = anchorFor(day: sel), pt = toPt(anchor)
+                let valStr = kind.isCost ? formatCostTabular(val) : formatTokensShort(safeRoundedInt(val, min: 0)).uppercased()
+                let l1 = String(format: "◆ D%02d  %@", sel, valStr)
+                let l2 = (!kind.isCost ? dayCacheHit[idx].map { String(format: "HIT %d%%  PIN", $0) } : nil) ?? String(format: "X%.2f  Y%.2f", anchor.x, anchor.y)
+                drawHUD(l1: l1, l2: l2, l2Col: theme.inkMuted, right: anchor.x < 0.62, refX: pt.x, refY: max(11, min(baseY - 18, pt.y - 7)), gap: 10, withBackdrop: true)
             } else if focusedModelId == nil, let pIdx = ridge.peakIndex, pIdx < ridge.dayAnchors.count, (kind.isCost || ridge.peakValue > 0) {
                 let a = ridge.dayAnchors[pIdx], pt = toPt(a), r: CGFloat = kind.isCost ? 6.5 : 6.0
                 if theme.isDark { context.fillCircle(at: pt, radius: 8, color: theme.accent.opacity(0.18)) }
@@ -751,4 +860,395 @@ struct BoreholeModelSection: View {
             }
         }
     }
+}
+
+// MARK: - Plate 01.3 — Top Workspaces & Read-Only Git Outcomes (ImageRenderer-safe, ZERO SwiftUI Buttons)
+
+struct TopWorkspacesSection: View {
+    let workspaces: [WorkspaceUsage]
+    let totalCost: Double
+    var gitOutcomes: [String: WorkspaceGitOutcome] = [:]
+    var selectedWorkspaceName: String? = nil
+    var isClassic: Bool = false
+    var onSelectWorkspace: ((WorkspaceUsage) -> Void)? = nil
+
+    @Environment(\.localizer) private var loc
+    @Environment(\.agyTheme) private var theme
+
+    var body: some View {
+        let topRows = Array(workspaces.prefix(CostDrillDownMachine.maxSessions))
+        if !topRows.isEmpty {
+            let maxCost = topRows.map { CoreKit.nonNeg($0.cost) }.max() ?? 0
+            let denom = totalCost > 0 ? totalCost : topRows.reduce(0.0) { $0 + CoreKit.nonNeg($1.cost) }
+            let selectedRow = selectedWorkspaceName.flatMap { name in topRows.first(where: { $0.name == name }) }
+
+            VStack(alignment: .leading, spacing: 5) {
+                headerRow(count: topRows.count, selected: selectedRow, denom: denom)
+                VStack(spacing: 1.5) {
+                    ForEach(Array(topRows.enumerated()), id: \.element.id) { idx, ws in
+                        WorkspaceOutcomeRow(
+                            index: idx,
+                            workspace: ws,
+                            fraction: maxCost > 0 ? min(1, max(0, CoreKit.nonNeg(ws.cost) / maxCost)) : 0,
+                            outcome: gitOutcomes[ws.name],
+                            isSelected: selectedWorkspaceName == ws.name,
+                            isInteractive: onSelectWorkspace != nil,
+                            onSelect: { onSelectWorkspace?(ws) }
+                        )
+                    }
+                }
+            }
+            .padding(.horizontal, isClassic ? 12 : 14)
+            .padding(.top, 8)
+            .padding(.bottom, 8)
+        }
+    }
+
+    @ViewBuilder
+    private func headerRow(count: Int, selected: WorkspaceUsage?, denom: Double) -> some View {
+        let trailingView = Group {
+            if let sel = selected {
+                let pct = denom > 0 ? (CoreKit.nonNeg(sel.cost) / denom) * 100.0 : 0
+                monoText(String(format: "◆ %.1f%%", pct), 8, weight: .semibold, color: theme.accent, tabular: true)
+            } else {
+                monoText(String(format: "%02d", count), 8, weight: .medium, color: theme.accentSecondary.opacity(theme.isDark ? 0.88 : 0.82), tabular: true)
+            }
+        }
+        Group {
+            if isClassic {
+                HStack(spacing: 4) {
+                    monoText(loc("topWorkspacesTitle").uppercased(), 9, weight: .semibold, color: theme.inkSecondary, tracking: 0.5).lineLimit(1)
+                    Spacer(minLength: 4)
+                    trailingView
+                }
+            } else {
+                PlateHeaderRow(index: "01.3", title: loc("topWorkspacesTitle")) { trailingView }
+            }
+        }
+        .help(onSelectWorkspace != nil ? loc("drillDownClickHint") : "")
+    }
+}
+
+private struct WorkspaceOutcomeRow: View {
+    let index: Int
+    let workspace: WorkspaceUsage
+    let fraction: Double
+    let outcome: WorkspaceGitOutcome?
+    let isSelected: Bool
+    let isInteractive: Bool
+    let onSelect: () -> Void
+
+    @Environment(\.localizer) private var loc
+    @Environment(\.agyTheme) private var theme
+    @Environment(\.telemetryStaticRender) private var isStaticRender
+    @Environment(\.craftHapticsEnabled) private var hapticsEnabled
+    @State private var hovering = false
+
+    private var tooltipText: String {
+        let tokStr = formatTokensShort(max(0, workspace.tokens)).uppercased()
+        var base = String(format: loc("workspaceSessionsTokensFmt"), max(0, workspace.sessions), tokStr)
+        if loc.language == .en && workspace.sessions == 1 {
+            base = base.replacingOccurrences(of: "1 sessions", with: "1 session")
+        }
+        guard let outcome else { return base }
+        switch outcome.status {
+        case .gitRepo:
+            if outcome.commitCount > 0 {
+                let avg = GitOutcomeLogic.averageCostPerCommit(cost: workspace.cost, commitCount: outcome.commitCount)
+                let avgStr = formatCostTabular(avg ?? 0)
+                var summary = String(format: loc("gitTooltipSummaryFmt"), outcome.commitCount, outcome.insertions, outcome.deletions, avgStr)
+                if loc.language == .en && outcome.commitCount == 1 {
+                    summary = summary.replacingOccurrences(of: "1 commits", with: "1 commit")
+                }
+                return "\(summary)\n\(base)"
+            }
+            var lines = [loc("gitTooltipZeroFmt")]
+            if outcome.hasUncommittedChanges { lines.append(loc("gitDirtyWorkingTreeNote")) }
+            lines.append(base)
+            return lines.joined(separator: "\n")
+        case .missingDirectory:
+            return "\(base)\n\(loc("gitDirRemovedNote"))"
+        case .nonGitDirectory:
+            return base
+        }
+    }
+
+    var body: some View {
+        let isEmph = isSelected || hovering
+        ZStack(alignment: .bottomLeading) {
+            HStack(spacing: 4) {
+                monoText(String(format: "%02d", index + 1), 7, color: isSelected ? theme.accent : theme.inkMuted.opacity(0.85), tabular: true)
+                    .frame(width: 13, alignment: .leading)
+                if isInteractive || isSelected {
+                    monoText(isSelected ? "▾" : "▸", 7.5, weight: isSelected ? .semibold : .regular,
+                             color: isSelected ? theme.accent : theme.inkMuted.opacity(hovering ? 0.92 : 0.58))
+                        .frame(width: 8, alignment: .center)
+                }
+                Text(workspace.name)
+                    .font(.system(size: 9.5, weight: isSelected ? .semibold : .regular))
+                    .foregroundColor(isEmph ? theme.inkPrimary : theme.inkSecondary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                Spacer(minLength: 6)
+                rightMetrics
+            }
+            .padding(.horizontal, 4)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
+
+            GeometryReader { geo in
+                ZStack(alignment: .leading) {
+                    Rectangle().fill(theme.hairline.opacity(0.32))
+                    Rectangle()
+                        .fill(isSelected ? theme.accent.opacity(0.82)
+                              : (hovering ? theme.accent.opacity(0.48) : theme.accentSecondary.opacity(theme.isDark ? 0.30 : 0.24)))
+                        .frame(width: max(fraction > 0 ? 2 : 0, geo.size.width * CGFloat(fraction)))
+                }
+            }
+            .frame(height: 1.0)
+            .allowsHitTesting(false)
+        }
+        .frame(height: 18.5)
+        .background(
+            isSelected ? theme.accent.opacity(theme.isDark ? 0.14 : 0.08)
+                : (hovering && isInteractive ? theme.surfaceRaised.opacity(theme.isDark ? 0.48 : 0.72) : Color.clear)
+        )
+        .overlay(alignment: .leading) {
+            if isSelected { Rectangle().fill(theme.accent).frame(width: 1.5) }
+        }
+        .contentShape(Rectangle())
+        .pointingCursor("top-workspace-\(workspace.name)", enabled: isInteractive) { hovering = $0 }
+        .onTapGesture {
+            guard isInteractive else { return }
+            CraftEngine.shared.perform(.chronometerPin, enabled: hapticsEnabled && !isStaticRender)
+            onSelect()
+        }
+        .help(tooltipText)
+    }
+
+    private var rightMetrics: some View {
+        HStack(spacing: 3.5) {
+            monoText(formatCostTabular(workspace.cost), 9.2, weight: isSelected ? .semibold : .medium,
+                     color: isSelected ? theme.accent : theme.inkPrimary, tabular: true)
+            if let outcome, outcome.status == .gitRepo {
+                monoText("·", 8, color: theme.inkMuted.opacity(0.55))
+                if outcome.commitCount > 0 {
+                    monoText(String(format: loc("gitCommitsShortFmt"), outcome.commitCount), 7.8, weight: .medium,
+                             color: theme.inkSecondary, tabular: true)
+                    monoText(GitOutcomeLogic.formatCompactLineDelta(insertions: outcome.insertions, deletions: outcome.deletions),
+                             7.6, color: theme.accentSecondary.opacity(theme.isDark ? 0.92 : 0.86), tabular: true)
+                } else {
+                    monoText(loc("gitZeroCommits"), 7.6, color: theme.inkMuted, tabular: true)
+                }
+            }
+        }
+        .fixedSize()
+    }
+}
+
+// MARK: - Inline Top 5 Sessions Drill-Down Drawer (ImageRenderer-safe, ZERO SwiftUI Buttons)
+
+struct CostDrillDownDrawerView: View {
+    let phase: CostDrillDownPhase
+    var isClassic: Bool = false
+    var onCollapse: (() -> Void)? = nil
+    var onOpenReplay: ((String) -> Void)? = nil
+
+    @Environment(\.localizer) private var loc
+    @Environment(\.agyTheme) private var theme
+    @Environment(\.telemetryStaticRender) private var isStaticRender
+    @Environment(\.craftHapticsEnabled) private var hapticsEnabled
+    @State private var closeHovered = false
+
+    var body: some View {
+        if let target = phase.activeTarget {
+            VStack(alignment: .leading, spacing: 0) {
+                drawerHeader(target: target)
+                Rectangle().fill(theme.hairline.opacity(0.70)).frame(height: 0.75)
+                drawerBody
+            }
+            .background(theme.surfaceRaised.opacity(theme.isDark ? 0.52 : 0.72))
+            .overlay(Rectangle().stroke(theme.hairline.opacity(0.85), lineWidth: 0.75))
+            .overlay(alignment: .leading) {
+                Rectangle().fill(theme.accent).frame(width: 1.5)
+            }
+            .padding(.horizontal, isClassic ? 12 : 14)
+            .padding(.bottom, 8)
+        }
+    }
+
+    private func drawerHeader(target: CostDrillDownTarget) -> some View {
+        let badge: String = {
+            switch target {
+            case .day(let dateString, let day, _):
+                return String(format: "D%02d · %@", day, dateString)
+            case .workspace(let name, _):
+                return name.uppercased()
+            }
+        }()
+        return HStack(spacing: 5) {
+            monoText(badge, 7.5, weight: .semibold, color: theme.accent, tracking: 0.4, tabular: true)
+                .lineLimit(1)
+                .truncationMode(.tail)
+            monoText("//", 7.2, color: theme.inkMuted.opacity(0.6))
+            monoText(loc("drillDownTopSessionsTag").uppercased(), 7.2, weight: .medium, color: theme.inkMuted, tracking: 0.5)
+                .lineLimit(1)
+                .fixedSize()
+            Spacer(minLength: 4)
+            monoText("✕", 8.2, weight: .medium, color: closeHovered ? theme.accent : theme.inkMuted)
+                .frame(width: 18, height: 16)
+                .background(closeHovered && onCollapse != nil ? theme.accent.opacity(theme.isDark ? 0.14 : 0.08) : Color.clear)
+                .contentShape(Rectangle())
+                .pointingCursor(phase.activeDay != nil ? "drilldown-close-day" : "drilldown-close-ws", enabled: onCollapse != nil) { closeHovered = $0 }
+                .onTapGesture {
+                    guard let onCollapse else { return }
+                    CraftEngine.shared.perform(.chronometerUnpin, enabled: hapticsEnabled && !isStaticRender)
+                    onCollapse()
+                }
+                .help(loc("drillDownCloseHelp"))
+        }
+        .padding(.leading, 8)
+        .padding(.trailing, 4)
+        .frame(height: 18.5)
+    }
+
+    @ViewBuilder
+    private var drawerBody: some View {
+        switch phase {
+        case .collapsed:
+            EmptyView()
+        case .loading:
+            monoText(loc("drillDownLoading"), 7.8, color: theme.inkMuted, tracking: 0.4)
+                .lineLimit(1)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 7)
+        case .prunedArchiveOnly:
+            Text(loc("drillDownPrunedNotice"))
+                .font(.system(size: 8.6))
+                .foregroundColor(theme.inkMuted)
+                .lineLimit(2)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 7)
+        case .empty:
+            Text(phase.activeWorkspaceName != nil ? loc("noData") : loc("drillDownEmptyDay"))
+                .font(.system(size: 8.6))
+                .foregroundColor(theme.inkMuted)
+                .lineLimit(2)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 7)
+        case .loaded(_, let sessions):
+            let rows = Array(sessions.prefix(CostDrillDownMachine.maxSessions))
+            let list = VStack(spacing: 1) {
+                ForEach(rows) { session in
+                    DrillDownSessionRow(session: session, onOpenReplay: onOpenReplay)
+                }
+            }
+            .padding(.horizontal, 4)
+            .padding(.vertical, 3)
+
+            if rows.count > 4 && !isStaticRender {
+                ScrollView(.vertical, showsIndicators: true) {
+                    list
+                }
+                .frame(maxHeight: 108)
+            } else {
+                list
+            }
+        }
+    }
+}
+
+private struct DrillDownSessionRow: View {
+    let session: SessionSummaryDigest
+    var onOpenReplay: ((String) -> Void)? = nil
+
+    @Environment(\.localizer) private var loc
+    @Environment(\.agyTheme) private var theme
+    @Environment(\.telemetryStaticRender) private var isStaticRender
+    @Environment(\.craftHapticsEnabled) private var hapticsEnabled
+    @State private var hovering = false
+
+    private var topologyColor: Color {
+        switch session.topology {
+        case .swarm: return theme.accent
+        case .dynamicWorkflow: return theme.isDark ? Color(rgb: 0x75A8E6) : Color(rgb: 0x3D6BA8)
+        case .subagentTree: return theme.isMultiColorSpectrum ? theme.accentQuaternary : theme.accentSecondary
+        case .battle: return theme.signalAmber
+        case .solo: return theme.inkSecondary
+        }
+    }
+
+    private var rowTooltip: String {
+        let tokStr = formatTokensShort(max(0, session.totalTokens)).uppercased()
+        let base = "\(session.title) · \(tokStr) TOK"
+        return session.isPlayable ? "\(base)\n\(loc("drillDownReplayHelp"))" : base
+    }
+
+    var body: some View {
+        let canReplay = session.isPlayable && onOpenReplay != nil
+        let topoCol = topologyColor
+
+        HStack(spacing: 4) {
+            monoText(session.topology.badgeCode, 6.2, weight: .semibold, color: topoCol, tracking: 0.35)
+                .padding(.horizontal, 3.5)
+                .padding(.vertical, 1.5)
+                .background(topoCol.opacity(theme.isDark ? 0.14 : 0.09))
+                .overlay(Rectangle().stroke(topoCol.opacity(0.50), lineWidth: 0.6))
+                .fixedSize()
+
+            Text(session.title)
+                .font(.system(size: 8.8, weight: hovering && canReplay ? .medium : .regular))
+                .foregroundColor(hovering && canReplay ? theme.inkPrimary : theme.inkSecondary)
+                .lineLimit(1)
+                .truncationMode(.tail)
+
+            Spacer(minLength: 3)
+
+            monoText(session.dominantModel.shortCode, 7.2, weight: .medium,
+                     color: theme.isMultiColorSpectrum ? theme.modelColor(session.dominantModel) : theme.inkMuted)
+                .fixedSize()
+
+            monoText(formatDrillDownDuration(session.durationSec), 7.2, color: theme.inkMuted, tabular: true)
+                .fixedSize()
+
+            monoText(formatCostTabular(session.costUSD), 8.2, weight: .medium,
+                     color: hovering && canReplay ? theme.accent : theme.inkPrimary, tabular: true)
+                .frame(minWidth: 42, alignment: .trailing)
+                .fixedSize()
+
+            if session.isPlayable {
+                monoText(loc("drillDownReplayBtn"), 6.4, weight: .semibold,
+                         color: hovering && canReplay ? theme.invertedInk : theme.accent, tracking: 0.25)
+                    .padding(.horizontal, 4)
+                    .padding(.vertical, 1.5)
+                    .background(hovering && canReplay ? theme.accent : theme.accent.opacity(theme.isDark ? 0.14 : 0.08))
+                    .overlay(Rectangle().stroke(theme.accent.opacity(0.58), lineWidth: 0.65))
+                    .fixedSize()
+                    .help(loc("drillDownReplayHelp"))
+            }
+        }
+        .padding(.horizontal, 4)
+        .frame(height: 20.5)
+        .background(hovering && canReplay ? theme.accent.opacity(theme.isDark ? 0.12 : 0.06) : Color.clear)
+        .contentShape(Rectangle())
+        .pointingCursor("drilldown-session-\(session.id)", enabled: canReplay) { hovering = $0 }
+        .onTapGesture {
+            guard canReplay else { return }
+            CraftEngine.shared.perform(.chronometerPin, enabled: hapticsEnabled && !isStaticRender)
+            onOpenReplay?(session.id)
+        }
+        .help(rowTooltip)
+    }
+}
+
+private func formatDrillDownDuration(_ sec: Double) -> String {
+    guard sec.isFinite, sec > 0 else { return "0s" }
+    let t = max(0, Int(sec.rounded()))
+    if t < 60 { return "\(t)s" }
+    let h = t / 3600
+    let m = (t % 3600) / 60
+    if h > 0 { return m > 0 ? "\(h)h \(m)m" : "\(h)h" }
+    return "\(m)m"
 }

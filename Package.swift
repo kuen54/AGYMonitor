@@ -26,6 +26,7 @@ let package = Package(
                 "AppDelegate.swift",
                 "CraftEngine.swift",
                 "Formatters.swift",
+                "GitOutcomeService.swift",
                 "GlobalHotKey.swift",
                 "Localization.swift",
                 "Models.swift",
@@ -83,6 +84,7 @@ let package = Package(
                 "Core_Instruments.swift",
                 "Core_LiveTelemetry.swift",
                 "Core_CraftState.swift",
+                "Core_GitOutcome.swift",
                 "Core_Replay.swift",
             ]
         ),

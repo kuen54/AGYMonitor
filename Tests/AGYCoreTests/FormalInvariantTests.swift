@@ -3693,6 +3693,297 @@ struct FormalStateMachineProofTests {
         #expect(report.violations.isEmpty, Comment(rawValue: report.violationSummary))
         #expect(report.unrecoverableStates == 0)
     }
+
+    // -------------------------------------------------------------------------
+    // Domain 12: CostDrillDownMachine (v2.3.0 inline Top 5 sessions drawer)
+    // -------------------------------------------------------------------------
+    @Test("Domain 12 — CostDrillDownMachine exhaustive BFS proves single-target exclusivity, stale-gen rejection, archive fallback & session cap")
+    func proveCostDrillDownMachine() {
+        let scopeCost = CostDrillDownScope(tabRawValue: "cost", periodRawValue: "month", monthKey: "2026-12")
+        let scopeTokens = CostDrillDownScope(tabRawValue: "tokens", periodRawValue: "month", monthKey: "2026-12")
+
+        func makeDigest(_ i: Int, playable: Bool = true) -> SessionSummaryDigest {
+            SessionSummaryDigest(
+                id: "s\(i)",
+                title: "Session \(i)",
+                workspaceLabel: "AGYMonitor",
+                topology: .swarm,
+                dominantModel: .carbon,
+                durationSec: Double(i * 60),
+                costUSD: Double(10 - i),
+                totalTokens: i * 1000,
+                startedAt: 1_700_000_000 + Double(i),
+                isPlayable: playable,
+                isLive: false
+            )
+        }
+
+        let oneSession = [makeDigest(1, playable: true)]
+        let sevenSessions = (1...7).map { makeDigest($0, playable: $0 % 2 == 1) }
+
+        let dayPaid = CostDrillDownTarget.day(dateString: "2026-12-14", day: 14, expectedCostUSD: 12.50)
+        let dayPaidDiffCost = CostDrillDownTarget.day(dateString: " 2026-12-14 ", day: 14, expectedCostUSD: 99.00)
+        let dayZero = CostDrillDownTarget.day(dateString: "2026-12-01", day: 1, expectedCostUSD: 0.0)
+        let dayNeg = CostDrillDownTarget.day(dateString: "2026-12-01", day: 1, expectedCostUSD: -5.0)
+        let dayEmpty = CostDrillDownTarget.day(dateString: "", day: 5, expectedCostUSD: 3.0)
+        let dayBlank = CostDrillDownTarget.day(dateString: "  \t ", day: 5, expectedCostUSD: 3.0)
+        let wsPaid = CostDrillDownTarget.workspace(name: "AGYMonitor", expectedCostUSD: 42.0)
+        let wsPaidDiffCost = CostDrillDownTarget.workspace(name: "AGYMonitor", expectedCostUSD: 0.0)
+        let wsZero = CostDrillDownTarget.workspace(name: "Scratch", expectedCostUSD: 0.0)
+        let wsNaN = CostDrillDownTarget.workspace(name: "Scratch", expectedCostUSD: .nan)
+        let wsBlank = CostDrillDownTarget.workspace(name: " \n ", expectedCostUSD: 10.0)
+
+        struct Key: Hashable {
+            let scope: CostDrillDownScope
+            let phaseKind: Int // 0 collapsed, 1 loading, 2 loaded, 3 prunedArchiveOnly, 4 empty
+            let targetKey: String?
+            let targetPaid: Bool
+            let sessionCount: Int
+            let genBucket: Int
+            let loadingGenMatches: Bool
+        }
+
+        func phaseKind(_ phase: CostDrillDownPhase) -> Int {
+            switch phase {
+            case .collapsed: return 0
+            case .loading: return 1
+            case .loaded: return 2
+            case .prunedArchiveOnly: return 3
+            case .empty: return 4
+            }
+        }
+
+        func normalizedKey(_ target: CostDrillDownTarget) -> String? {
+            switch target {
+            case .day(let ds, _, _):
+                let t = ds.trimmingCharacters(in: .whitespacesAndNewlines)
+                return t.isEmpty ? nil : "d:\(t)"
+            case .workspace(let name, _):
+                let t = name.trimmingCharacters(in: .whitespacesAndNewlines)
+                return t.isEmpty ? nil : "w:\(t)"
+            }
+        }
+
+        let report = FiniteStateModelChecker.explore(
+            initialStates: [CostDrillDownState(scope: scopeCost)],
+            key: { s in
+                let loadingMatch: Bool
+                if case .loading(_, let g) = s.phase { loadingMatch = (g == s.generation) } else { loadingMatch = true }
+                return Key(
+                    scope: s.scope,
+                    phaseKind: phaseKind(s.phase),
+                    targetKey: s.phase.activeTarget?.identityKey,
+                    targetPaid: (s.phase.activeTarget?.expectedCostUSD ?? 0) > 0.0001,
+                    sessionCount: s.phase.sessions.count,
+                    genBucket: min(s.generation, 4),
+                    loadingGenMatches: loadingMatch
+                )
+            },
+            eventsFor: { s in
+                var evs: [(String, CostDrillDownEvent)] = [
+                    ("toggle(dayPaid)", .toggle(dayPaid)),
+                    ("toggle(dayPaidDiffCost)", .toggle(dayPaidDiffCost)),
+                    ("toggle(dayZero)", .toggle(dayZero)),
+                    ("toggle(dayNeg)", .toggle(dayNeg)),
+                    ("toggle(dayEmpty)", .toggle(dayEmpty)),
+                    ("toggle(dayBlank)", .toggle(dayBlank)),
+                    ("toggle(wsPaid)", .toggle(wsPaid)),
+                    ("toggle(wsPaidDiffCost)", .toggle(wsPaidDiffCost)),
+                    ("toggle(wsZero)", .toggle(wsZero)),
+                    ("toggle(wsNaN)", .toggle(wsNaN)),
+                    ("toggle(wsBlank)", .toggle(wsBlank)),
+                    ("activate(m1,T)", .activateSession(id: " m1 ", isPlayable: true)),
+                    ("activate(m1,F)", .activateSession(id: "m1", isPlayable: false)),
+                    ("activate(blank,T)", .activateSession(id: "   ", isPlayable: true)),
+                    ("activate(empty,T)", .activateSession(id: "", isPlayable: true)),
+                    ("collapse", .collapse),
+                    ("scope(cost)", .syncScope(scopeCost)),
+                    ("scope(tokens)", .syncScope(scopeTokens)),
+                ]
+                let curKey = s.phase.activeTarget?.identityKey ?? "d:2026-12-14"
+                let wrongKey = curKey == "d:2026-12-14" ? "w:AGYMonitor" : "d:2026-12-14"
+                // Current generation (valid key + wrong key, empty / 1 / 7 sessions)
+                evs.append(("loaded(cur,match,0)", .resultsLoaded(generation: s.generation, targetKey: curKey, sessions: [])))
+                evs.append(("loaded(cur,match,1)", .resultsLoaded(generation: s.generation, targetKey: curKey, sessions: oneSession)))
+                evs.append(("loaded(cur,match,7)", .resultsLoaded(generation: s.generation, targetKey: curKey, sessions: sevenSessions)))
+                evs.append(("loaded(cur,wrong,1)", .resultsLoaded(generation: s.generation, targetKey: wrongKey, sessions: oneSession)))
+                // Stale & future generations
+                if s.generation > 0 {
+                    evs.append(("loaded(stale,match,1)", .resultsLoaded(generation: s.generation - 1, targetKey: curKey, sessions: oneSession)))
+                    evs.append(("loaded(gen0,match,0)", .resultsLoaded(generation: 0, targetKey: curKey, sessions: [])))
+                }
+                evs.append(("loaded(future,match,1)", .resultsLoaded(generation: s.generation + 1, targetKey: curKey, sessions: oneSession)))
+                return evs
+            },
+            step: { CostDrillDownMachine.reduce(&$0, event: $1) },
+            stateInvariant: { s in
+                if s.generation < 0 { return "negative generation: \(s.generation)" }
+                if s.isExpanded != s.phase.isExpanded { return "state.isExpanded != phase.isExpanded" }
+                // Single mutually exclusive active target invariant
+                let hasDay = s.phase.activeDay != nil
+                let hasWs = s.phase.activeWorkspaceName != nil
+                if hasDay && hasWs { return "both activeDay and activeWorkspaceName are non-nil" }
+                if s.phase.isExpanded != (hasDay || hasWs) { return "expanded flag inconsistent with active target" }
+                if let target = s.phase.activeTarget {
+                    if !target.expectedCostUSD.isFinite || target.expectedCostUSD < 0 {
+                        return "non-finite or negative expectedCostUSD stored: \(target.expectedCostUSD)"
+                    }
+                    switch target {
+                    case .day(let ds, _, _):
+                        if ds.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || ds != ds.trimmingCharacters(in: .whitespacesAndNewlines) {
+                            return "unnormalized or empty day target stored: \(ds.debugDescription)"
+                        }
+                        if target.dateString != ds || target.identityKey != "d:\(ds)" {
+                            return "day target metadata mismatch"
+                        }
+                    case .workspace(let name, _):
+                        if name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || name != name.trimmingCharacters(in: .whitespacesAndNewlines) {
+                            return "unnormalized or empty workspace target stored: \(name.debugDescription)"
+                        }
+                        if target.workspaceName != name || target.identityKey != "w:\(name)" {
+                            return "workspace target metadata mismatch"
+                        }
+                    }
+                }
+                switch s.phase {
+                case .collapsed:
+                    if s.phase.isLoading || !s.phase.sessions.isEmpty { return "collapsed phase leaked loading/sessions" }
+                case .loading(_, let g):
+                    if !s.phase.isLoading || g != s.generation || g <= 0 {
+                        return "loading generation mismatch: activeGen=\(g), state.gen=\(s.generation)"
+                    }
+                case .loaded(_, let sessions):
+                    if sessions.isEmpty || sessions.count > CostDrillDownMachine.maxSessions {
+                        return "loaded session count out of bounds 1...\(CostDrillDownMachine.maxSessions): \(sessions.count)"
+                    }
+                    if s.phase.sessions != sessions { return "phase.sessions accessor mismatch" }
+                case .prunedArchiveOnly(let t):
+                    if !(t.expectedCostUSD > 0.0001) { return "prunedArchiveOnly reached with expectedCostUSD=\(t.expectedCostUSD)" }
+                case .empty(let t):
+                    if t.expectedCostUSD > 0.0001 { return "empty reached with expectedCostUSD=\(t.expectedCostUSD)" }
+                }
+                return nil
+            },
+            transitionInvariant: { before, event, after, effects in
+                if after.generation < before.generation {
+                    return "generation decreased: \(before.generation) -> \(after.generation)"
+                }
+                let wasLoading = before.phase.isLoading
+                switch event {
+                case .toggle(let raw):
+                    guard let normKey = normalizedKey(raw) else {
+                        if after != before || !effects.isEmpty {
+                            return "empty/blank toggle was not a strict no-op: \(raw)"
+                        }
+                        return nil
+                    }
+                    if before.phase.activeTarget?.identityKey == normKey {
+                        if after.phase != .collapsed || !effects.isEmpty {
+                            return "same-target toggle failed to collapse cleanly"
+                        }
+                        let expectedGen = before.generation + (wasLoading ? 1 : 0)
+                        if after.generation != expectedGen {
+                            return "same-target toggle generation mismatch: got \(after.generation), expected \(expectedGen)"
+                        }
+                    } else {
+                        let expectedGen = before.generation + 1
+                        guard case .loading(let active, let g) = after.phase,
+                              g == expectedGen,
+                              after.generation == expectedGen,
+                              active.identityKey == normKey,
+                              effects == [.fetchSessions(target: active, generation: expectedGen)] else {
+                            return "new-target toggle produced invalid state/effects: after=\(after), effects=\(effects)"
+                        }
+                    }
+
+                case .resultsLoaded(let gen, let targetKey, let sessions):
+                    if !effects.isEmpty { return "resultsLoaded unexpectedly emitted effects: \(effects)" }
+                    if after.generation != before.generation { return "resultsLoaded mutated generation" }
+                    let validAccept: Bool
+                    if case .loading(let active, let activeGen) = before.phase,
+                       gen == activeGen, gen == before.generation, targetKey == active.identityKey {
+                        validAccept = true
+                    } else {
+                        validAccept = false
+                    }
+                    if !validAccept {
+                        if after != before { return "stale/wrong-key/non-loading resultsLoaded mutated state" }
+                    } else if !sessions.isEmpty {
+                        let expectedCount = min(sessions.count, CostDrillDownMachine.maxSessions)
+                        guard case .loaded(_, let stored) = after.phase,
+                              stored.count == expectedCount,
+                              stored == Array(sessions.prefix(CostDrillDownMachine.maxSessions)) else {
+                            return "non-empty resultsLoaded did not cap/store prefix properly"
+                        }
+                    } else if let t = before.phase.activeTarget, t.expectedCostUSD > 0.0001 {
+                        if after.phase != .prunedArchiveOnly(target: t) {
+                            return "empty resultsLoaded with positive expectedCostUSD did not yield .prunedArchiveOnly"
+                        }
+                    } else if let t = before.phase.activeTarget {
+                        if after.phase != .empty(target: t) {
+                            return "empty resultsLoaded with zero expectedCostUSD did not yield .empty"
+                        }
+                    }
+
+                case .activateSession(let id, let isPlayable):
+                    let trimmed = id.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if isPlayable && !trimmed.isEmpty {
+                        let expectedGen = before.generation + (wasLoading ? 1 : 0)
+                        if after.phase != .collapsed || after.generation != expectedGen || effects != [.openReplay(missionId: trimmed)] {
+                            return "valid activateSession failed: after=\(after), effects=\(effects)"
+                        }
+                    } else {
+                        if after != before || !effects.isEmpty {
+                            return "unplayable/blank activateSession was not a strict no-op"
+                        }
+                    }
+
+                case .collapse:
+                    let expectedGen = before.generation + (wasLoading ? 1 : 0)
+                    if after.phase != .collapsed || after.generation != expectedGen || !effects.isEmpty {
+                        return "collapse failed: after=\(after), effects=\(effects)"
+                    }
+
+                case .syncScope(let next):
+                    if !effects.isEmpty { return "syncScope emitted effects" }
+                    if next == before.scope {
+                        if after != before { return "identical syncScope was not a strict no-op" }
+                    } else {
+                        let expectedGen = before.generation + (wasLoading ? 1 : 0)
+                        if after.scope != next || after.phase != .collapsed || after.generation != expectedGen {
+                            return "scope-changing syncScope failed: after=\(after)"
+                        }
+                    }
+                }
+                return nil
+            },
+            isRecoverableTarget: { !$0.isExpanded && $0.phase == .collapsed && $0.scope == scopeCost }
+        )
+
+        #expect(!report.truncated)
+        #expect(report.reachableStates >= 60)
+        #expect(report.violations.isEmpty, Comment(rawValue: report.violationSummary))
+        #expect(report.unrecoverableStates == 0)
+
+        // Direct boundary check: tiny sub-threshold cost (<= 0.0001) yields .empty; > 0.0001 yields .prunedArchiveOnly
+        var stLow = CostDrillDownState(scope: scopeCost)
+        let eLow = CostDrillDownMachine.reduce(&stLow, event: .toggle(.day(dateString: "2026-12-02", day: 2, expectedCostUSD: 0.0001)))
+        if case .fetchSessions(_, let g) = eLow.first {
+            _ = CostDrillDownMachine.reduce(&stLow, event: .resultsLoaded(generation: g, targetKey: "d:2026-12-02", sessions: []))
+        }
+        #expect(stLow.phase == .empty(target: .day(dateString: "2026-12-02", day: 2, expectedCostUSD: 0.0001)))
+
+        var stHigh = CostDrillDownState(scope: scopeCost)
+        let eHigh = CostDrillDownMachine.reduce(&stHigh, event: .toggle(.day(dateString: "2026-12-03", day: 3, expectedCostUSD: 0.0002)))
+        if case .fetchSessions(_, let g) = eHigh.first {
+            _ = CostDrillDownMachine.reduce(&stHigh, event: .resultsLoaded(generation: g, targetKey: "d:2026-12-03", sessions: []))
+        }
+        #expect(stHigh.phase == .prunedArchiveOnly(target: .day(dateString: "2026-12-03", day: 3, expectedCostUSD: 0.0002)))
+
+        // Direct guard check: negative generation passed to init clamps to 0
+        let negInit = CostDrillDownState(generation: -7)
+        #expect(negInit.generation == 0)
+    }
 }
 
 // MARK: - Suite 2: Algorithmic, Calendar, Numerical & Parser Formal Proofs
