@@ -15,8 +15,8 @@ done
 echo "🔎 [1/4] Linting Info.plist..."
 plutil -lint Info.plist
 
-echo "🐍 [2/4] Syntax-checking analyze_usage.py..."
-/usr/bin/python3 -m py_compile Resources/analyze_usage.py
+echo "🐍 [2/4] Syntax-checking Golden Oracle & Python test suites..."
+/usr/bin/python3 -m py_compile Tests/Fixtures/reference_scanner.py Tests/test_*.py
 
 echo "🧪 [3/4] Running Python unit & parity tests..."
 /usr/bin/python3 -m unittest discover -s Tests -p "test_*.py" -v
@@ -27,8 +27,13 @@ swift test
 if [ "$BUILD_CHECK" = "1" ]; then
     echo "🔨 [--build] Building universal app bundle & verifying signature..."
     bash build.sh --skip-dmg
+    if [ -n "$(find build/AGYMonitor.app -name '*.py')" ]; then
+        echo "❌ ERROR: Found Python file(s) inside build/AGYMonitor.app (v3.0+ must ship zero Python):"
+        find build/AGYMonitor.app -name '*.py'
+        exit 1
+    fi
     codesign --verify --deep --strict build/AGYMonitor.app
-    echo "✅ App bundle build & strict codesign verification passed!"
+    echo "✅ App bundle build, zero-Python bundle guard & strict codesign verification passed!"
 fi
 
 echo "✅ All AGYMonitor checks passed!"
