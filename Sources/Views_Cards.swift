@@ -125,6 +125,7 @@ struct UsageOverviewSection: View {
                     gitOutcomes: gitOutcomes,
                     drillDownPhase: drillDownPhase,
                     showSourceBadge: showSourceBadges,
+                    includesCodexRates: store.dataSources.isEnabled(.codex),
                     onToggleDay: onToggleDay,
                     onToggleWorkspace: onToggleWorkspace,
                     onCollapseDrillDown: onCollapseDrillDown,
@@ -201,7 +202,7 @@ struct UsageOverviewSection: View {
                     HairlineRule(showCrosshairs: false)
                     HStack(spacing: 5) {
                         monoText("*", 10, weight: .bold, color: theme.accent)
-                        Text(loc("costApiEquivNote")).font(.system(size: 9)).foregroundColor(theme.inkMuted)
+                        Text(loc(store.dataSources.isEnabled(.codex) ? "costApiEquivMultiNote" : "costApiEquivNote")).font(.system(size: 9)).foregroundColor(theme.inkMuted)
                         Spacer(minLength: 0)
                     }
                     .padding(.horizontal, 12).padding(.vertical, 6)

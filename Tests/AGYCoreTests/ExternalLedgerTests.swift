@@ -288,4 +288,56 @@ struct ExternalLedgerTests {
             }
         }
     }
+
+    @Test("Cross-source Year Time interval union never double-counts simultaneous AGY + Codex hours and mapped AGYX v2 decodes slices lazily")
+    func crossSourceYearTimeUnionAndMappedLazyCache() throws {
+        let tz = try #require(TimeZone(identifier: "UTC"))
+        // Simultaneous 5-hour window 09:00..14:00 UTC (18,000s) on 2026-05-10 across AGY and Codex
+        let agyYearDays: [String: DayTimeUsage] = [
+            "2026-05-10": DayTimeUsage(intervals: [ActiveInterval(startSec: 9 * 3600, endSec: 14 * 3600, model: "carbon")], totalSeconds: 18_000)
+        ]
+        var codexLines: [String] = [
+            #"{"timestamp":"2026-05-10T09:00:00Z","type":"session_meta","payload":{"id":"cdx-may","cwd":"/Users/u/Proj"}}"#,
+            #"{"timestamp":"2026-05-10T09:00:01Z","type":"turn_context","payload":{"turn_id":"t1","model":"gpt-6.2-sol","cwd":"/Users/u/Proj"}}"#,
+        ]
+        // Emit events every 5 minutes (<= 10m gap) from 09:00 to 14:00 (18,000s continuous active interval)
+        for m in stride(from: 0, through: 300, by: 5) {
+            let h = 9 + (m / 60)
+            let minRem = m % 60
+            let ts = String(format: "2026-05-10T%02d:%02d:00Z", h, minRem)
+            codexLines.append("""
+            {"timestamp":"\(ts)","type":"token_usage_record","payload":{"thread_id":"cdx-may","turn_id":"t-\(m)","response_id":"r-\(m)","usage":{"input_tokens":1000,"cached_input_tokens":800,"output_tokens":50,"total_tokens":1050}}}
+            """)
+        }
+        let codexEntry = ExternalParsersLogic.parseCodexData(Data(codexLines.joined(separator: "\n").utf8), path: "/codex/may.jsonl", homeDir: "/Users/u")
+        let codexYearDays = ExternalParsersLogic.aggregateYearTimeIntervals(source: .codex, entries: [codexEntry], year: 2026, timeZone: tz)
+        #expect(codexYearDays["2026-05-10"]?.totalSeconds == 18_000)
+
+        let combinedYear = try #require(ExternalParsersLogic.combineTimeData([
+            TimeData(gapMinutes: 10, days: agyYearDays),
+            TimeData(gapMinutes: 10, days: codexYearDays),
+        ]))
+        #expect(combinedYear.days["2026-05-10"]?.totalSeconds == 18_000) // NOT 36,000!
+
+        var archive = UsageArchiveData()
+        _ = UsageArchiveLogic.mergeTime(TimeData(gapMinutes: 10, days: agyYearDays), into: &archive, for: .antigravity)
+        _ = UsageArchiveLogic.mergeTime(TimeData(gapMinutes: 10, days: codexYearDays), into: &archive, for: .codex)
+        let archivedYearBoth = UsageArchiveLogic.yearSeconds(archive, year: 2026, sources: [.antigravity, .codex])
+        #expect(archivedYearBoth["2026-05-10"] == 18_000) // NOT 36,000!
+
+        // Verify ExternalMappedCacheIndex header-only & time-only slice decode
+        let tzStamp = NativeScannerLogic.timeZoneStamp(for: tz)
+        let key = ExternalCacheKey(source: .codex, path: codexEntry.path)
+        let bin = ExternalParsersLogic.encodeExternalCacheBinary(entries: [key: codexEntry], tzStamp: tzStamp, gapMinutes: 10)
+        let mapped = try #require(ExternalParsersLogic.openMappedCache(bin, expectedTZStamp: tzStamp, expectedGapMinutes: 10))
+        #expect(mapped.headers.count == 1)
+        #expect(mapped.headers[0].hasForeignCodexThread == false)
+        let headerOnly = mapped.decodeHeaderOnly(at: 0)
+        #expect(headerOnly.codexEvents.isEmpty)
+        #expect(headerOnly.sessionId == "cdx-may")
+        let timeOnly = try #require(mapped.decodeTimeOnly(at: 0))
+        #expect(timeOnly == codexEntry.time)
+        let fullDecoded = try #require(mapped.decodeFullEntry(at: 0))
+        #expect(fullDecoded == codexEntry)
+    }
 }

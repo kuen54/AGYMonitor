@@ -129,14 +129,14 @@ final class ExternalUsageScanner: @unchecked Sendable {
     private let pricingLock = NSLock()
 
     private var memCacheStamp: CacheDiskStamp?
-    private var memCacheEntries: [ExternalCacheKey: ExternalParsedFileEntry] = [:]
+    private var memMappedCache: ExternalMappedCacheIndex?
 
     private var memPricingStamp: PricingStamp?
     private var memPricingCatalog: NativePricingCatalog?
 
     private var rangeCache: [RangeCacheKey: ExternalSourceScanReport] = [:]
     private var rangeCacheOrder: [RangeCacheKey] = []
-    private var yearCache: [YearCacheKey: [String: Int]] = [:]
+    private var yearCache: [YearCacheKey: [String: DayTimeUsage]] = [:]
     private var yearCacheOrder: [YearCacheKey] = []
     private var replayCache: [String: ReplayCacheEntry] = [:]
     private var replayCacheOrder: [String] = []
@@ -236,7 +236,13 @@ final class ExternalUsageScanner: @unchecked Sendable {
         // Load pricing concurrently with parsing when cold so 4 MB LiteLLM decode hides behind mmap I/O.
         let pricingGroup = DispatchGroup()
         var pricingCatalog: NativePricingCatalog = .fallback
-        let needPricingLoad = pricingLock.withLock { memPricingStamp != pricingStamp || memPricingCatalog == nil }
+        let usesSharedScannerPricing = (homeDir == Self.stripTrailingSlash(NSHomeDirectory()))
+        let needPricingLoad: Bool = {
+            if usesSharedScannerPricing {
+                return pricingStamp != .fallback && !NativeUsageScanner.shared.hasWarmPricingCatalog(cacheDir: cacheDirOverride)
+            }
+            return pricingLock.withLock { memPricingStamp != pricingStamp || memPricingCatalog == nil }
+        }()
         if needPricingLoad {
             pricingGroup.enter()
             DispatchQueue.global(qos: .userInitiated).async {
@@ -247,38 +253,75 @@ final class ExternalUsageScanner: @unchecked Sendable {
             pricingCatalog = loadPricingCatalog()
         }
 
-        let entries = resolveParsedEntries(
+        let windowPad = max(86_400, gapMinutes * 60 + 3_600)
+        let resolvedSlots = resolveTargetAndTimeSlots(
             source: source,
             files: files,
             gapMinutes: gapMinutes,
             tzStamp: tzStamp,
-            timeZone: timeZone
+            timeZone: timeZone,
+            startEpoch: rangeSpec == "all" ? nil : (Int(floor(range.startEpoch)) - windowPad),
+            endEpoch: rangeSpec == "all" ? nil : (Int(ceil(range.endEpoch)) + windowPad)
         )
 
         if needPricingLoad { pricingGroup.wait() }
 
-        let report = ExternalParsersLogic.aggregate(
-            source: source,
-            entries: entries,
-            startDayKey: range.startDayKey,
-            endExclusiveDayKey: range.endExclusiveDayKey,
-            pricing: pricingCatalog,
-            homeDir: homeDir,
-            gapMinutes: gapMinutes,
-            timeZone: timeZone
-        )
+        let report: ExternalSourceScanReport
+        if let idx = resolvedSlots.index {
+            if resolvedSlots.targetSlots.isEmpty && resolvedSlots.timeSlots.isEmpty {
+                report = ExternalSourceScanReport(
+                    source: source,
+                    period: PeriodUsage(cost: 0, models: [], totalMessages: 0, totalTokens: 0),
+                    allDays: [],
+                    time: TimeData(gapMinutes: gapMinutes, days: [:]),
+                    hasAnyLocalData: true
+                )
+            } else {
+                report = ExternalParsersLogic.aggregateFromMappedCache(
+                    source: source,
+                    index: idx,
+                    targetSlots: resolvedSlots.targetSlots,
+                    timeSlots: resolvedSlots.timeSlots,
+                    startDayKey: range.startDayKey,
+                    endExclusiveDayKey: range.endExclusiveDayKey,
+                    pricing: pricingCatalog,
+                    homeDir: homeDir,
+                    gapMinutes: gapMinutes,
+                    timeZone: timeZone
+                )
+            }
+        } else if resolvedSlots.fallbackEntries.isEmpty {
+            report = ExternalSourceScanReport(
+                source: source,
+                period: PeriodUsage(cost: 0, models: [], totalMessages: 0, totalTokens: 0),
+                allDays: [],
+                time: TimeData(gapMinutes: gapMinutes, days: [:]),
+                hasAnyLocalData: true
+            )
+        } else {
+            report = ExternalParsersLogic.aggregate(
+                source: source,
+                entries: resolvedSlots.fallbackEntries,
+                startDayKey: range.startDayKey,
+                endExclusiveDayKey: range.endExclusiveDayKey,
+                pricing: pricingCatalog,
+                homeDir: homeDir,
+                gapMinutes: gapMinutes,
+                timeZone: timeZone
+            )
+        }
 
         storeRangeCache(report, for: respKey)
         return report
     }
 
-    func scanYearTime(
+    func scanYearTimeIntervals(
         source: AgentSource,
         year: Int,
         gapMinutes: Int = NativeScannerLogic.defaultGapMinutes,
         now: Date = Date(),
         timeZone: TimeZone = .autoupdatingCurrent
-    ) -> [String: Int]? {
+    ) -> [String: DayTimeUsage]? {
         _ = now
         guard source != .antigravity, gapMinutes >= 1, (1970...9998).contains(year) else { return nil }
         let tzStamp = NativeScannerLogic.timeZoneStamp(for: timeZone)
@@ -297,22 +340,36 @@ final class ExternalUsageScanner: @unchecked Sendable {
             return hit
         }
 
-        let entries = resolveParsedEntries(
+        let spec = String(format: "%04d-01-01:%04d-12-31", year, year)
+        let yrRange = resolveExternalRange(spec, now: now, timeZone: timeZone)
+        let triples = resolveTimeTriples(
             source: source,
             files: files,
             gapMinutes: gapMinutes,
             tzStamp: tzStamp,
-            timeZone: timeZone
+            timeZone: timeZone,
+            startEpoch: yrRange.map { Int(floor($0.startEpoch)) - 86_400 },
+            endEpoch: yrRange.map { Int(ceil($0.endEpoch)) + 86_400 }
         )
-        let days = ExternalParsersLogic.aggregateYearTime(
-            source: source,
-            entries: entries,
+        let days = ExternalParsersLogic.aggregateYearTimeIntervals(
+            triples: triples,
             year: year,
             gapMinutes: gapMinutes,
             timeZone: timeZone
         )
         storeYearCache(days, for: key)
         return days
+    }
+
+    func scanYearTime(
+        source: AgentSource,
+        year: Int,
+        gapMinutes: Int = NativeScannerLogic.defaultGapMinutes,
+        now: Date = Date(),
+        timeZone: TimeZone = .autoupdatingCurrent
+    ) -> [String: Int]? {
+        scanYearTimeIntervals(source: source, year: year, gapMinutes: gapMinutes, now: now, timeZone: timeZone)?
+            .mapValues(\.totalSeconds)
     }
 
     func queryTopSessions(
@@ -328,27 +385,56 @@ final class ExternalUsageScanner: @unchecked Sendable {
         let pricing = loadPricingCatalog()
         let tzStamp = NativeScannerLogic.timeZoneStamp(for: timeZone)
 
+        let filterEpochs: (start: Int?, end: Int?) = {
+            switch filter {
+            case .day(let dk):
+                if let r = NativeScannerLogic.resolveRangeSpec("\(dk):\(dk)", now: Date(), timeZone: timeZone) {
+                    return (Int(floor(r.startEpoch)) - 86_400, Int(ceil(r.endEpoch)) + 86_400)
+                }
+                return (nil, nil)
+            case .workspace(_, let sEp, let eEp):
+                return (Int(floor(sEp)) &- 86_400, Int(ceil(eEp)) &+ 86_400)
+            }
+        }()
+
         var combined: [SessionSummaryDigest] = []
         for src in extSources {
             let (files, _) = discoverFiles(for: src)
             guard !files.isEmpty else { continue }
-            let entries = resolveParsedEntries(
+            let resolvedSlots = resolveTargetAndTimeSlots(
                 source: src,
                 files: files,
                 gapMinutes: NativeScannerLogic.defaultGapMinutes,
                 tzStamp: tzStamp,
-                timeZone: timeZone
+                timeZone: timeZone,
+                startEpoch: filterEpochs.start,
+                endEpoch: filterEpochs.end
             )
-            let items = ExternalParsersLogic.queryTopSessions(
-                source: src,
-                entries: entries,
-                filter: filter,
-                pricing: pricing,
-                homeDir: homeDir,
-                liveSessionIds: liveSessionIds,
-                limit: cap,
-                timeZone: timeZone
-            )
+            let items: [SessionSummaryDigest]
+            if let idx = resolvedSlots.index {
+                items = ExternalParsersLogic.queryTopSessionsFromMappedCache(
+                    source: src,
+                    index: idx,
+                    targetSlots: resolvedSlots.targetSlots,
+                    filter: filter,
+                    pricing: pricing,
+                    homeDir: homeDir,
+                    liveSessionIds: liveSessionIds,
+                    limit: cap,
+                    timeZone: timeZone
+                )
+            } else {
+                items = ExternalParsersLogic.queryTopSessions(
+                    source: src,
+                    entries: resolvedSlots.fallbackEntries,
+                    filter: filter,
+                    pricing: pricing,
+                    homeDir: homeDir,
+                    liveSessionIds: liveSessionIds,
+                    limit: cap,
+                    timeZone: timeZone
+                )
+            }
             combined.append(contentsOf: items)
         }
         combined.sort {
@@ -375,7 +461,7 @@ final class ExternalUsageScanner: @unchecked Sendable {
         for src in extSources {
             let (files, _) = discoverFiles(for: src)
             guard !files.isEmpty else { continue }
-            let entries = resolveParsedEntries(
+            let entries = resolveHeaderEntries(
                 source: src,
                 files: files,
                 gapMinutes: NativeScannerLogic.defaultGapMinutes,
@@ -404,7 +490,7 @@ final class ExternalUsageScanner: @unchecked Sendable {
         let (files, _) = discoverFiles(for: source)
         guard !files.isEmpty else { return nil }
 
-        let entries = resolveParsedEntries(
+        let entries = resolveHeaderEntries(
             source: source,
             files: files,
             gapMinutes: NativeScannerLogic.defaultGapMinutes,
@@ -476,7 +562,7 @@ final class ExternalUsageScanner: @unchecked Sendable {
     func trimIdleMemory() {
         stateLock.withLock {
             memCacheStamp = nil
-            memCacheEntries.removeAll(keepingCapacity: false)
+            memMappedCache = nil
             rangeCache.removeAll(keepingCapacity: false)
             rangeCacheOrder.removeAll(keepingCapacity: false)
             yearCache.removeAll(keepingCapacity: false)
@@ -546,6 +632,9 @@ final class ExternalUsageScanner: @unchecked Sendable {
     }
 
     private func loadPricingCatalog() -> NativePricingCatalog {
+        if homeDir == Self.stripTrailingSlash(NSHomeDirectory()) {
+            return NativeUsageScanner.shared.sharedReadOnlyPricingCatalog(cacheDir: cacheDirOverride)
+        }
         let stamp = currentPricingStamp()
         if let hit = pricingLock.withLock({ memPricingStamp == stamp ? memPricingCatalog : nil }) {
             return hit
@@ -558,8 +647,12 @@ final class ExternalUsageScanner: @unchecked Sendable {
             return .fallback
         }
         let catalog: NativePricingCatalog
-        if let data = readFileCapped(at: stamp.path, maxBytes: Self.maxLiteLLMBytes),
+        if let data = try? Data(contentsOf: URL(fileURLWithPath: stamp.path), options: .alwaysMapped),
+           data.count > 0, data.count <= Self.maxLiteLLMBytes,
            let parsed = NativePricingCatalog.parseLiteLLMJSON(data) {
+            catalog = parsed
+        } else if let data = readFileCapped(at: stamp.path, maxBytes: Self.maxLiteLLMBytes),
+                  let parsed = NativePricingCatalog.parseLiteLLMJSON(data) {
             catalog = parsed
         } else {
             catalog = .fallback
@@ -1030,47 +1123,46 @@ final class ExternalUsageScanner: @unchecked Sendable {
         return (files, sig)
     }
 
-    // MARK: - Parallel mmap Parsing + Separate Binary Cache ("AGYX" v1)
+    // MARK: - Parallel mmap Parsing + Mapped Lazy Binary Cache ("AGYX" v2)
 
-    private func loadDiskCacheLocked(cachePath: String, gapMinutes: Int, tzStamp: String) {
+    private func loadMappedCacheLocked(cachePath: String, gapMinutes: Int, tzStamp: String) -> ExternalMappedCacheIndex? {
         var st = Darwin.stat()
         guard stat(cachePath, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG, st.st_size > 0 else {
-            if memCacheStamp?.cachePath == cachePath && memCacheStamp?.gapMinutes == gapMinutes && memCacheStamp?.tzStamp == tzStamp {
-                return
-            }
             memCacheStamp = nil
-            memCacheEntries.removeAll(keepingCapacity: true)
-            return
+            memMappedCache = nil
+            return nil
         }
         let mtimeNs = Int64(st.st_mtimespec.tv_sec) &* 1_000_000_000 &+ Int64(st.st_mtimespec.tv_nsec)
         let stamp = CacheDiskStamp(cachePath: cachePath, mtimeNs: mtimeNs, size: Int64(st.st_size), gapMinutes: gapMinutes, tzStamp: tzStamp)
-        if memCacheStamp == stamp { return }
-
-        if let data = try? Data(contentsOf: URL(fileURLWithPath: cachePath), options: .mappedIfSafe),
-           let decoded = ExternalParsersLogic.decodeExternalCacheBinary(data, expectedTZStamp: tzStamp, expectedGapMinutes: gapMinutes) {
-            memCacheStamp = stamp
-            memCacheEntries = decoded
-        } else {
-            memCacheStamp = nil
-            memCacheEntries.removeAll(keepingCapacity: true)
+        if memCacheStamp == stamp, let existing = memMappedCache {
+            return existing
         }
+
+        if let data = try? Data(contentsOf: URL(fileURLWithPath: cachePath), options: .alwaysMapped),
+           let mapped = ExternalParsersLogic.openMappedCache(data, expectedTZStamp: tzStamp, expectedGapMinutes: gapMinutes) {
+            memCacheStamp = stamp
+            memMappedCache = mapped
+            return mapped
+        }
+        memCacheStamp = nil
+        memMappedCache = nil
+        return nil
     }
 
-    private func resolveParsedEntries(
+    private func ensureSyncedMappedCache(
         source: AgentSource,
         files: [DiscoveredExternalFile],
         gapMinutes: Int,
         tzStamp: String,
         timeZone: TimeZone
-    ) -> [ExternalParsedFileEntry] {
+    ) -> (index: ExternalMappedCacheIndex?, fallbackEntries: [ExternalParsedFileEntry]) {
         let cachePath = cacheFilePath()
-        let cachedSnapshot: [ExternalCacheKey: ExternalParsedFileEntry] = stateLock.withLock {
-            loadDiskCacheLocked(cachePath: cachePath, gapMinutes: gapMinutes, tzStamp: tzStamp)
-            return memCacheEntries
+        let currentIndex = stateLock.withLock {
+            loadMappedCacheLocked(cachePath: cachePath, gapMinutes: gapMinutes, tzStamp: tzStamp)
         }
 
-        var hits: [ExternalParsedFileEntry] = []
-        hits.reserveCapacity(files.count)
+        var hitIndices: [Int] = []
+        hitIndices.reserveCapacity(files.count)
         var misses: [DiscoveredExternalFile] = []
         var activeKeys = Set<ExternalCacheKey>()
         activeKeys.reserveCapacity(files.count)
@@ -1078,78 +1170,284 @@ final class ExternalUsageScanner: @unchecked Sendable {
         for f in files {
             let key = ExternalCacheKey(source: source, path: f.path)
             activeKeys.insert(key)
-            if let c = cachedSnapshot[key],
-               c.source == source,
-               (c.inode == f.inode || c.inode == 0),
-               c.mtimeNs == f.mtimeNs,
-               c.size == f.size {
-                hits.append(c)
+            if let idx = currentIndex?.byKey[key],
+               let hdr = currentIndex?.headers[idx],
+               hdr.source == source,
+               (hdr.inode == f.inode || hdr.inode == 0),
+               hdr.mtimeNs == f.mtimeNs,
+               hdr.size == f.size {
+                hitIndices.append(idx)
             } else {
                 misses.append(f)
             }
         }
 
-        let prunedKeys = cachedSnapshot.keys.filter { $0.source == source && !activeKeys.contains($0) }
-
-        if misses.isEmpty {
-            if !prunedKeys.isEmpty {
-                stateLock.withLock {
-                    for k in prunedKeys { memCacheEntries.removeValue(forKey: k) }
-                    persistCacheLocked(cachePath: cachePath, gapMinutes: gapMinutes, tzStamp: tzStamp)
-                }
+        let hasPruned: Bool = {
+            guard let idx = currentIndex else { return false }
+            for h in idx.headers where h.source == source {
+                if !activeKeys.contains(ExternalCacheKey(source: h.source, path: h.path)) { return true }
             }
-            return hits
+            return false
+        }()
+
+        if misses.isEmpty && !hasPruned, let idx = currentIndex {
+            return (idx, [])
         }
 
-        // LPT work-stealing across P-cores: largest JSONL files start first so no tail stragglers delay completion.
-        let sortedMisses = misses.sorted { $0.size > $1.size }
-        let missCount = sortedMisses.count
-        var parsedMisses = Array<ExternalParsedFileEntry?>(repeating: nil, count: missCount)
+        // Rebuild compact AGYX v3 in bounded 16-file batches so peak MALLOC_SMALL occupancy stays < 512 KB even on 500+ cold files.
+        struct RebuildPlanItem {
+            let source: AgentSource
+            let path: String
+            let baseSlot: Int
+            let missFile: DiscoveredExternalFile?
+        }
 
-        if missCount == 1 {
-            parsedMisses[0] = parseSingleFile(sortedMisses[0], source: source, gapMinutes: gapMinutes, timeZone: timeZone)
-        } else {
-            let workerCount = min(8, max(2, ProcessInfo.processInfo.activeProcessorCount), missCount)
-            var nextIdx = 0
-            var idxLock = os_unfair_lock_s()
-            parsedMisses.withUnsafeMutableBufferPointer { outBuf in
-                DispatchQueue.concurrentPerform(iterations: workerCount) { _ in
-                    while true {
-                        os_unfair_lock_lock(&idxLock)
-                        let idx = nextIdx
-                        nextIdx &+= 1
-                        os_unfair_lock_unlock(&idxLock)
-                        if idx >= missCount { break }
-                        outBuf[idx] = self.parseSingleFile(sortedMisses[idx], source: source, gapMinutes: gapMinutes, timeZone: timeZone)
+        let builtIndex: ExternalMappedCacheIndex? = stateLock.withLock {
+            autoreleasepool {
+                let freshBase = loadMappedCacheLocked(cachePath: cachePath, gapMinutes: gapMinutes, tzStamp: tzStamp)
+                var plan: [RebuildPlanItem] = []
+                plan.reserveCapacity((freshBase?.headers.count ?? 0) + files.count)
+
+                var remainingMissCount = 0
+                if let base = freshBase {
+                    for i in 0..<base.headers.count {
+                        let h = base.headers[i]
+                        if h.source != source {
+                            plan.append(RebuildPlanItem(source: h.source, path: h.path, baseSlot: i, missFile: nil))
+                        }
+                    }
+                }
+
+                for f in files {
+                    let key = ExternalCacheKey(source: source, path: f.path)
+                    if let slot = freshBase?.byKey[key],
+                       let hdr = freshBase?.headers[slot],
+                       hdr.source == source,
+                       (hdr.inode == f.inode || hdr.inode == 0),
+                       hdr.mtimeNs == f.mtimeNs,
+                       hdr.size == f.size {
+                        plan.append(RebuildPlanItem(source: source, path: f.path, baseSlot: slot, missFile: nil))
+                    } else {
+                        remainingMissCount &+= 1
+                        plan.append(RebuildPlanItem(source: source, path: f.path, baseSlot: -1, missFile: f))
+                    }
+                }
+
+                if remainingMissCount == 0, let base = freshBase, plan.count == base.headers.count {
+                    return base
+                }
+
+                plan.sort { a, b in
+                    if a.source.rawValue != b.source.rawValue { return a.source.rawValue < b.source.rawValue }
+                    return a.path < b.path
+                }
+
+                var builder = ExternalCacheBuilder(estimatedBytes: max(65_536, plan.count &* 640))
+                let batchSize = 16
+                var chunkStart = 0
+                while chunkStart < plan.count {
+                    let chunkEnd = min(plan.count, chunkStart &+ batchSize)
+                    autoreleasepool {
+                        var chunkMissOffsets: [Int] = []
+                        for pos in chunkStart..<chunkEnd where plan[pos].missFile != nil {
+                            chunkMissOffsets.append(pos)
+                        }
+
+                        var parsedBatch = Array<ExternalParsedFileEntry?>(repeating: nil, count: chunkMissOffsets.count)
+                        if chunkMissOffsets.count == 1 {
+                            if let mf = plan[chunkMissOffsets[0]].missFile {
+                                parsedBatch[0] = self.parseSingleFile(mf, source: source, gapMinutes: gapMinutes, timeZone: timeZone)
+                            }
+                        } else if chunkMissOffsets.count > 1 {
+                            let workerCount = min(4, max(2, ProcessInfo.processInfo.activeProcessorCount), chunkMissOffsets.count)
+                            var nextIdx = 0
+                            var idxLock = os_unfair_lock_s()
+                            parsedBatch.withUnsafeMutableBufferPointer { outBuf in
+                                DispatchQueue.concurrentPerform(iterations: workerCount) { _ in
+                                    while true {
+                                        os_unfair_lock_lock(&idxLock)
+                                        let mIdx = nextIdx
+                                        nextIdx &+= 1
+                                        os_unfair_lock_unlock(&idxLock)
+                                        if mIdx >= chunkMissOffsets.count { break }
+                                        if let mf = plan[chunkMissOffsets[mIdx]].missFile {
+                                            autoreleasepool {
+                                                outBuf[mIdx] = self.parseSingleFile(mf, source: source, gapMinutes: gapMinutes, timeZone: timeZone)
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        var missCursor = 0
+                        for pos in chunkStart..<chunkEnd {
+                            let item = plan[pos]
+                            if item.baseSlot >= 0 {
+                                autoreleasepool {
+                                    if let existing = freshBase?.decodeFullEntry(at: item.baseSlot) {
+                                        builder.appendEntry(existing)
+                                    }
+                                }
+                            } else {
+                                if let parsed = parsedBatch[missCursor] {
+                                    builder.appendEntry(parsed)
+                                }
+                                missCursor &+= 1
+                            }
+                        }
+                    }
+                    chunkStart = chunkEnd
+                }
+
+                if builder.writeAtomically(toPath: cachePath, tzStamp: tzStamp, gapMinutes: gapMinutes) {
+                    return loadMappedCacheLocked(cachePath: cachePath, gapMinutes: gapMinutes, tzStamp: tzStamp)
+                }
+                let encoded = builder.finalize(tzStamp: tzStamp, gapMinutes: gapMinutes)
+                let inMem = ExternalParsersLogic.openMappedCache(encoded, expectedTZStamp: tzStamp, expectedGapMinutes: gapMinutes)
+                memCacheStamp = nil
+                memMappedCache = inMem
+                return inMem
+            }
+        }
+        malloc_zone_pressure_relief(nil, 0)
+        return (builtIndex, [])
+    }
+
+    @inline(__always)
+    private static func headerOverlapsWindow(_ h: ExternalCacheHeaderSlot, startEpoch: Int?, endEpoch: Int?) -> Bool {
+        guard startEpoch != nil || endEpoch != nil else { return true }
+        guard let f = h.firstTsEpoch, let l = h.lastTsEpoch else { return true }
+        if let s = startEpoch, l < s { return false }
+        if let e = endEpoch, f > e { return false }
+        return true
+    }
+
+    private func resolveTargetAndTimeSlots(
+        source: AgentSource,
+        files: [DiscoveredExternalFile],
+        gapMinutes: Int,
+        tzStamp: String,
+        timeZone: TimeZone,
+        startEpoch: Int? = nil,
+        endEpoch: Int? = nil
+    ) -> (index: ExternalMappedCacheIndex?, targetSlots: [Int], timeSlots: [Int], fallbackEntries: [ExternalParsedFileEntry]) {
+        let synced = ensureSyncedMappedCache(source: source, files: files, gapMinutes: gapMinutes, tzStamp: tzStamp, timeZone: timeZone)
+        guard let idx = synced.index else { return (nil, [], [], synced.fallbackEntries) }
+
+        var matchedIndices: [Int] = []
+        var matchedSids = Set<String>()
+        var needFullCodexCorpus = (startEpoch == nil && endEpoch == nil)
+        var neededCodexHashes = Set<UInt64>()
+        var allSourceIndices: [Int] = []
+        allSourceIndices.reserveCapacity(files.count)
+
+        for f in files {
+            let key = ExternalCacheKey(source: source, path: f.path)
+            guard let slot = idx.byKey[key] else { continue }
+            allSourceIndices.append(slot)
+            let hdr = idx.headers[slot]
+            if Self.headerOverlapsWindow(hdr, startEpoch: startEpoch, endEpoch: endEpoch) {
+                matchedIndices.append(slot)
+                matchedSids.insert(hdr.sessionId)
+                if source == .codex && hdr.hasForeignCodexThread {
+                    if hdr.hasZeroCodexThreadHash {
+                        needFullCodexCorpus = true
+                    } else {
+                        if hdr.sessionIdHash != 0 { neededCodexHashes.insert(hdr.sessionIdHash) }
+                        for fh in hdr.foreignCodexThreadHashes { neededCodexHashes.insert(fh) }
                     }
                 }
             }
         }
 
-        let validMisses = parsedMisses.compactMap { $0 }
-        stateLock.withLock {
-            for k in prunedKeys { memCacheEntries.removeValue(forKey: k) }
-            for e in validMisses {
-                memCacheEntries[ExternalCacheKey(source: e.source, path: e.path)] = e
+        let targetIndices: [Int]
+        if source == .codex && needFullCodexCorpus {
+            targetIndices = allSourceIndices
+        } else if startEpoch != nil || endEpoch != nil {
+            if matchedIndices.isEmpty { return (idx, [], [], []) }
+            if source == .codex && !neededCodexHashes.isEmpty {
+                // Transitive equivalence closure over shared thread_id / session_id hashes (pulls ancestor/sibling forks without scanning unrelated sessions).
+                var expanded = true
+                while expanded {
+                    expanded = false
+                    for slot in allSourceIndices {
+                        let h = idx.headers[slot]
+                        let hit = matchedSids.contains(h.sessionId)
+                            || (h.sessionIdHash != 0 && neededCodexHashes.contains(h.sessionIdHash))
+                            || h.foreignCodexThreadHashes.contains(where: { neededCodexHashes.contains($0) })
+                        if hit {
+                            if h.hasZeroCodexThreadHash {
+                                needFullCodexCorpus = true
+                                expanded = false
+                                break
+                            }
+                            if matchedSids.insert(h.sessionId).inserted { expanded = true }
+                            if h.sessionIdHash != 0 && neededCodexHashes.insert(h.sessionIdHash).inserted { expanded = true }
+                            for fh in h.foreignCodexThreadHashes where neededCodexHashes.insert(fh).inserted { expanded = true }
+                        }
+                    }
+                }
+                if needFullCodexCorpus {
+                    targetIndices = allSourceIndices
+                } else {
+                    targetIndices = allSourceIndices.filter { matchedSids.contains(idx.headers[$0].sessionId) }
+                }
+            } else {
+                targetIndices = allSourceIndices.filter { matchedSids.contains(idx.headers[$0].sessionId) }
             }
-            persistCacheLocked(cachePath: cachePath, gapMinutes: gapMinutes, tzStamp: tzStamp)
+        } else {
+            targetIndices = allSourceIndices
         }
 
-        hits.append(contentsOf: validMisses)
-        return hits
+        let timeIndices = (startEpoch != nil || endEpoch != nil) ? matchedIndices : allSourceIndices
+        return (idx, targetIndices, timeIndices, [])
     }
 
-    private func persistCacheLocked(cachePath: String, gapMinutes: Int, tzStamp: String) {
-        let encoded = ExternalParsersLogic.encodeExternalCacheBinary(entries: memCacheEntries, tzStamp: tzStamp, gapMinutes: gapMinutes)
-        let url = URL(fileURLWithPath: cachePath)
-        try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-        if (try? encoded.write(to: url, options: .atomic)) != nil {
-            var st = Darwin.stat()
-            if stat(cachePath, &st) == 0 {
-                let mNs = Int64(st.st_mtimespec.tv_sec) &* 1_000_000_000 &+ Int64(st.st_mtimespec.tv_nsec)
-                memCacheStamp = CacheDiskStamp(cachePath: cachePath, mtimeNs: mNs, size: Int64(st.st_size), gapMinutes: gapMinutes, tzStamp: tzStamp)
+    private func resolveTimeTriples(
+        source: AgentSource,
+        files: [DiscoveredExternalFile],
+        gapMinutes: Int,
+        tzStamp: String,
+        timeZone: TimeZone,
+        startEpoch: Int? = nil,
+        endEpoch: Int? = nil
+    ) -> [NativeTimeIntervalTriple] {
+        let synced = ensureSyncedMappedCache(source: source, files: files, gapMinutes: gapMinutes, tzStamp: tzStamp, timeZone: timeZone)
+        guard let idx = synced.index else { return synced.fallbackEntries.flatMap(\.time) }
+
+        var out: [NativeTimeIntervalTriple] = []
+        for f in files {
+            let key = ExternalCacheKey(source: source, path: f.path)
+            guard let slot = idx.byKey[key] else { continue }
+            let hdr = idx.headers[slot]
+            guard Self.headerOverlapsWindow(hdr, startEpoch: startEpoch, endEpoch: endEpoch) else { continue }
+            if let ivs = idx.decodeTimeOnly(at: slot), !ivs.isEmpty {
+                out.append(contentsOf: ivs)
             }
         }
+        return out
+    }
+
+    private func resolveHeaderEntries(
+        source: AgentSource,
+        files: [DiscoveredExternalFile],
+        gapMinutes: Int,
+        tzStamp: String,
+        timeZone: TimeZone
+    ) -> [ExternalParsedFileEntry] {
+        let synced = ensureSyncedMappedCache(source: source, files: files, gapMinutes: gapMinutes, tzStamp: tzStamp, timeZone: timeZone)
+        guard let idx = synced.index else { return synced.fallbackEntries }
+
+        var out: [ExternalParsedFileEntry] = []
+        out.reserveCapacity(files.count)
+        for f in files {
+            let key = ExternalCacheKey(source: source, path: f.path)
+            if let slot = idx.byKey[key] {
+                out.append(idx.decodeHeaderOnly(at: slot))
+            }
+        }
+        return out
     }
 
     private func parseSingleFile(
@@ -1250,7 +1548,7 @@ final class ExternalUsageScanner: @unchecked Sendable {
         }
     }
 
-    private func storeYearCache(_ days: [String: Int], for key: YearCacheKey) {
+    private func storeYearCache(_ days: [String: DayTimeUsage], for key: YearCacheKey) {
         stateLock.withLock {
             if yearCache[key] == nil {
                 yearCacheOrder.append(key)

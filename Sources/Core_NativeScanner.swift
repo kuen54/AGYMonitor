@@ -379,13 +379,56 @@ public struct NativePricingCatalog: Equatable, Sendable {
         }
 
         var entries: [String: NativeTokenRates] = [:]
+        entries.reserveCapacity(1024)
         var newestSonnet: (ver: (major: Int, minor: Int), key: String)? = nil
         var topKeyCount = 0
 
+        @inline(__always)
+        func isLookupReachableRawKey(_ start: Int, _ end: Int) -> Bool {
+            var slashPos = -1
+            var p = start
+            while p < end {
+                if buf[p] == 0x2F { slashPos = p; break }
+                p &+= 1
+            }
+            if slashPos < 0 { return true }
+            let prefixLen = (slashPos &- start) &+ 1
+            switch prefixLen {
+            case 7:
+                return NativeJSONScanner.eqASCII(buf, start, slashPos &+ 1, "gemini/")
+                    || NativeJSONScanner.eqASCII(buf, start, slashPos &+ 1, "openai/")
+            case 8:
+                return NativeJSONScanner.eqASCII(buf, start, slashPos &+ 1, "bedrock/")
+            case 10:
+                return NativeJSONScanner.eqASCII(buf, start, slashPos &+ 1, "vertex_ai/")
+                    || NativeJSONScanner.eqASCII(buf, start, slashPos &+ 1, "anthropic/")
+            case 11:
+                return NativeJSONScanner.eqASCII(buf, start, slashPos &+ 1, "openrouter/")
+            case 5 where end &- start >= 12:
+                return NativeJSONScanner.eqASCII(buf, start, start &+ 12, "groq/openai/")
+            case 12 where end &- start >= 19:
+                return NativeJSONScanner.eqASCII(buf, start, start &+ 19, "together_ai/openai/")
+            default:
+                return false
+            }
+        }
+
         while i < end {
             NativeJSONScanner.skipWS(buf, &i, end)
-            guard let kRange = NativeJSONScanner.scanString(buf, &i, end),
-                  let key = NativeJSONScanner.decodeString(buf, kRange) else { return nil }
+            guard let kRange = NativeJSONScanner.scanString(buf, &i, end) else { return nil }
+            let keepKey: Bool = kRange.escaped ? true : isLookupReachableRawKey(kRange.start, kRange.end)
+            let keyOpt: String?
+            if keepKey {
+                guard let decodedKey = NativeJSONScanner.decodeString(buf, kRange) else { return nil }
+                keyOpt = decodedKey
+            } else {
+                var vp = kRange.start
+                while vp < kRange.end && buf[vp] < 0x80 { vp &+= 1 }
+                if vp < kRange.end {
+                    guard String(bytes: UnsafeBufferPointer(rebasing: buf[kRange.start..<kRange.end]), encoding: .utf8) != nil else { return nil }
+                }
+                keyOpt = nil
+            }
             NativeJSONScanner.skipWS(buf, &i, end)
             guard i < end, buf[i] == 0x3A else { return nil }
             i &+= 1
@@ -393,7 +436,7 @@ public struct NativePricingCatalog: Equatable, Sendable {
             guard i < end else { return nil }
 
             topKeyCount &+= 1
-            if key.hasPrefix("claude-sonnet-"), let ver = parseSonnetVersion(key) {
+            if let key = keyOpt, key.hasPrefix("claude-sonnet-"), let ver = parseSonnetVersion(key) {
                 if newestSonnet == nil || ver.major > newestSonnet!.ver.major || (ver.major == newestSonnet!.ver.major && ver.minor > newestSonnet!.ver.minor) {
                     newestSonnet = (ver, key)
                 }
@@ -401,14 +444,18 @@ public struct NativePricingCatalog: Equatable, Sendable {
 
             if buf[i] == 0x7B {
                 guard let parsed = parseLiteLLMEntryObject(buf, &i, end) else { return nil }
-                if let rates = parsed.rates {
-                    entries[key] = rates
-                } else {
-                    entries.removeValue(forKey: key)
+                if let key = keyOpt {
+                    if let rates = parsed.rates {
+                        entries[key] = rates
+                    } else {
+                        entries.removeValue(forKey: key)
+                    }
                 }
             } else {
                 guard NativeJSONScanner.skipValue(buf, &i, end, depth: 1) else { return nil }
-                entries.removeValue(forKey: key)
+                if let key = keyOpt {
+                    entries.removeValue(forKey: key)
+                }
             }
 
             NativeJSONScanner.skipWS(buf, &i, end)
@@ -4132,12 +4179,12 @@ public enum NativeScannerLogic {
         )
     }
 
-    public static func aggregateYearTime(
+    public static func aggregateYearTimeIntervals(
         entries: [(file: NativeDiscoveredFile, entry: NativeParsedFileEntry)],
         year: Int,
         gapMinutes: Int = defaultGapMinutes,
         timeZone: TimeZone = .current
-    ) -> [String: Int] {
+    ) -> [String: DayTimeUsage] {
         guard (1970...9998).contains(year) else { return [:] }
         var byConv: [String: [NativeParsedFileEntry]] = [:]
         byConv.reserveCapacity(entries.count)
@@ -4158,8 +4205,17 @@ public enum NativeScannerLogic {
         }
         let startKey = AppDate.formatDayKey(year: year, month: 1, day: 1)
         let endKey = AppDate.formatDayKey(year: year &+ 1, month: 1, day: 1)
-        let days = buildTimeDays(triples, startDayKey: startKey, endExclusiveDayKey: endKey, gapMinutes: gapMinutes, timeZone: timeZone)
-        return days.mapValues(\.totalSeconds)
+        return buildTimeDays(triples, startDayKey: startKey, endExclusiveDayKey: endKey, gapMinutes: gapMinutes, timeZone: timeZone)
+    }
+
+    public static func aggregateYearTime(
+        entries: [(file: NativeDiscoveredFile, entry: NativeParsedFileEntry)],
+        year: Int,
+        gapMinutes: Int = defaultGapMinutes,
+        timeZone: TimeZone = .current
+    ) -> [String: Int] {
+        aggregateYearTimeIntervals(entries: entries, year: year, gapMinutes: gapMinutes, timeZone: timeZone)
+            .mapValues(\.totalSeconds)
     }
 
     public static func timeZoneStamp(for tz: TimeZone) -> String {

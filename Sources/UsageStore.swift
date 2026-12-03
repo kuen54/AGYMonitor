@@ -1383,40 +1383,67 @@ class UsageStore: ObservableObject {
             }
 
             let (scannedOpt, hasLocalMap, weekStart): ([AgentSource: ScanResults]?, [AgentSource: Bool], String?) = autoreleasepool {
-                let (monthUsage, daily, monthTime) = self.fetchMonthData("month", yearMonth: ym, now: now)
-                guard let validMonth = monthUsage else { return (nil, [.antigravity: false], nil) }
-                let t = AppDate.deriveToday(daily, now: now)
-                var w = AppDate.deriveWeek(daily, now: now), crossTime: TimeData?
                 let ws = monday.map(AppDate.dayKey)
-                if let monday = monday, let sk = ws, AppDate.monthKey(monday) != ym {
-                    if let crossReport = self.usageScanner.scanRange("\(sk):\(AppDate.dayKey(now))", now: now),
-                       crossReport.period.cost >= w.cost {
-                        w = crossReport.period
-                        crossTime = crossReport.time
-                    } else { fp = nil }
-                }
-                let agyRes = ScanResults(today: t, week: w, month: validMonth, daily: daily, time: UsageParser.mergeTimeData(base: monthTime, override: crossTime))
-                var bySource: [AgentSource: ScanResults] = [.antigravity: agyRes]
-                var localFlags: [AgentSource: Bool] = [.antigravity: true]
                 let zero = PeriodUsage(cost: 0, models: [], totalMessages: 0, totalTokens: 0)
+                let extSources = enabledSources.filter { $0 != .antigravity }
 
-                for src in enabledSources where src != .antigravity {
-                    if let ext = ExternalUsageScanner.shared.scanSource(src, rangeSpec: "month", now: now) {
-                        let extDaily = ext.dailyBreakdown(forYearMonth: ym)
-                        let extToday = Self.deriveExternalToday(ext.allDays, now: now)
-                        var extWeek = Self.deriveExternalWeek(ext.allDays, now: now)
-                        var extTime: TimeData? = ext.time
-                        if let monday = monday, let sk = ws, AppDate.monthKey(monday) != ym {
-                            if let crossExt = ExternalUsageScanner.shared.scanSource(src, rangeSpec: "\(sk):\(AppDate.dayKey(now))", now: now) {
-                                if crossExt.period.cost >= extWeek.cost { extWeek = crossExt.period }
-                                extTime = UsageParser.mergeTimeData(base: extTime, override: crossExt.time)
+                var extResults: [AgentSource: (ScanResults, Bool)] = [:]
+                let extLock = NSLock()
+                let extGroup = DispatchGroup()
+                if !extSources.isEmpty {
+                    extGroup.enter()
+                    DispatchQueue.global(qos: .utility).async {
+                        var localExt: [AgentSource: (ScanResults, Bool)] = [:]
+                        for src in extSources {
+                            autoreleasepool {
+                                if let ext = ExternalUsageScanner.shared.scanSource(src, rangeSpec: "month", now: now) {
+                                    let extDaily = ext.dailyBreakdown(forYearMonth: ym)
+                                    let extToday = Self.deriveExternalToday(ext.allDays, now: now)
+                                    var extWeek = Self.deriveExternalWeek(ext.allDays, now: now)
+                                    var extTime: TimeData? = ext.time
+                                    if let monday = monday, let sk = ws, AppDate.monthKey(monday) != ym {
+                                        if let crossExt = ExternalUsageScanner.shared.scanSource(src, rangeSpec: "\(sk):\(AppDate.dayKey(now))", now: now) {
+                                            if crossExt.period.cost >= extWeek.cost { extWeek = crossExt.period }
+                                            extTime = UsageParser.mergeTimeData(base: extTime, override: crossExt.time)
+                                        }
+                                    }
+                                    localExt[src] = (ScanResults(today: extToday, week: extWeek, month: ext.period, daily: extDaily, time: extTime), ext.hasAnyLocalData)
+                                } else {
+                                    localExt[src] = (ScanResults(today: zero, week: zero, month: zero, daily: nil, time: nil), ExternalUsageScanner.shared.hasLocalData(for: src))
+                                }
                             }
                         }
-                        bySource[src] = ScanResults(today: extToday, week: extWeek, month: ext.period, daily: extDaily, time: extTime)
-                        localFlags[src] = ext.hasAnyLocalData
-                    } else {
-                        bySource[src] = ScanResults(today: zero, week: zero, month: zero, daily: nil, time: nil)
-                        localFlags[src] = ExternalUsageScanner.shared.hasLocalData(for: src)
+                        extLock.withLock { extResults = localExt }
+                        extGroup.leave()
+                    }
+                }
+
+                let agyPair: (res: ScanResults?, clearFP: Bool) = autoreleasepool {
+                    let (monthUsage, daily, monthTime) = self.fetchMonthData("month", yearMonth: ym, now: now)
+                    guard let validMonth = monthUsage else { return (nil, false) }
+                    let t = AppDate.deriveToday(daily, now: now)
+                    var w = AppDate.deriveWeek(daily, now: now), crossTime: TimeData?
+                    var clear = false
+                    if let monday = monday, let sk = ws, AppDate.monthKey(monday) != ym {
+                        if let crossReport = self.usageScanner.scanRange("\(sk):\(AppDate.dayKey(now))", now: now),
+                           crossReport.period.cost >= w.cost {
+                            w = crossReport.period
+                            crossTime = crossReport.time
+                        } else { clear = true }
+                    }
+                    return (ScanResults(today: t, week: w, month: validMonth, daily: daily, time: UsageParser.mergeTimeData(base: monthTime, override: crossTime)), clear)
+                }
+                if !extSources.isEmpty { extGroup.wait() }
+                if agyPair.clearFP { fp = nil }
+                guard let agyRes = agyPair.res else { return (nil, [.antigravity: false], nil) }
+                var bySource: [AgentSource: ScanResults] = [.antigravity: agyRes]
+                var localFlags: [AgentSource: Bool] = [.antigravity: true]
+
+                let finishedExt = extLock.withLock { extResults }
+                for src in extSources {
+                    if let pair = finishedExt[src] {
+                        bySource[src] = pair.0
+                        localFlags[src] = pair.1
                     }
                 }
                 return (bySource, localFlags, ws)
@@ -1521,28 +1548,34 @@ class UsageStore: ObservableObject {
         let enabledSources = dataSources.orderedEnabledSources
         scannerQueue.async { [weak self] in
             guard let self = self else { return }
-            let parsed = self.usageScanner.scanYearTime(year: year)
-            var extBySource: [(AgentSource, [String: Int])] = []
+            let parsed = self.usageScanner.scanYearTimeIntervals(year: year)
+            var extBySource: [(AgentSource, [String: DayTimeUsage])] = []
             for src in enabledSources where src != .antigravity {
-                if let extDays = ExternalUsageScanner.shared.scanYearTime(source: src, year: year), !extDays.isEmpty {
+                if let extDays = ExternalUsageScanner.shared.scanYearTimeIntervals(source: src, year: year), !extDays.isEmpty {
                     extBySource.append((src, extDays))
                 }
             }
             DispatchQueue.main.async { [weak self] in
                 guard let self = self else { return }
-                let agyDays: [String: Int]? = (parsed?.year == year) ? parsed?.days : nil
-                var rawDicts: [[String: Int]] = []
-                if let agyDays { rawDicts.append(agyDays) }
-                for (src, extDays) in extBySource where self.dataSources.isEnabled(src) {
-                    rawDicts.append(extDays)
+                let gap = parsed?.gapMinutes ?? NativeScannerLogic.defaultGapMinutes
+                let agyDays: [String: DayTimeUsage]? = (parsed?.year == year) ? parsed?.days : nil
+                var timeDataItems: [TimeData] = []
+                if let agyDays, !agyDays.isEmpty {
+                    timeDataItems.append(TimeData(gapMinutes: gap, days: agyDays))
                 }
-                let combinedRaw = ExternalParsersLogic.combineYearTimeDays(rawDicts)
+                for (src, extDays) in extBySource where self.dataSources.isEnabled(src) {
+                    timeDataItems.append(TimeData(gapMinutes: gap, days: extDays))
+                }
+                let combinedRaw: [String: Int] = ExternalParsersLogic.combineTimeData(timeDataItems, gapMinutes: gap)?
+                    .days.mapValues(\.totalSeconds) ?? [:]
 
                 if agyDays != nil || !extBySource.isEmpty {
                     if self.archiveHistoryLocally {
-                        if let agyDays { self.archive.mergeYearSeconds(agyDays, for: .antigravity) }
+                        if let agyDays, !agyDays.isEmpty {
+                            self.archive.merge(daily: nil, time: TimeData(gapMinutes: gap, days: agyDays), for: .antigravity)
+                        }
                         for (src, extDays) in extBySource where self.dataSources.isEnabled(src) {
-                            self.archive.mergeYearSeconds(extDays, for: src)
+                            self.archive.merge(daily: nil, time: TimeData(gapMinutes: gap, days: extDays), for: src)
                         }
                         let ov = self.archive.yearSeconds(year: year, sources: self.dataSources.enabledSources)
                         completion((ov.isEmpty ? combinedRaw : ov, false))

@@ -246,12 +246,13 @@ public enum SessionLogic {
     public static func isCodexProcess(comm: String) -> Bool {
         let trimmed = CoreKit.trim(comm)
         guard !trimmed.isEmpty else { return false }
+        let low = trimmed.lowercased()
+        if low.hasSuffix("/codex.app/contents/macos/codex") { return false }
         let base = (trimmed as NSString).lastPathComponent.lowercased()
         if base == "codex" || base == "codex-cli" { return true }
         if base.hasPrefix("codex-") && (base.contains("darwin") || base.contains("apple") || base.contains("aarch64") || base.contains("x86_64")) {
             return true
         }
-        let low = trimmed.lowercased()
         return low.contains("/codexcli.app/contents/macos/codex")
     }
     public static func isClaudeProcess(comm: String) -> Bool {
@@ -371,7 +372,16 @@ public enum SessionLogic {
     }
 
     public static func parseWorkspaceURIsJSON(_ jsonString: String?) -> [String] {
-        guard let s = CoreKit.nonEmpty(jsonString), let data = s.data(using: .utf8),
+        guard let s = CoreKit.nonEmpty(jsonString) else { return [] }
+        if s == "[]" { return [] }
+        // Zero-ObjC fast path for standard single-element `["file:///..."]` without escapes
+        if s.hasPrefix("[\""), s.hasSuffix("\"]"), s.count >= 4 {
+            let inner = s.dropFirst(2).dropLast(2)
+            if !inner.contains("\"") && !inner.contains("\\") {
+                return workspacePath(fromURI: String(inner)).map { [$0] } ?? []
+            }
+        }
+        guard let data = s.data(using: .utf8),
               let arr = try? JSONSerialization.jsonObject(with: data) as? [String] else { return [] }
         return arr.compactMap(workspacePath(fromURI:))
     }

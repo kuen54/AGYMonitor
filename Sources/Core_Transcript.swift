@@ -98,6 +98,10 @@ public enum TranscriptParse {
         }
     }
 
+    public static func scanBuffer(_ buf: UnsafeBufferPointer<UInt8>, fileMtime: TimeInterval? = nil) -> TranscriptSummary {
+        scanBytes(buf, fileMtime: fileMtime)
+    }
+
     public static func scan(text: String, fileMtime: TimeInterval? = nil) -> TranscriptSummary {
         AppDate.withReadOnlyUTF8(text) { scanBytes($0, fileMtime: fileMtime) }
     }

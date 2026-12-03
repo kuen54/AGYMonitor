@@ -144,9 +144,10 @@ public struct CodexRawLedgerEvent: Codable, Equatable, Hashable, Sendable {
     public var kind: CodexRawEventKind
     public var model: String?
     public var cwd: String?
-    public var turnId: String?
-    public var responseId: String?
-    public var threadId: String?
+    public var turnHash: UInt64
+    public var respHashLo: UInt64
+    public var respHashHi: UInt64
+    public var threadHash: UInt64
     public var usage: CodexUsageCounts?
     public var totalUsage: CodexUsageCounts?
     public var hadInvalidUsage: Bool
@@ -158,9 +159,10 @@ public struct CodexRawLedgerEvent: Codable, Equatable, Hashable, Sendable {
         kind: CodexRawEventKind,
         model: String? = nil,
         cwd: String? = nil,
-        turnId: String? = nil,
-        responseId: String? = nil,
-        threadId: String? = nil,
+        turnHash: UInt64 = 0,
+        respHashLo: UInt64 = 0,
+        respHashHi: UInt64 = 0,
+        threadHash: UInt64 = 0,
         usage: CodexUsageCounts? = nil,
         totalUsage: CodexUsageCounts? = nil,
         hadInvalidUsage: Bool = false,
@@ -171,13 +173,46 @@ public struct CodexRawLedgerEvent: Codable, Equatable, Hashable, Sendable {
         self.kind = kind
         self.model = model
         self.cwd = cwd
-        self.turnId = turnId
-        self.responseId = responseId
-        self.threadId = threadId
+        self.turnHash = turnHash
+        self.respHashLo = respHashLo
+        self.respHashHi = respHashHi
+        self.threadHash = threadHash
         self.usage = usage
         self.totalUsage = totalUsage
         self.hadInvalidUsage = hadInvalidUsage
         self.hadInvalidTotal = hadInvalidTotal
+    }
+
+    public init(
+        epochSec: Int,
+        microsec: Int = 0,
+        kind: CodexRawEventKind,
+        model: String? = nil,
+        cwd: String? = nil,
+        turnId: String?,
+        responseId: String? = nil,
+        threadId: String? = nil,
+        usage: CodexUsageCounts? = nil,
+        totalUsage: CodexUsageCounts? = nil,
+        hadInvalidUsage: Bool = false,
+        hadInvalidTotal: Bool = false
+    ) {
+        let r128 = ExternalParsersLogic.nonZeroHash128(responseId)
+        self.init(
+            epochSec: epochSec,
+            microsec: microsec,
+            kind: kind,
+            model: model,
+            cwd: cwd,
+            turnHash: ExternalParsersLogic.nonZeroHash64(turnId),
+            respHashLo: r128.lo,
+            respHashHi: r128.hi,
+            threadHash: ExternalParsersLogic.nonZeroHash64(threadId),
+            usage: usage,
+            totalUsage: totalUsage,
+            hadInvalidUsage: hadInvalidUsage,
+            hadInvalidTotal: hadInvalidTotal
+        )
     }
 }
 
@@ -249,6 +284,116 @@ public struct ExternalParsedFileEntry: Equatable, Sendable {
         self.claudeAggNoTs = claudeAggNoTs
         self.claudeCliffs = claudeCliffs
         self.claudeCliffsNoTs = claudeCliffsNoTs
+    }
+
+    public var hasForeignCodexThread: Bool {
+        guard source == .codex else { return false }
+        let sidHash = ExternalParsersLogic.nonZeroHash64(sessionId)
+        return codexEvents.contains { ev in
+            ev.kind == .tokenUsageRecord && ev.threadHash != sidHash
+        }
+    }
+}
+
+public struct ExternalCacheHeaderSlot: Sendable {
+    public let source: AgentSource
+    public let path: String
+    public let inode: UInt64
+    public let mtimeNs: Int64
+    public let size: Int64
+    public let sessionId: String
+    public let sessionIdHash: UInt64
+    public let cwd: String
+    public let firstMsg: String
+    public let firstTsEpoch: Int?
+    public let lastTsEpoch: Int?
+    public let isSubagent: Bool
+    public let hasForeignCodexThread: Bool
+    public let hasOwnCodexThread: Bool
+    public let hasZeroCodexThreadHash: Bool
+    public let foreignCodexThreadHashes: [UInt64]
+    public let stepCount: Int
+    public let payloadStart: Int
+    public let timeLen: Int
+    public let payloadEnd: Int
+}
+
+public final class ExternalMappedCacheIndex: @unchecked Sendable {
+    public let mappedData: Data
+    public let pool: [String]
+    public let headers: [ExternalCacheHeaderSlot]
+    public let byKey: [ExternalCacheKey: Int]
+
+    init(
+        mappedData: Data,
+        pool: [String],
+        headers: [ExternalCacheHeaderSlot],
+        byKey: [ExternalCacheKey: Int]
+    ) {
+        self.mappedData = mappedData
+        self.pool = pool
+        self.headers = headers
+        self.byKey = byKey
+    }
+
+    public func decodeHeaderOnly(at index: Int) -> ExternalParsedFileEntry {
+        let h = headers[index]
+        return ExternalParsedFileEntry(
+            source: h.source,
+            path: h.path,
+            inode: h.inode,
+            mtimeNs: h.mtimeNs,
+            size: h.size,
+            sessionId: h.sessionId,
+            cwd: h.cwd,
+            firstMsg: h.firstMsg,
+            firstTsEpoch: h.firstTsEpoch,
+            lastTsEpoch: h.lastTsEpoch,
+            isSubagent: h.isSubagent,
+            stepCount: h.stepCount
+        )
+    }
+
+    public func decodeTimeOnly(at index: Int) -> [NativeTimeIntervalTriple]? {
+        let h = headers[index]
+        return ExternalParsersLogic.decodeMappedTimeSlice(mappedData: mappedData, header: h, pool: pool)
+    }
+
+    @discardableResult
+    public func appendCodexEvents(at index: Int, into buffer: inout [CodexRawLedgerEvent]) -> Bool {
+        let h = headers[index]
+        return ExternalParsersLogic.appendMappedCodexEvents(mappedData: mappedData, header: h, pool: pool, into: &buffer)
+    }
+
+    public func decodeFullEntry(at index: Int) -> ExternalParsedFileEntry? {
+        let h = headers[index]
+        return ExternalParsersLogic.decodeMappedFullEntry(mappedData: mappedData, header: h, pool: pool)
+    }
+}
+
+public struct ExternalCacheBuilder {
+    fileprivate var body = ExternalParsersLogic.BinaryWriter(capacity: 65_536)
+    fileprivate var pool = ExternalParsersLogic.StringInternPool()
+    fileprivate var timeScratch = ExternalParsersLogic.BinaryWriter(capacity: 256)
+    fileprivate var eventsScratch = ExternalParsersLogic.BinaryWriter(capacity: 2_048)
+    fileprivate var entryCount: Int = 0
+
+    public init(estimatedBytes: Int = 524_288) {
+        body = ExternalParsersLogic.BinaryWriter(capacity: max(65_536, estimatedBytes))
+    }
+
+    public mutating func appendEntry(_ e: ExternalParsedFileEntry) {
+        guard e.source != .antigravity else { return }
+        ExternalParsersLogic.writeCacheEntry(e, into: &body, pool: &pool, timeScratch: &timeScratch, eventsScratch: &eventsScratch)
+        entryCount &+= 1
+    }
+
+    public func finalize(tzStamp: String, gapMinutes: Int = NativeScannerLogic.defaultGapMinutes) -> Data {
+        ExternalParsersLogic.finalizeCacheBinary(bodyBytes: body.bytes, pool: pool, entryCount: entryCount, tzStamp: tzStamp, gapMinutes: gapMinutes)
+    }
+
+    public func writeAtomically(toPath path: String, tzStamp: String, gapMinutes: Int = NativeScannerLogic.defaultGapMinutes) -> Bool {
+        ExternalParsersLogic.writeCacheBinaryAtomically(bodyBytes: body.bytes, pool: pool, entryCount: entryCount, tzStamp: tzStamp, gapMinutes: gapMinutes, toPath: path)
     }
 }
 
@@ -850,7 +995,53 @@ private enum ExtJSONScanner {
 
 public enum ExternalParsersLogic {
     public static let cacheMagic: [UInt8] = Array("AGYX".utf8)
-    public static let cacheFormatVersion: UInt32 = 1
+    public static let cacheFormatVersion: UInt32 = 4
+
+    @inline(__always)
+    public static func nonZeroHash64(_ s: String?) -> UInt64 {
+        guard let s, !s.isEmpty else { return 0 }
+        return AppDate.withReadOnlyUTF8(s) { buf in
+            guard let base = buf.baseAddress else { return 0 }
+            return nonZeroHash64Bytes(base, count: buf.count)
+        }
+    }
+
+    @inline(__always)
+    fileprivate static func nonZeroHash64Bytes(_ ptr: UnsafePointer<UInt8>, count: Int) -> UInt64 {
+        guard count > 0 else { return 0 }
+        var h: UInt64 = 0xCBF2_9CE4_8422_2325
+        var i = 0
+        while i < count {
+            h = (h ^ UInt64(ptr[i])) &* 0x0000_0100_0000_01B3
+            i &+= 1
+        }
+        return h == 0 ? 1 : h
+    }
+
+    @inline(__always)
+    public static func nonZeroHash128(_ s: String?) -> (lo: UInt64, hi: UInt64) {
+        guard let s, !s.isEmpty else { return (0, 0) }
+        return AppDate.withReadOnlyUTF8(s) { buf in
+            guard let base = buf.baseAddress else { return (0, 0) }
+            return nonZeroHash128Bytes(base, count: buf.count)
+        }
+    }
+
+    @inline(__always)
+    fileprivate static func nonZeroHash128Bytes(_ ptr: UnsafePointer<UInt8>, count: Int) -> (lo: UInt64, hi: UInt64) {
+        guard count > 0 else { return (0, 0) }
+        var h1: UInt64 = 0xCBF2_9CE4_8422_2325
+        var h2: UInt64 = 0x8422_2325_CBF2_9CE4
+        var i = 0
+        while i < count {
+            let b = UInt64(ptr[i])
+            h1 = (h1 ^ b) &* 0x0000_0100_0000_01B3
+            h2 = (h2 ^ (b &+ 0x9E37_79B9)) &* 0xBF58_476D_1CE4_E5B9
+            i &+= 1
+        }
+        if h1 == 0 && h2 == 0 { h1 = 1 }
+        return (h1, h2)
+    }
 
     private static let timeEpochMin = 0
     private static let timeEpochMax = 253_370_764_800 // 9999-01-01T00:00:00Z
@@ -1306,9 +1497,10 @@ public enum ExternalParsersLogic {
         var sessionId: String?
         var cwd: String?
         var model: String?
-        var turnId: String?
-        var responseId: String?
-        var threadId: String?
+        var turnHash: UInt64 = 0
+        var respHashLo: UInt64 = 0
+        var respHashHi: UInt64 = 0
+        var threadHash: UInt64 = 0
         var payloadType: String?
         var usage: CodexUsageCounts?
         var totalUsage: CodexUsageCounts?
@@ -1452,6 +1644,30 @@ public enum ExternalParsersLogic {
                 return (ExtJSONScanner.skipValue(buf, &i, end, depth: 2), nil)
             }
 
+            @inline(__always) func readOptHash64() -> (ok: Bool, val: UInt64) {
+                if buf[i] == 0x22 {
+                    guard let sr = ExtJSONScanner.scanString(buf, &i, end) else { return (false, 0) }
+                    if !sr.escaped, let base = buf.baseAddress {
+                        return (true, nonZeroHash64Bytes(base.advanced(by: sr.start), count: sr.end &- sr.start))
+                    }
+                    return (true, nonZeroHash64(ExtJSONScanner.decodeString(buf, sr)))
+                }
+                return (ExtJSONScanner.skipValue(buf, &i, end, depth: 2), 0)
+            }
+
+            @inline(__always) func readOptHash128() -> (ok: Bool, lo: UInt64, hi: UInt64) {
+                if buf[i] == 0x22 {
+                    guard let sr = ExtJSONScanner.scanString(buf, &i, end) else { return (false, 0, 0) }
+                    if !sr.escaped, let base = buf.baseAddress {
+                        let h = nonZeroHash128Bytes(base.advanced(by: sr.start), count: sr.end &- sr.start)
+                        return (true, h.lo, h.hi)
+                    }
+                    let h = nonZeroHash128(ExtJSONScanner.decodeString(buf, sr))
+                    return (true, h.lo, h.hi)
+                }
+                return (ExtJSONScanner.skipValue(buf, &i, end, depth: 2), 0, 0)
+            }
+
             switch fk {
             case 1:
                 let r = readOptStr(); guard r.ok else { return nil }
@@ -1466,14 +1682,14 @@ public enum ExternalParsersLogic {
                 let r = readOptStr(); guard r.ok else { return nil }
                 if let s = r.val, !s.isEmpty { p.model = s }
             case 5:
-                let r = readOptStr(); guard r.ok else { return nil }
-                if let s = r.val, !s.isEmpty { p.turnId = s }
+                let r = readOptHash64(); guard r.ok else { return nil }
+                if r.val != 0 { p.turnHash = r.val }
             case 6:
-                let r = readOptStr(); guard r.ok else { return nil }
-                if let s = r.val, !s.isEmpty { p.responseId = s }
+                let r = readOptHash128(); guard r.ok else { return nil }
+                if r.lo != 0 || r.hi != 0 { p.respHashLo = r.lo; p.respHashHi = r.hi }
             case 7:
-                let r = readOptStr(); guard r.ok else { return nil }
-                if let s = r.val, !s.isEmpty { p.threadId = s }
+                let r = readOptHash64(); guard r.ok else { return nil }
+                if r.val != 0 { p.threadHash = r.val }
             case 8:
                 let r = readOptStr(); guard r.ok else { return nil }
                 p.payloadType = r.val
@@ -1910,16 +2126,17 @@ public enum ExternalParsersLogic {
                         currentBucket = b
                         modelEvents.append((fast.ts.epochSec, b))
                     }
+                    let cwdOv = (pl.cwd == cwd) ? nil : pl.cwd
                     codexEvents.append(CodexRawLedgerEvent(
                         epochSec: fast.ts.epochSec, microsec: fast.ts.microsec, kind: .turnContext,
-                        model: pl.model, cwd: pl.cwd, turnId: pl.turnId
+                        model: pl.model, cwd: cwdOv, turnHash: pl.turnHash
                     ))
                 case 3: // token_usage_record
                     if let cb = currentBucket { modelEvents.append((fast.ts.epochSec, cb)) }
                     stepCount &+= 1
                     codexEvents.append(CodexRawLedgerEvent(
                         epochSec: fast.ts.epochSec, microsec: fast.ts.microsec, kind: .tokenUsageRecord,
-                        turnId: pl.turnId, responseId: pl.responseId, threadId: pl.threadId,
+                        turnHash: pl.turnHash, respHashLo: pl.respHashLo, respHashHi: pl.respHashHi, threadHash: pl.threadHash,
                         usage: pl.usage, totalUsage: pl.totalUsage
                     ))
                 case 4: // event_msg
@@ -1974,16 +2191,17 @@ public enum ExternalParsersLogic {
                     currentBucket = b
                     modelEvents.append((ts.epochSec, b))
                 }
+                let cwdOv = (pl.cwd == cwd) ? nil : pl.cwd
                 codexEvents.append(CodexRawLedgerEvent(
                     epochSec: ts.epochSec, microsec: ts.microsec, kind: .turnContext,
-                    model: pl.model, cwd: pl.cwd, turnId: pl.turnId
+                    model: pl.model, cwd: cwdOv, turnHash: pl.turnHash
                 ))
             case 3:
                 if let cb = currentBucket { modelEvents.append((ts.epochSec, cb)) }
                 stepCount &+= 1
                 codexEvents.append(CodexRawLedgerEvent(
                     epochSec: ts.epochSec, microsec: ts.microsec, kind: .tokenUsageRecord,
-                    turnId: pl.turnId, responseId: pl.responseId, threadId: pl.threadId,
+                    turnHash: pl.turnHash, respHashLo: pl.respHashLo, respHashHi: pl.respHashHi, threadHash: pl.threadHash,
                     usage: pl.usage, totalUsage: pl.totalUsage
                 ))
             case 4:
@@ -2071,7 +2289,8 @@ public enum ExternalParsersLogic {
         // Prefer original threads (`thread_id == session_id`) when a fork includes copied response records.
         let orderedSessions: [(sid: String, order: Int, isOrig: Bool)] = sessionOrder.enumerated().map { idx, sid in
             let evs = sessions[sid]!.events
-            let isOrig = evs.contains { $0.kind == .tokenUsageRecord && $0.threadId == sid }
+            let sidHash = nonZeroHash64(sid)
+            let isOrig = sidHash != 0 && evs.contains { $0.kind == .tokenUsageRecord && $0.threadHash == sidHash }
             return (sid, idx, isOrig)
         }.sorted { a, b in
             if a.isOrig != b.isOrig { return a.isOrig && !b.isOrig }
@@ -2090,19 +2309,24 @@ public enum ExternalParsersLogic {
             return ldKey
         }
 
-        var globalResponseIds = Set<String>()
+        struct RespHash128: Hashable {
+            let lo: UInt64
+            let hi: UInt64
+        }
+
+        var globalResponseIds = Set<RespHash128>()
         var ledger: [CodexResolvedEvent] = []
-        ledger.reserveCapacity(1024)
+        ledger.reserveCapacity(min(1024, entries.count &* 8))
 
         for item in orderedSessions {
             let sid = item.sid
             let sess = sessions[sid]!
             guard !sess.events.isEmpty else { continue }
 
-            var recordTurns = Set<String?>()
+            var recordTurns = Set<UInt64>()
             for ev in sess.events where ev.kind == .tokenUsageRecord {
-                if let rid = ev.responseId, !rid.isEmpty, ev.usage != nil {
-                    recordTurns.insert(ev.turnId)
+                if (ev.respHashLo != 0 || ev.respHashHi != 0), ev.usage != nil {
+                    recordTurns.insert(ev.turnHash)
                 }
             }
 
@@ -2115,10 +2339,10 @@ public enum ExternalParsersLogic {
             var model = "unknown"
             var cwd = sess.cwd
             var previous: CodexUsageCounts? = nil
-            var currentTurn: String? = nil
+            var currentTurn: UInt64 = 0
             var seenRows = Set<CodexRawLedgerEvent>()
             seenRows.reserveCapacity(sortedEvents.count)
-            var turnModels: [String: String] = [:]
+            var turnModels: [UInt64: String] = [:]
             var legacyCheckpoints = Set<CodexUsageCounts>()
 
             // Sequential cache-cliff tracker per session
@@ -2133,21 +2357,21 @@ public enum ExternalParsersLogic {
                 case .turnContext:
                     model = (ev.model?.isEmpty == false) ? ev.model! : "unknown"
                     if let c = ev.cwd, !c.isEmpty { cwd = c }
-                    currentTurn = ev.turnId
-                    if let tid = currentTurn, !tid.isEmpty {
-                        turnModels[tid] = model
+                    currentTurn = ev.turnHash
+                    if currentTurn != 0 {
+                        turnModels[currentTurn] = model
                     }
                     continue
 
                 case .tokenUsageRecord:
-                    guard let rid = ev.responseId, !rid.isEmpty, let last = ev.usage else { continue }
-                    guard globalResponseIds.insert(rid).inserted else { continue }
+                    guard (ev.respHashLo != 0 || ev.respHashHi != 0), let last = ev.usage else { continue }
+                    guard globalResponseIds.insert(RespHash128(lo: ev.respHashLo, hi: ev.respHashHi)).inserted else { continue }
                     let delta = last
                     guard !delta.isAllZero else { continue }
                     guard delta.cachedInputTokens <= delta.inputTokens,
                           delta.reasoningOutputTokens <= delta.outputTokens else { continue }
 
-                    let evModel = ev.turnId.flatMap { turnModels[$0] } ?? model
+                    let evModel = (ev.turnHash != 0 ? turnModels[ev.turnHash] : nil) ?? model
                     let uncached = max(0, delta.inputTokens &- delta.cachedInputTokens)
                     let cr = delta.cachedInputTokens
                     let cw = delta.cacheWriteInputTokens
@@ -2219,14 +2443,14 @@ public enum ExternalParsersLogic {
                     }
 
                     // Turns with valid token_usage_records supersede legacy events while keeping baselines advancing.
-                    if !recordTurns.isEmpty && (recordTurns.contains(currentTurn) || recordTurns.contains(nil) || currentTurn == nil) {
+                    if !recordTurns.isEmpty && (recordTurns.contains(currentTurn) || recordTurns.contains(0) || currentTurn == 0) {
                         continue
                     }
                     guard !delta.isAllZero else { continue }
                     guard delta.cachedInputTokens <= delta.inputTokens,
                           delta.reasoningOutputTokens <= delta.outputTokens else { continue }
 
-                    let evModel = ev.turnId.flatMap { turnModels[$0] } ?? model
+                    let evModel = (ev.turnHash != 0 ? turnModels[ev.turnHash] : nil) ?? model
                     let uncached = max(0, delta.inputTokens &- delta.cachedInputTokens)
                     let cr = delta.cachedInputTokens
                     let cw = delta.cacheWriteInputTokens
@@ -3321,6 +3545,408 @@ public enum ExternalParsersLogic {
         )
     }
 
+    public static func streamCodexLedgerFromMapped(
+        index: ExternalMappedCacheIndex,
+        slots: [Int],
+        timeZone: TimeZone = .current,
+        emit: (CodexResolvedEvent) -> Void
+    ) {
+        guard !slots.isEmpty else { return }
+        let sortedSlots = slots.sorted { index.headers[$0].path < index.headers[$1].path }
+        var sessionOrder: [String] = []
+        var sessions: [String: (cwd: String, slots: [Int], isOrig: Bool)] = [:]
+        sessions.reserveCapacity(sortedSlots.count)
+
+        for slot in sortedSlots {
+            let h = index.headers[slot]
+            guard h.source == .codex else { continue }
+            if var cur = sessions[h.sessionId] {
+                if cur.cwd == "unknown" && h.cwd != "unknown" { cur.cwd = h.cwd }
+                if h.hasOwnCodexThread { cur.isOrig = true }
+                cur.slots.append(slot)
+                sessions[h.sessionId] = cur
+            } else {
+                sessionOrder.append(h.sessionId)
+                sessions[h.sessionId] = (cwd: h.cwd, slots: [slot], isOrig: h.hasOwnCodexThread)
+            }
+        }
+
+        let orderedSids: [String] = sessionOrder.enumerated().map { idx, sid in
+            (sid: sid, order: idx, isOrig: sessions[sid]!.isOrig)
+        }.sorted { a, b in
+            if a.isOrig != b.isOrig { return a.isOrig && !b.isOrig }
+            return a.order < b.order
+        }.map(\.sid)
+
+        let tzCache = ExternalDayBracketCache(timeZone: timeZone)
+        var ldS = -1, ldE = -1, ldKey = ""
+        @inline(__always) func dayKeyFor(_ ep: Int) -> String {
+            if !(ldS <= ep && ep < ldE) {
+                let br = tzCache.bracket(forEpoch: ep)
+                ldS = br.startUTC
+                ldE = br.endUTC
+                ldKey = br.dayKey
+            }
+            return ldKey
+        }
+
+        struct RespHash128: Hashable {
+            let lo: UInt64
+            let hi: UInt64
+        }
+
+        var globalResponseIds = Set<RespHash128>()
+        let scratchCap = min(1024, max(32, sortedSlots.count &* 48))
+        let turnCap = min(512, max(16, sortedSlots.count &* 24))
+        var evBuf: [CodexRawLedgerEvent] = []
+        evBuf.reserveCapacity(scratchCap)
+        var seenRows = Set<CodexRawLedgerEvent>(minimumCapacity: scratchCap)
+        var recordTurns = Set<UInt64>(minimumCapacity: turnCap)
+        var turnModels: [UInt64: String] = [:]
+        turnModels.reserveCapacity(turnCap)
+        var legacyCheckpoints = Set<CodexUsageCounts>(minimumCapacity: turnCap)
+
+        for sid in orderedSids {
+            let sess = sessions[sid]!
+            evBuf.removeAll(keepingCapacity: true)
+            for slot in sess.slots {
+                _ = index.appendCodexEvents(at: slot, into: &evBuf)
+            }
+            guard !evBuf.isEmpty else { continue }
+
+            recordTurns.removeAll(keepingCapacity: true)
+            for ev in evBuf where ev.kind == .tokenUsageRecord {
+                if (ev.respHashLo != 0 || ev.respHashHi != 0), ev.usage != nil {
+                    recordTurns.insert(ev.turnHash)
+                }
+            }
+
+            evBuf.sort { a, b in
+                if a.epochSec != b.epochSec { return a.epochSec < b.epochSec }
+                if a.microsec != b.microsec { return a.microsec < b.microsec }
+                return a.kind.rawValue < b.kind.rawValue
+            }
+
+            var model = "unknown"
+            var cwd = sess.cwd
+            var previous: CodexUsageCounts? = nil
+            var currentTurn: UInt64 = 0
+            seenRows.removeAll(keepingCapacity: true)
+            turnModels.removeAll(keepingCapacity: true)
+            legacyCheckpoints.removeAll(keepingCapacity: true)
+
+            var prevUncached = 0
+            var prevCacheRead = 0
+            var hasPrevTurn = false
+
+            for ev in evBuf {
+                guard seenRows.insert(ev).inserted else { continue }
+
+                switch ev.kind {
+                case .turnContext:
+                    model = (ev.model?.isEmpty == false) ? ev.model! : "unknown"
+                    if let c = ev.cwd, !c.isEmpty { cwd = c }
+                    currentTurn = ev.turnHash
+                    if currentTurn != 0 { turnModels[currentTurn] = model }
+                    continue
+
+                case .tokenUsageRecord:
+                    guard (ev.respHashLo != 0 || ev.respHashHi != 0), let last = ev.usage else { continue }
+                    guard globalResponseIds.insert(RespHash128(lo: ev.respHashLo, hi: ev.respHashHi)).inserted else { continue }
+                    let delta = last
+                    guard !delta.isAllZero,
+                          delta.cachedInputTokens <= delta.inputTokens,
+                          delta.reasoningOutputTokens <= delta.outputTokens else { continue }
+
+                    let evModel = (ev.turnHash != 0 ? turnModels[ev.turnHash] : nil) ?? model
+                    let uncached = max(0, delta.inputTokens &- delta.cachedInputTokens)
+                    let cr = delta.cachedInputTokens
+                    let cw = delta.cacheWriteInputTokens
+                    let out = delta.outputTokens
+                    let (isCliff, excess): (Bool, Int) = hasPrevTurn
+                        ? NativeScannerLogic.cacheCliffExcessTokens(prevInput: prevUncached, prevCacheRead: prevCacheRead, currInput: uncached, currCacheRead: cr)
+                        : (false, 0)
+                    prevUncached = uncached
+                    prevCacheRead = cr
+                    hasPrevTurn = true
+
+                    emit(CodexResolvedEvent(
+                        sessionId: sid, cwd: cwd, model: evModel, epochSec: ev.epochSec, dayKey: dayKeyFor(ev.epochSec),
+                        uncachedInputTokens: uncached, cacheReadTokens: cr, cacheWriteTokens: cw,
+                        outputTokens: out, reasoningOutputTokens: delta.reasoningOutputTokens,
+                        cliffExcessTokens: excess, isCacheCliff: isCliff
+                    ))
+
+                case .legacyTokenCount:
+                    if ev.hadInvalidTotal || ev.hadInvalidUsage { continue }
+                    let total = ev.totalUsage
+                    let last = ev.usage
+                    if total == nil && last == nil { continue }
+                    if let t = total {
+                        guard legacyCheckpoints.insert(t).inserted else { continue }
+                    }
+
+                    let delta: CodexUsageCounts
+                    if let t = total {
+                        if let prev = previous {
+                            if t.inputTokens < prev.inputTokens || t.outputTokens < prev.outputTokens || t.totalTokens < prev.totalTokens {
+                                delta = last ?? t
+                            } else {
+                                delta = CodexUsageCounts(
+                                    inputTokens: max(0, t.inputTokens &- prev.inputTokens),
+                                    cachedInputTokens: max(0, t.cachedInputTokens &- prev.cachedInputTokens),
+                                    cacheWriteInputTokens: max(0, t.cacheWriteInputTokens &- prev.cacheWriteInputTokens),
+                                    outputTokens: max(0, t.outputTokens &- prev.outputTokens),
+                                    reasoningOutputTokens: max(0, t.reasoningOutputTokens &- prev.reasoningOutputTokens),
+                                    totalTokens: max(0, t.totalTokens &- prev.totalTokens)
+                                )
+                            }
+                        } else {
+                            delta = last ?? t
+                        }
+                        previous = t
+                    } else {
+                        let d = last!
+                        delta = d
+                        let base = previous ?? .zero
+                        previous = CodexUsageCounts(
+                            inputTokens: base.inputTokens &+ d.inputTokens,
+                            cachedInputTokens: base.cachedInputTokens &+ d.cachedInputTokens,
+                            cacheWriteInputTokens: base.cacheWriteInputTokens &+ d.cacheWriteInputTokens,
+                            outputTokens: base.outputTokens &+ d.outputTokens,
+                            reasoningOutputTokens: base.reasoningOutputTokens &+ d.reasoningOutputTokens,
+                            totalTokens: base.totalTokens &+ d.totalTokens
+                        )
+                    }
+
+                    if !recordTurns.isEmpty && (recordTurns.contains(currentTurn) || recordTurns.contains(0) || currentTurn == 0) {
+                        continue
+                    }
+                    guard !delta.isAllZero,
+                          delta.cachedInputTokens <= delta.inputTokens,
+                          delta.reasoningOutputTokens <= delta.outputTokens else { continue }
+
+                    let evModel = (ev.turnHash != 0 ? turnModels[ev.turnHash] : nil) ?? model
+                    let uncached = max(0, delta.inputTokens &- delta.cachedInputTokens)
+                    let cr = delta.cachedInputTokens
+                    let cw = delta.cacheWriteInputTokens
+                    let out = delta.outputTokens
+                    let (isCliff, excess): (Bool, Int) = hasPrevTurn
+                        ? NativeScannerLogic.cacheCliffExcessTokens(prevInput: prevUncached, prevCacheRead: prevCacheRead, currInput: uncached, currCacheRead: cr)
+                        : (false, 0)
+                    prevUncached = uncached
+                    prevCacheRead = cr
+                    hasPrevTurn = true
+
+                    emit(CodexResolvedEvent(
+                        sessionId: sid, cwd: cwd, model: evModel, epochSec: ev.epochSec, dayKey: dayKeyFor(ev.epochSec),
+                        uncachedInputTokens: uncached, cacheReadTokens: cr, cacheWriteTokens: cw,
+                        outputTokens: out, reasoningOutputTokens: delta.reasoningOutputTokens,
+                        cliffExcessTokens: excess, isCacheCliff: isCliff
+                    ))
+                }
+            }
+        }
+    }
+
+    public static func aggregateFromMappedCache(
+        source: AgentSource,
+        index: ExternalMappedCacheIndex,
+        targetSlots: [Int],
+        timeSlots: [Int],
+        startDayKey: String,
+        endExclusiveDayKey: String,
+        pricing: NativePricingCatalog = .fallback,
+        homeDir: String = "",
+        gapMinutes: Int = NativeScannerLogic.defaultGapMinutes,
+        timeZone: TimeZone = .current
+    ) -> ExternalSourceScanReport {
+        if source != .codex {
+            let entries = targetSlots.compactMap { index.decodeFullEntry(at: $0) }
+            if entries.isEmpty {
+                return ExternalSourceScanReport(
+                    source: source,
+                    period: PeriodUsage(cost: 0, models: [], totalMessages: 0, totalTokens: 0),
+                    allDays: [],
+                    time: TimeData(gapMinutes: gapMinutes, days: [:]),
+                    hasAnyLocalData: true
+                )
+            }
+            return aggregate(
+                source: source, entries: entries, startDayKey: startDayKey, endExclusiveDayKey: endExclusiveDayKey,
+                pricing: pricing, homeDir: homeDir, gapMinutes: gapMinutes, timeZone: timeZone
+            )
+        }
+
+        var rateCache: [String: ExternalTokenRates] = [:]
+        @inline(__always) func ratesFor(_ model: String) -> ExternalTokenRates {
+            if let hit = rateCache[model] { return hit }
+            let r = lookupRates(for: model, source: .codex, pricing: pricing)
+            if rateCache.count < 256 { rateCache[model] = r }
+            return r
+        }
+
+        var wsNameCache: [String: String] = [:]
+        @inline(__always) func wsNameFor(_ cwd: String) -> String {
+            if let hit = wsNameCache[cwd] { return hit }
+            let name = ReplayLogic.resolveWorkspaceDisplayName(cwd, homeDir: homeDir)
+            wsNameCache[cwd] = name
+            return name
+        }
+
+        var grand: [ExternalModelBucket: BucketAccum] = [:]
+        var daysModels: [String: [ExternalModelBucket: BucketAccum]] = [:]
+        var dayCliffs: [String: (count: Int, cost: Double, comp: Double)] = [:]
+        var totalCliffs = 0
+        var totalCliffCost = 0.0, totalCliffComp = 0.0
+        var wsTotals: [String: WsAccum] = [:]
+        var dayWs: [String: [String: WsAccum]] = [:]
+        var sessWsTotals: [String: (ws: String, cost: Double, comp: Double, tokens: Int)] = [:]
+        var daySessWs: [String: [String: (ws: String, cost: Double, comp: Double, tokens: Int)]] = [:]
+
+        streamCodexLedgerFromMapped(index: index, slots: targetSlots, timeZone: timeZone) { ev in
+            guard startDayKey <= ev.dayKey && ev.dayKey < endExclusiveDayKey else { return }
+            let bucket = ExternalModelBucket.classify(ev.model, source: .codex)
+            let rates = ratesFor(ev.model)
+            let cost = rates.costUSD(
+                input: ev.uncachedInputTokens, output: ev.outputTokens,
+                cacheWrite: ev.cacheWriteTokens, cacheRead: ev.cacheReadTokens
+            )
+            let evTokens = ev.uncachedInputTokens &+ ev.outputTokens &+ ev.cacheWriteTokens &+ ev.cacheReadTokens
+
+            var g = grand[bucket] ?? BucketAccum()
+            g.inputTokens &+= ev.uncachedInputTokens
+            g.outputTokens &+= ev.outputTokens
+            g.cacheWrite &+= ev.cacheWriteTokens
+            g.cacheRead &+= ev.cacheReadTokens
+            g.messages &+= 1
+            g.addCost(cost)
+            grand[bucket] = g
+
+            var dm = daysModels[ev.dayKey] ?? [:]
+            var d = dm[bucket] ?? BucketAccum()
+            d.inputTokens &+= ev.uncachedInputTokens
+            d.outputTokens &+= ev.outputTokens
+            d.cacheWrite &+= ev.cacheWriteTokens
+            d.cacheRead &+= ev.cacheReadTokens
+            d.messages &+= 1
+            d.addCost(cost)
+            dm[bucket] = d
+            daysModels[ev.dayKey] = dm
+
+            if ev.isCacheCliff {
+                let diff = (rates.inputPerM * 1e-6) - (rates.cacheReadPerM * 1e-6)
+                let cCost = (ev.cliffExcessTokens > 0 && diff > 0) ? (Double(ev.cliffExcessTokens) * diff) : 0.0
+                totalCliffs &+= 1
+                neumaierAdd(&totalCliffCost, &totalCliffComp, cCost)
+                var dc = dayCliffs[ev.dayKey] ?? (0, 0.0, 0.0)
+                dc.count &+= 1
+                neumaierAdd(&dc.cost, &dc.comp, cCost)
+                dayCliffs[ev.dayKey] = dc
+            }
+
+            let ws = wsNameFor(ev.cwd)
+            var sw = sessWsTotals[ev.sessionId] ?? (ws, 0.0, 0.0, 0)
+            if sw.ws == "unknown" && ws != "unknown" { sw.ws = ws }
+            neumaierAdd(&sw.cost, &sw.comp, cost)
+            sw.tokens &+= evTokens
+            sessWsTotals[ev.sessionId] = sw
+
+            var dsMap = daySessWs[ev.dayKey] ?? [:]
+            var dsw = dsMap[ev.sessionId] ?? (ws, 0.0, 0.0, 0)
+            if dsw.ws == "unknown" && ws != "unknown" { dsw.ws = ws }
+            neumaierAdd(&dsw.cost, &dsw.comp, cost)
+            dsw.tokens &+= evTokens
+            dsMap[ev.sessionId] = dsw
+            daySessWs[ev.dayKey] = dsMap
+        }
+
+        for (_, sw) in sessWsTotals where sw.tokens > 0 || (sw.cost + sw.comp) > 0 {
+            var cur = wsTotals[sw.ws] ?? WsAccum()
+            cur.addCost(sw.cost + sw.comp)
+            cur.tokens &+= sw.tokens
+            cur.sessions &+= 1
+            wsTotals[sw.ws] = cur
+        }
+        for (dk, dsMap) in daySessWs {
+            var dwMap: [String: WsAccum] = [:]
+            for (_, sw) in dsMap where sw.tokens > 0 || (sw.cost + sw.comp) > 0 {
+                var cur = dwMap[sw.ws] ?? WsAccum()
+                cur.addCost(sw.cost + sw.comp)
+                cur.tokens &+= sw.tokens
+                cur.sessions &+= 1
+                dwMap[sw.ws] = cur
+            }
+            dayWs[dk] = dwMap
+        }
+
+        var timeTriples: [NativeTimeIntervalTriple] = []
+        for slot in timeSlots {
+            if let ivs = index.decodeTimeOnly(at: slot), !ivs.isEmpty {
+                timeTriples.append(contentsOf: ivs)
+            }
+        }
+        let timeDays = buildTimeDays(
+            timeTriples, startDayKey: startDayKey, endExclusiveDayKey: endExclusiveDayKey,
+            gapMinutes: gapMinutes, timeZone: timeZone
+        )
+
+        let grandFormatted = formatBuckets(grand)
+        let period = PeriodUsage(
+            cost: NativeScannerLogic.safeCost(grandFormatted.unroundedCost),
+            models: grandFormatted.models,
+            totalMessages: grandFormatted.totalMessages,
+            totalTokens: grandFormatted.totalTokens,
+            cacheCliffs: totalCliffs,
+            cacheCliffCost: NativeScannerLogic.safeCost(totalCliffCost + totalCliffComp),
+            workspaces: formatTopWorkspaces(wsTotals)
+        )
+
+        var allDays: [DailyUsage] = []
+        allDays.reserveCapacity(daysModels.count)
+        for dk in daysModels.keys.sorted() where AppDate.isValidDayKey(dk) {
+            let fm = formatBuckets(daysModels[dk]!)
+            guard !fm.models.isEmpty else { continue }
+            let dc = dayCliffs[dk]
+            let dayNum = AppDate.parseDayKeyComponents(dk)?.day ?? 0
+            allDays.append(DailyUsage(
+                dateString: dk, day: dayNum, cost: NativeScannerLogic.safeCost(fm.unroundedCost),
+                totalTokens: fm.totalTokens, models: fm.models, cacheCliffs: dc?.count ?? 0,
+                cacheCliffCost: NativeScannerLogic.safeCost(dc.map { $0.cost + $0.comp } ?? 0.0),
+                workspaces: formatTopWorkspaces(dayWs[dk] ?? [:])
+            ))
+        }
+
+        return ExternalSourceScanReport(
+            source: .codex, period: period, allDays: allDays,
+            time: TimeData(gapMinutes: gapMinutes, days: timeDays), hasAnyLocalData: true
+        )
+    }
+
+    public static func aggregateYearTimeIntervals(
+        source: AgentSource,
+        entries: [ExternalParsedFileEntry],
+        year: Int,
+        gapMinutes: Int = NativeScannerLogic.defaultGapMinutes,
+        timeZone: TimeZone = .current
+    ) -> [String: DayTimeUsage] {
+        guard (1970...9998).contains(year) else { return [:] }
+        let triples = entries.filter { $0.source == source }.flatMap(\.time)
+        return aggregateYearTimeIntervals(triples: triples, year: year, gapMinutes: gapMinutes, timeZone: timeZone)
+    }
+
+    public static func aggregateYearTimeIntervals(
+        triples: [NativeTimeIntervalTriple],
+        year: Int,
+        gapMinutes: Int = NativeScannerLogic.defaultGapMinutes,
+        timeZone: TimeZone = .current
+    ) -> [String: DayTimeUsage] {
+        guard (1970...9998).contains(year) else { return [:] }
+        let startKey = AppDate.formatDayKey(year: year, month: 1, day: 1)
+        let endKey = AppDate.formatDayKey(year: year &+ 1, month: 1, day: 1)
+        return buildTimeDays(triples, startDayKey: startKey, endExclusiveDayKey: endKey, gapMinutes: gapMinutes, timeZone: timeZone)
+    }
+
     public static func aggregateYearTime(
         source: AgentSource,
         entries: [ExternalParsedFileEntry],
@@ -3328,12 +3954,8 @@ public enum ExternalParsersLogic {
         gapMinutes: Int = NativeScannerLogic.defaultGapMinutes,
         timeZone: TimeZone = .current
     ) -> [String: Int] {
-        guard (1970...9998).contains(year) else { return [:] }
-        let triples = entries.filter { $0.source == source }.flatMap(\.time)
-        let startKey = AppDate.formatDayKey(year: year, month: 1, day: 1)
-        let endKey = AppDate.formatDayKey(year: year &+ 1, month: 1, day: 1)
-        let days = buildTimeDays(triples, startDayKey: startKey, endExclusiveDayKey: endKey, gapMinutes: gapMinutes, timeZone: timeZone)
-        return days.mapValues(\.totalSeconds)
+        aggregateYearTimeIntervals(source: source, entries: entries, year: year, gapMinutes: gapMinutes, timeZone: timeZone)
+            .mapValues(\.totalSeconds)
     }
 
     // MARK: - Namespaced Session IDs, Drill-Down Top Sessions & Recent Missions
@@ -3539,6 +4161,170 @@ public enum ExternalParsersLogic {
                 isPlayable: true,
                 isLive: liveSessionIds.contains(nsId) || liveSessionIds.contains(sid),
                 source: source
+            ))
+        }
+
+        out.sort {
+            if $0.costUSD != $1.costUSD { return $0.costUSD > $1.costUSD }
+            if $0.totalTokens != $1.totalTokens { return $0.totalTokens > $1.totalTokens }
+            if $0.startedAt != $1.startedAt { return $0.startedAt > $1.startedAt }
+            return $0.id < $1.id
+        }
+        return Array(out.prefix(max(1, limit)))
+    }
+
+    public static func queryTopSessionsFromMappedCache(
+        source: AgentSource,
+        index: ExternalMappedCacheIndex,
+        targetSlots: [Int],
+        filter: SessionDrillDownFilter,
+        pricing: NativePricingCatalog = .fallback,
+        homeDir: String = "",
+        liveSessionIds: Set<String> = [],
+        limit: Int = 5,
+        timeZone: TimeZone = .current
+    ) -> [SessionSummaryDigest] {
+        guard !targetSlots.isEmpty else { return [] }
+        if source != .codex {
+            let entries = targetSlots.compactMap { index.decodeFullEntry(at: $0) }
+            return queryTopSessions(
+                source: source, entries: entries, filter: filter, pricing: pricing,
+                homeDir: homeDir, liveSessionIds: liveSessionIds, limit: limit, timeZone: timeZone
+            )
+        }
+
+        var rateCache: [String: ExternalTokenRates] = [:]
+        @inline(__always) func ratesFor(_ m: String) -> ExternalTokenRates {
+            if let hit = rateCache[m] { return hit }
+            let r = lookupRates(for: m, source: .codex, pricing: pricing)
+            if rateCache.count < 256 { rateCache[m] = r }
+            return r
+        }
+
+        struct SessAccum {
+            var cost = 0.0
+            var comp = 0.0
+            var tokens = 0
+            var bucketTokens: [ExternalModelBucket: Int] = [:]
+            var minEpoch = Int.max
+            var maxEpoch = 0
+        }
+        var accBySid: [String: SessAccum] = [:]
+        var wsNameCache: [String: String] = [:]
+
+        streamCodexLedgerFromMapped(index: index, slots: targetSlots, timeZone: timeZone) { ev in
+            let matches: Bool
+            switch filter {
+            case .day(let dayKey):
+                matches = (ev.dayKey == dayKey)
+            case .workspace(let name, let startEpoch, let endEpoch):
+                let ws: String
+                if let hit = wsNameCache[ev.cwd] {
+                    ws = hit
+                } else {
+                    let resolved = ReplayLogic.resolveWorkspaceDisplayName(ev.cwd, homeDir: homeDir)
+                    wsNameCache[ev.cwd] = resolved
+                    ws = resolved
+                }
+                let ep = Double(ev.epochSec)
+                matches = (ws == name) && (ep >= startEpoch && ep < endEpoch)
+            }
+            guard matches else { return }
+            let b = ExternalModelBucket.classify(ev.model, source: .codex)
+            let rates = ratesFor(ev.model)
+            let cost = rates.costUSD(
+                input: ev.uncachedInputTokens, output: ev.outputTokens,
+                cacheWrite: ev.cacheWriteTokens, cacheRead: ev.cacheReadTokens
+            )
+            let toks = ev.uncachedInputTokens &+ ev.outputTokens &+ ev.cacheWriteTokens &+ ev.cacheReadTokens
+            var acc = accBySid[ev.sessionId] ?? SessAccum()
+            neumaierAdd(&acc.cost, &acc.comp, cost)
+            acc.tokens &+= toks
+            acc.bucketTokens[b, default: 0] &+= toks
+            if ev.epochSec < acc.minEpoch { acc.minEpoch = ev.epochSec }
+            if ev.epochSec > acc.maxEpoch { acc.maxEpoch = ev.epochSec }
+            accBySid[ev.sessionId] = acc
+        }
+
+        guard !accBySid.isEmpty else { return [] }
+
+        var metaBySid: [String: (cwd: String, title: String, firstTs: Int, lastTs: Int, subagentCount: Int, slots: [Int])] = [:]
+        let sortedSlots = targetSlots.sorted { index.headers[$0].path < index.headers[$1].path }
+        for slot in sortedSlots {
+            let h = index.headers[slot]
+            guard h.source == .codex, accBySid[h.sessionId] != nil else { continue }
+            var cur = metaBySid[h.sessionId] ?? (h.cwd, "", Int.max, 0, 0, [])
+            if cur.cwd == "unknown" && h.cwd != "unknown" { cur.cwd = h.cwd }
+            if cur.title.isEmpty && !h.firstMsg.isEmpty { cur.title = h.firstMsg }
+            if let f = h.firstTsEpoch, f < cur.firstTs { cur.firstTs = f }
+            if let l = h.lastTsEpoch, l > cur.lastTs { cur.lastTs = l }
+            if h.isSubagent { cur.subagentCount &+= 1 }
+            cur.slots.append(slot)
+            metaBySid[h.sessionId] = cur
+        }
+
+        let sortedSids = accBySid.keys.filter {
+            let a = accBySid[$0]!
+            return a.tokens > 0 || (a.cost + a.comp) > 0
+        }
+
+        var out: [SessionSummaryDigest] = []
+        out.reserveCapacity(sortedSids.count)
+        for sid in sortedSids {
+            let acc = accBySid[sid]!
+            let meta = metaBySid[sid]
+            let nsId = namespacedMissionId(source: .codex, rawSessionId: sid)
+            let rawTitle = meta?.title ?? ""
+            let fallbackTitle = "\(AgentSource.codex.displayName) \(sid.prefix(8))"
+            let title = cleanTitleSnippet(rawTitle, homeDir: homeDir, maxLen: 64)
+            let wsLabel = ReplayLogic.resolveWorkspaceDisplayName(meta?.cwd ?? "unknown", homeDir: homeDir)
+
+            var bestBucket: ExternalModelBucket = .externalOther
+            var bestTok = -1
+            for b in ExternalModelBucket.allCases {
+                let t = acc.bucketTokens[b] ?? 0
+                if t > bestTok { bestTok = t; bestBucket = b }
+            }
+
+            let startSec: Double = {
+                if acc.minEpoch < Int.max { return Double(acc.minEpoch) }
+                if let f = meta?.firstTs, f < Int.max { return Double(f) }
+                return 0
+            }()
+            let durSec: Double = {
+                if let slots = meta?.slots, !slots.isEmpty {
+                    var ivs: [NativeTimeIntervalTriple] = []
+                    for sl in slots {
+                        if let t = index.decodeTimeOnly(at: sl), !t.isEmpty { ivs.append(contentsOf: t) }
+                    }
+                    if !ivs.isEmpty {
+                        let merged = mergeTimeTriples(ivs, gapSeconds: NativeScannerLogic.defaultGapMinutes * 60)
+                        let active = merged.reduce(0) { $0 + max(0, $1.endEpoch - $1.startEpoch) }
+                        if active > 0 { return Double(active) }
+                    }
+                }
+                if acc.maxEpoch >= acc.minEpoch && acc.minEpoch < Int.max {
+                    return Double(acc.maxEpoch - acc.minEpoch)
+                }
+                if let m = meta, m.lastTs >= m.firstTs && m.firstTs < Int.max {
+                    return Double(m.lastTs - m.firstTs)
+                }
+                return 0
+            }()
+
+            out.append(SessionSummaryDigest(
+                id: nsId,
+                title: title.isEmpty ? fallbackTitle : title,
+                workspaceLabel: wsLabel,
+                topology: (meta?.subagentCount ?? 0) > 0 ? .subagentTree : .solo,
+                dominantModel: bestBucket.fallbackModelClass,
+                durationSec: durSec,
+                costUSD: NativeScannerLogic.safeCost(acc.cost + acc.comp),
+                totalTokens: acc.tokens,
+                startedAt: startSec,
+                isPlayable: true,
+                isLive: liveSessionIds.contains(nsId) || liveSessionIds.contains(sid),
+                source: .codex
             ))
         }
 
@@ -4030,7 +4816,7 @@ public enum ExternalParsersLogic {
 
     // MARK: - Separate Binary Cache Codec ("AGYX" v1)
 
-    private struct StringInternPool {
+    fileprivate struct StringInternPool {
         var indexByString: [String: Int] = [:]
         var strings: [String] = []
         mutating func intern(_ s: String) -> Int {
@@ -4042,7 +4828,7 @@ public enum ExternalParsersLogic {
         }
     }
 
-    private struct BinaryWriter {
+    fileprivate struct BinaryWriter {
         var bytes: [UInt8] = []
         init(capacity: Int = 4096) { bytes.reserveCapacity(capacity) }
         mutating func writeUInt8(_ v: UInt8) { bytes.append(v) }
@@ -4250,8 +5036,8 @@ public enum ExternalParsersLogic {
     }
 
     @inline(__always)
-    private static func fnv1a32(_ buf: UnsafeBufferPointer<UInt8>, count: Int) -> UInt32 {
-        var h: UInt32 = 0x811C_9DC5
+    private static func fnv1a32(_ buf: UnsafeBufferPointer<UInt8>, count: Int, seed: UInt32 = 0x811C_9DC5) -> UInt32 {
+        var h: UInt32 = seed
         for i in 0..<count {
             h ^= UInt32(buf[i])
             h = h &* 0x0100_0193
@@ -4275,89 +5061,134 @@ public enum ExternalParsersLogic {
         }
     }
 
-    public static func encodeExternalCacheBinary(
-        entries: [ExternalCacheKey: ExternalParsedFileEntry],
-        tzStamp: String,
-        gapMinutes: Int = NativeScannerLogic.defaultGapMinutes
-    ) -> Data {
-        var body = BinaryWriter(capacity: max(256, entries.count &* 256))
-        var pool = StringInternPool()
-
-        let sortedKeys = entries.keys.sorted { a, b in
-            if a.source.rawValue != b.source.rawValue { return a.source.rawValue < b.source.rawValue }
-            return a.path < b.path
-        }
-
-        for key in sortedKeys {
-            guard let e = entries[key], e.source != .antigravity else { continue }
-            body.writeUInt8(sourceCode(e.source))
-            body.writeString(e.path)
-            body.writeUInt64LE(e.inode)
-            body.writeInt64LE(e.mtimeNs)
-            body.writeInt64LE(e.size)
-            body.writeString(e.sessionId)
-            body.writeInterned(e.cwd, pool: &pool)
-            body.writeString(e.firstMsg)
-            body.writeOptionalEpoch(e.firstTsEpoch)
-            body.writeOptionalEpoch(e.lastTsEpoch)
-            body.writeBool(e.isSubagent)
-            body.writeNonNegInt(e.stepCount)
-
-            body.writeVarint(UInt64(e.time.count))
-            for iv in e.time {
-                body.writeInt64LE(Int64(iv.startEpoch))
-                body.writeVarint(UInt64(max(0, iv.endEpoch &- iv.startEpoch)))
-                body.writeVarint(UInt64(iv.modelCounts.count))
-                for k in iv.modelCounts.keys.sorted() {
-                    body.writeInterned(k, pool: &pool)
-                    body.writeNonNegInt(iv.modelCounts[k]!)
-                }
-            }
-
-            if e.source == .codex {
-                body.writeVarint(UInt64(e.codexEvents.count))
-                for ev in e.codexEvents {
-                    body.writeUInt8(ev.kind.rawValue)
-                    body.writeInt64LE(Int64(ev.epochSec))
-                    body.writeNonNegInt(ev.microsec)
-                    switch ev.kind {
-                    case .turnContext:
-                        body.writeOptionalInterned(ev.model, pool: &pool)
-                        body.writeOptionalInterned(ev.cwd, pool: &pool)
-                        body.writeOptionalInterned(ev.turnId, pool: &pool)
-                    case .tokenUsageRecord:
-                        var flags: UInt8 = 0
-                        if ev.threadId == e.sessionId { flags |= 1 }
-                        else if ev.threadId != nil { flags |= 2 }
-                        if ev.usage != nil { flags |= 4 }
-                        if ev.totalUsage != nil { flags |= 8 }
-                        body.writeUInt8(flags)
-                        body.writeOptionalString(ev.responseId)
-                        if (flags & 2) != 0 { body.writeInterned(ev.threadId!, pool: &pool) }
-                        body.writeOptionalInterned(ev.turnId, pool: &pool)
-                        if let u = ev.usage { body.writeCodexCounts(u) }
-                        if let t = ev.totalUsage { body.writeCodexCounts(t) }
-                    case .legacyTokenCount:
-                        var flags: UInt8 = 0
-                        if ev.usage != nil { flags |= 1 }
-                        if ev.totalUsage != nil { flags |= 2 }
-                        if ev.hadInvalidUsage { flags |= 4 }
-                        if ev.hadInvalidTotal { flags |= 8 }
-                        body.writeUInt8(flags)
-                        if let u = ev.usage { body.writeCodexCounts(u) }
-                        if let t = ev.totalUsage { body.writeCodexCounts(t) }
+    fileprivate static func writeCacheEntry(
+        _ e: ExternalParsedFileEntry,
+        into body: inout BinaryWriter,
+        pool: inout StringInternPool,
+        timeScratch: inout BinaryWriter,
+        eventsScratch: inout BinaryWriter
+    ) {
+        let sidHash = nonZeroHash64(e.sessionId)
+        var hasForeign = false
+        var hasOwn = false
+        var hasZeroThread = false
+        var foreignHashes: [UInt64] = []
+        if e.source == .codex {
+            for ev in e.codexEvents where ev.kind == .tokenUsageRecord {
+                if ev.threadHash == sidHash && sidHash != 0 {
+                    hasOwn = true
+                } else {
+                    hasForeign = true
+                    if ev.threadHash == 0 {
+                        hasZeroThread = true
+                    } else if !foreignHashes.contains(ev.threadHash) {
+                        foreignHashes.append(ev.threadHash)
                     }
                 }
-            } else {
-                body.writeClaudeAgg(e.claudeAgg, pool: &pool)
-                body.writeClaudeAgg(e.claudeAggNoTs, pool: &pool)
-                body.writeCliffs(e.claudeCliffs, pool: &pool)
-                body.writeCliffs(e.claudeCliffsNoTs, pool: &pool)
+            }
+            if foreignHashes.count > 1 { foreignHashes.sort() }
+        }
+
+        body.writeUInt8(sourceCode(e.source))
+        body.writeString(e.path)
+        body.writeUInt64LE(e.inode)
+        body.writeInt64LE(e.mtimeNs)
+        body.writeInt64LE(e.size)
+        body.writeString(e.sessionId)
+        body.writeInterned(e.cwd, pool: &pool)
+        body.writeString(e.firstMsg)
+        body.writeOptionalEpoch(e.firstTsEpoch)
+        body.writeOptionalEpoch(e.lastTsEpoch)
+        var headerFlags: UInt8 = 0
+        if e.isSubagent { headerFlags |= 1 }
+        if hasForeign { headerFlags |= 2 }
+        if hasOwn { headerFlags |= 4 }
+        if hasZeroThread { headerFlags |= 8 }
+        body.writeUInt8(headerFlags)
+        if hasForeign {
+            body.writeVarint(UInt64(foreignHashes.count))
+            for fh in foreignHashes { body.writeUInt64LE(fh) }
+        }
+        body.writeNonNegInt(e.stepCount)
+
+        timeScratch.bytes.removeAll(keepingCapacity: true)
+        timeScratch.writeVarint(UInt64(e.time.count))
+        for iv in e.time {
+            timeScratch.writeInt64LE(Int64(iv.startEpoch))
+            timeScratch.writeVarint(UInt64(max(0, iv.endEpoch &- iv.startEpoch)))
+            timeScratch.writeVarint(UInt64(iv.modelCounts.count))
+            for k in iv.modelCounts.keys.sorted() {
+                timeScratch.writeInterned(k, pool: &pool)
+                timeScratch.writeNonNegInt(iv.modelCounts[k]!)
             }
         }
 
-        let validCount = sortedKeys.filter { $0.source != .antigravity }.count
-        var w = BinaryWriter(capacity: body.bytes.count &+ pool.strings.count &* 16 &+ 64)
+        eventsScratch.bytes.removeAll(keepingCapacity: true)
+        if e.source == .codex {
+            eventsScratch.writeVarint(UInt64(e.codexEvents.count))
+            for ev in e.codexEvents {
+                eventsScratch.writeUInt8(ev.kind.rawValue)
+                eventsScratch.writeInt64LE(Int64(ev.epochSec))
+                eventsScratch.writeNonNegInt(ev.microsec)
+                switch ev.kind {
+                case .turnContext:
+                    eventsScratch.writeOptionalInterned(ev.model, pool: &pool)
+                    eventsScratch.writeOptionalInterned(ev.cwd, pool: &pool)
+                    var tFlags: UInt8 = 0
+                    if ev.turnHash != 0 { tFlags |= 1 }
+                    eventsScratch.writeUInt8(tFlags)
+                    if ev.turnHash != 0 { eventsScratch.writeUInt64LE(ev.turnHash) }
+                case .tokenUsageRecord:
+                    var flags: UInt8 = 0
+                    if ev.threadHash == sidHash && sidHash != 0 { flags |= 1 }
+                    else if ev.threadHash != 0 { flags |= 2 }
+                    if ev.usage != nil { flags |= 4 }
+                    if ev.totalUsage != nil { flags |= 8 }
+                    if ev.respHashLo != 0 || ev.respHashHi != 0 { flags |= 16 }
+                    if ev.turnHash != 0 { flags |= 32 }
+                    eventsScratch.writeUInt8(flags)
+                    if (flags & 16) != 0 {
+                        eventsScratch.writeUInt64LE(ev.respHashLo)
+                        eventsScratch.writeUInt64LE(ev.respHashHi)
+                    }
+                    if (flags & 2) != 0 { eventsScratch.writeUInt64LE(ev.threadHash) }
+                    if (flags & 32) != 0 { eventsScratch.writeUInt64LE(ev.turnHash) }
+                    if let u = ev.usage { eventsScratch.writeCodexCounts(u) }
+                    if let t = ev.totalUsage { eventsScratch.writeCodexCounts(t) }
+                case .legacyTokenCount:
+                    var flags: UInt8 = 0
+                    if ev.usage != nil { flags |= 1 }
+                    if ev.totalUsage != nil { flags |= 2 }
+                    if ev.hadInvalidUsage { flags |= 4 }
+                    if ev.hadInvalidTotal { flags |= 8 }
+                    eventsScratch.writeUInt8(flags)
+                    if let u = ev.usage { eventsScratch.writeCodexCounts(u) }
+                    if let t = ev.totalUsage { eventsScratch.writeCodexCounts(t) }
+                }
+            }
+        } else {
+            eventsScratch.writeClaudeAgg(e.claudeAgg, pool: &pool)
+            eventsScratch.writeClaudeAgg(e.claudeAggNoTs, pool: &pool)
+            eventsScratch.writeCliffs(e.claudeCliffs, pool: &pool)
+            eventsScratch.writeCliffs(e.claudeCliffsNoTs, pool: &pool)
+        }
+
+        let timeLen = timeScratch.bytes.count
+        let totalPayloadLen = timeLen &+ eventsScratch.bytes.count
+        body.writeUInt32LE(UInt32(clamping: totalPayloadLen))
+        body.writeUInt32LE(UInt32(clamping: timeLen))
+        body.bytes.append(contentsOf: timeScratch.bytes)
+        body.bytes.append(contentsOf: eventsScratch.bytes)
+    }
+
+    fileprivate static func finalizeCacheBinary(
+        bodyBytes: [UInt8],
+        pool: StringInternPool,
+        entryCount: Int,
+        tzStamp: String,
+        gapMinutes: Int
+    ) -> Data {
+        var w = BinaryWriter(capacity: bodyBytes.count &+ pool.strings.count &* 16 &+ 64)
         for b in cacheMagic { w.writeUInt8(b) }
         w.writeUInt32LE(cacheFormatVersion)
         w.writeString(NativeScannerLogic.version)
@@ -4365,23 +5196,99 @@ public enum ExternalParsersLogic {
         w.writeUInt32LE(UInt32(max(0, gapMinutes)))
         w.writeVarint(UInt64(pool.strings.count))
         for s in pool.strings { w.writeString(s) }
-        w.writeVarint(UInt64(validCount))
-        w.bytes.append(contentsOf: body.bytes)
+        w.writeVarint(UInt64(max(0, entryCount)))
+        w.bytes.append(contentsOf: bodyBytes)
 
         let crc = w.bytes.withUnsafeBufferPointer { fnv1a32($0, count: $0.count) }
         w.writeUInt32LE(crc)
         return Data(w.bytes)
     }
 
-    public static func decodeExternalCacheBinary(
-        _ data: Data,
+    fileprivate static func writeCacheBinaryAtomically(
+        bodyBytes: [UInt8],
+        pool: StringInternPool,
+        entryCount: Int,
+        tzStamp: String,
+        gapMinutes: Int,
+        toPath path: String
+    ) -> Bool {
+        var hdr = BinaryWriter(capacity: pool.strings.count &* 16 &+ 64)
+        for b in cacheMagic { hdr.writeUInt8(b) }
+        hdr.writeUInt32LE(cacheFormatVersion)
+        hdr.writeString(NativeScannerLogic.version)
+        hdr.writeString(tzStamp)
+        hdr.writeUInt32LE(UInt32(max(0, gapMinutes)))
+        hdr.writeVarint(UInt64(pool.strings.count))
+        for s in pool.strings { hdr.writeString(s) }
+        hdr.writeVarint(UInt64(max(0, entryCount)))
+
+        let h1 = hdr.bytes.withUnsafeBufferPointer { fnv1a32($0, count: $0.count) }
+        let crc = bodyBytes.withUnsafeBufferPointer { fnv1a32($0, count: $0.count, seed: h1) }
+        let crcBytes: [UInt8] = [
+            UInt8(truncatingIfNeeded: crc),
+            UInt8(truncatingIfNeeded: crc >> 8),
+            UInt8(truncatingIfNeeded: crc >> 16),
+            UInt8(truncatingIfNeeded: crc >> 24),
+        ]
+
+        let dir = (path as NSString).deletingLastPathComponent
+        try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+        let tmpPath = "\(path).tmp-\(ProcessInfo.processInfo.processIdentifier)-\(UInt32.random(in: 0...UInt32.max))"
+        let fd = Darwin.open(tmpPath, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0o600)
+        guard fd >= 0 else { return false }
+
+        func writeAll(_ bytes: [UInt8]) -> Bool {
+            bytes.withUnsafeBufferPointer { buf in
+                guard let base = buf.baseAddress else { return true }
+                var written = 0
+                while written < buf.count {
+                    let n = Darwin.write(fd, base.advanced(by: written), buf.count &- written)
+                    if n < 0 {
+                        if errno == EINTR { continue }
+                        return false
+                    }
+                    written &+= n
+                }
+                return true
+            }
+        }
+
+        let ok = writeAll(hdr.bytes) && writeAll(bodyBytes) && writeAll(crcBytes)
+        _ = Darwin.close(fd)
+        guard ok, Darwin.rename(tmpPath, path) == 0 else {
+            _ = Darwin.unlink(tmpPath)
+            return false
+        }
+        return true
+    }
+
+    public static func encodeExternalCacheBinary(
+        entries: [ExternalCacheKey: ExternalParsedFileEntry],
+        tzStamp: String,
+        gapMinutes: Int = NativeScannerLogic.defaultGapMinutes
+    ) -> Data {
+        var builder = ExternalCacheBuilder(estimatedBytes: max(256, entries.count &* 192))
+        let sortedKeys = entries.keys.sorted { a, b in
+            if a.source.rawValue != b.source.rawValue { return a.source.rawValue < b.source.rawValue }
+            return a.path < b.path
+        }
+        for key in sortedKeys {
+            if let e = entries[key], e.source != .antigravity {
+                builder.appendEntry(e)
+            }
+        }
+        return builder.finalize(tzStamp: tzStamp, gapMinutes: gapMinutes)
+    }
+
+    public static func openMappedCache(
+        _ mappedData: Data,
         expectedTZStamp: String,
         expectedGapMinutes: Int = NativeScannerLogic.defaultGapMinutes
-    ) -> [ExternalCacheKey: ExternalParsedFileEntry]? {
-        guard data.count >= 20 else { return nil }
-        return data.withUnsafeBytes { raw -> [ExternalCacheKey: ExternalParsedFileEntry]? in
+    ) -> ExternalMappedCacheIndex? {
+        guard mappedData.count >= 20 else { return nil }
+        let parsed: (pool: [String], headers: [ExternalCacheHeaderSlot], byKey: [ExternalCacheKey: Int])? = mappedData.withUnsafeBytes { raw in
             guard let base = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return nil }
-            let fullBuf = UnsafeBufferPointer(start: base, count: raw.count)
+            let fullBuf = UnsafeBufferPointer(start: base, count: mappedData.count)
             let payloadEnd = fullBuf.count &- 4
 
             let expectedCRC = UInt32(fullBuf[payloadEnd])
@@ -4407,9 +5314,11 @@ public enum ExternalParsersLogic {
                 pool.append(s)
             }
 
-            guard let entryCount = r.readBoundedCount(minBytesPerItem: 16) else { return nil }
-            var out: [ExternalCacheKey: ExternalParsedFileEntry] = [:]
-            out.reserveCapacity(entryCount)
+            guard let entryCount = r.readBoundedCount(minBytesPerItem: 24) else { return nil }
+            var headers: [ExternalCacheHeaderSlot] = []
+            headers.reserveCapacity(entryCount)
+            var byKey: [ExternalCacheKey: Int] = [:]
+            byKey.reserveCapacity(entryCount)
 
             for _ in 0..<entryCount {
                 guard let sCode = r.readUInt8(), let source = sourceFromCode(sCode),
@@ -4422,128 +5331,327 @@ public enum ExternalParsersLogic {
                       let firstMsg = r.readString() else { return nil }
                 let fTs = r.readOptionalEpoch(); guard fTs.ok else { return nil }
                 let lTs = r.readOptionalEpoch(); guard lTs.ok else { return nil }
-                guard let isSub = r.readBool(), let stepCount = r.readNonNegInt() else { return nil }
-
-                guard let timeCount = r.readBoundedCount(minBytesPerItem: 10) else { return nil }
-                var timeIvs: [NativeTimeIntervalTriple] = []
-                timeIvs.reserveCapacity(timeCount)
-                for _ in 0..<timeCount {
-                    guard let sEp64 = r.readInt64LE(),
-                          let delta = r.readVarint(),
-                          sEp64 >= Int64(timeEpochMin), sEp64 < Int64(timeEpochMax),
-                          delta <= UInt64(timeEpochMax),
-                          let eEp64 = Int64(exactly: UInt64(sEp64) &+ delta),
-                          eEp64 >= sEp64, eEp64 < Int64(timeEpochMax),
-                          let mcCount = r.readBoundedCount(minBytesPerItem: 2) else { return nil }
-                    var mc: [String: Int] = [:]
-                    mc.reserveCapacity(mcCount)
-                    for _ in 0..<mcCount {
-                        guard let bk = r.readInterned(pool),
-                              externalBucketRank[bk] != nil,
-                              let n = r.readNonNegInt(), n >= 1 else { return nil }
-                        mc[bk] = n
-                    }
-                    timeIvs.append(NativeTimeIntervalTriple(startEpoch: Int(sEp64), endEpoch: Int(eEp64), modelCounts: mc))
-                }
-
-                var codexEvents: [CodexRawLedgerEvent] = []
-                var claudeAgg: [String: [String: ExternalModelTokenAccum]] = [:]
-                var claudeAggNoTs: [String: [String: ExternalModelTokenAccum]] = [:]
-                var claudeCliffs: [String: [String: NativeCliffAccum]] = [:]
-                var claudeCliffsNoTs: [String: [String: NativeCliffAccum]] = [:]
-
-                if source == .codex {
-                    guard let evCount = r.readBoundedCount(minBytesPerItem: 10) else { return nil }
-                    codexEvents.reserveCapacity(evCount)
-                    for _ in 0..<evCount {
-                        guard let kRaw = r.readUInt8(), let kind = CodexRawEventKind(rawValue: kRaw),
-                              let ep64 = r.readInt64LE(), let usec = r.readNonNegInt() else { return nil }
-                        switch kind {
-                        case .turnContext:
-                            let mdl = r.readOptionalInterned(pool); guard mdl.ok else { return nil }
-                            let c = r.readOptionalInterned(pool); guard c.ok else { return nil }
-                            let tid = r.readOptionalInterned(pool); guard tid.ok else { return nil }
-                            codexEvents.append(CodexRawLedgerEvent(epochSec: Int(ep64), microsec: usec, kind: .turnContext, model: mdl.value, cwd: c.value, turnId: tid.value))
-                        case .tokenUsageRecord:
-                            guard let flags = r.readUInt8() else { return nil }
-                            let rid = r.readOptionalString(); guard rid.ok else { return nil }
-                            var threadId: String? = nil
-                            if (flags & 1) != 0 { threadId = sessionId }
-                            else if (flags & 2) != 0 {
-                                guard let t = r.readInterned(pool) else { return nil }
-                                threadId = t
-                            }
-                            let tid = r.readOptionalInterned(pool); guard tid.ok else { return nil }
-                            var u: CodexUsageCounts? = nil
-                            if (flags & 4) != 0 {
-                                guard let parsed = r.readCodexCounts() else { return nil }
-                                u = parsed
-                            }
-                            var t: CodexUsageCounts? = nil
-                            if (flags & 8) != 0 {
-                                guard let parsed = r.readCodexCounts() else { return nil }
-                                t = parsed
-                            }
-                            codexEvents.append(CodexRawLedgerEvent(
-                                epochSec: Int(ep64), microsec: usec, kind: .tokenUsageRecord,
-                                turnId: tid.value, responseId: rid.value, threadId: threadId, usage: u, totalUsage: t
-                            ))
-                        case .legacyTokenCount:
-                            guard let flags = r.readUInt8() else { return nil }
-                            var u: CodexUsageCounts? = nil
-                            if (flags & 1) != 0 {
-                                guard let parsed = r.readCodexCounts() else { return nil }
-                                u = parsed
-                            }
-                            var t: CodexUsageCounts? = nil
-                            if (flags & 2) != 0 {
-                                guard let parsed = r.readCodexCounts() else { return nil }
-                                t = parsed
-                            }
-                            codexEvents.append(CodexRawLedgerEvent(
-                                epochSec: Int(ep64), microsec: usec, kind: .legacyTokenCount,
-                                usage: u, totalUsage: t,
-                                hadInvalidUsage: (flags & 4) != 0,
-                                hadInvalidTotal: (flags & 8) != 0
-                            ))
+                guard let flags = r.readUInt8(), (flags & ~0x0F) == 0 else { return nil }
+                var foreignHashes: [UInt64] = []
+                if (flags & 2) != 0 {
+                    guard let fCount = r.readBoundedCount(minBytesPerItem: 8) else { return nil }
+                    if fCount > 0 {
+                        foreignHashes.reserveCapacity(fCount)
+                        for _ in 0..<fCount {
+                            guard let fh = r.readUInt64LE() else { return nil }
+                            foreignHashes.append(fh)
                         }
                     }
-                } else {
-                    guard let a1 = r.readClaudeAgg(pool),
-                          let a2 = r.readClaudeAgg(pool),
-                          let c1 = r.readCliffs(pool),
-                          let c2 = r.readCliffs(pool) else { return nil }
-                    claudeAgg = a1
-                    claudeAggNoTs = a2
-                    claudeCliffs = c1
-                    claudeCliffsNoTs = c2
                 }
+                guard let stepCount = r.readNonNegInt(),
+                      let payloadLenU32 = r.readUInt32LE(),
+                      let timeLenU32 = r.readUInt32LE() else { return nil }
+                let payloadLen = Int(payloadLenU32)
+                let timeLen = Int(timeLenU32)
+                guard timeLen <= payloadLen, payloadLen <= r.remaining else { return nil }
+                let pStart = r.pos
+                let pEnd = pStart &+ payloadLen
+                r.pos = pEnd
 
-                let entry = ExternalParsedFileEntry(
+                let idx = headers.count
+                headers.append(ExternalCacheHeaderSlot(
                     source: source,
                     path: path,
                     inode: inode,
                     mtimeNs: mtimeNs,
                     size: size,
                     sessionId: sessionId,
+                    sessionIdHash: nonZeroHash64(sessionId),
                     cwd: cwd,
                     firstMsg: firstMsg,
                     firstTsEpoch: fTs.value,
                     lastTsEpoch: lTs.value,
-                    isSubagent: isSub,
+                    isSubagent: (flags & 1) != 0,
+                    hasForeignCodexThread: (flags & 2) != 0,
+                    hasOwnCodexThread: (flags & 4) != 0,
+                    hasZeroCodexThreadHash: (flags & 8) != 0,
+                    foreignCodexThreadHashes: foreignHashes,
                     stepCount: stepCount,
-                    time: timeIvs,
-                    codexEvents: codexEvents,
-                    claudeAgg: claudeAgg,
-                    claudeAggNoTs: claudeAggNoTs,
-                    claudeCliffs: claudeCliffs,
-                    claudeCliffsNoTs: claudeCliffsNoTs
-                )
-                out[ExternalCacheKey(source: source, path: path)] = entry
+                    payloadStart: pStart,
+                    timeLen: timeLen,
+                    payloadEnd: pEnd
+                ))
+                byKey[ExternalCacheKey(source: source, path: path)] = idx
             }
-
             guard r.pos == payloadEnd else { return nil }
-            return out
+            return (pool, headers, byKey)
         }
+        guard let p = parsed else { return nil }
+        return ExternalMappedCacheIndex(mappedData: mappedData, pool: p.pool, headers: p.headers, byKey: p.byKey)
+    }
+
+    private static func decodeTimeSliceFromBuffer(
+        _ fullBuf: UnsafeBufferPointer<UInt8>,
+        start: Int,
+        end: Int,
+        pool: [String]
+    ) -> [NativeTimeIntervalTriple]? {
+        guard start >= 0, end >= start, end <= fullBuf.count else { return nil }
+        var r = BinaryReader(buf: fullBuf, end: end, pos: start)
+        guard let timeCount = r.readBoundedCount(minBytesPerItem: 10) else { return nil }
+        var timeIvs: [NativeTimeIntervalTriple] = []
+        timeIvs.reserveCapacity(timeCount)
+        for _ in 0..<timeCount {
+            guard let sEp64 = r.readInt64LE(),
+                  let delta = r.readVarint(),
+                  sEp64 >= Int64(timeEpochMin), sEp64 < Int64(timeEpochMax),
+                  delta <= UInt64(timeEpochMax),
+                  let eEp64 = Int64(exactly: UInt64(sEp64) &+ delta),
+                  eEp64 >= sEp64, eEp64 < Int64(timeEpochMax),
+                  let mcCount = r.readBoundedCount(minBytesPerItem: 2) else { return nil }
+            var mc: [String: Int] = [:]
+            mc.reserveCapacity(mcCount)
+            for _ in 0..<mcCount {
+                guard let bk = r.readInterned(pool),
+                      externalBucketRank[bk] != nil,
+                      let n = r.readNonNegInt(), n >= 1 else { return nil }
+                mc[bk] = n
+            }
+            timeIvs.append(NativeTimeIntervalTriple(startEpoch: Int(sEp64), endEpoch: Int(eEp64), modelCounts: mc))
+        }
+        guard r.pos == end else { return nil }
+        return timeIvs
+    }
+
+    fileprivate static func decodeMappedTimeSlice(
+        mappedData: Data,
+        header: ExternalCacheHeaderSlot,
+        pool: [String]
+    ) -> [NativeTimeIntervalTriple]? {
+        mappedData.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return nil }
+            let fullBuf = UnsafeBufferPointer(start: base, count: raw.count)
+            return decodeTimeSliceFromBuffer(fullBuf, start: header.payloadStart, end: header.payloadStart &+ header.timeLen, pool: pool)
+        }
+    }
+
+    fileprivate static func appendMappedCodexEvents(
+        mappedData: Data,
+        header: ExternalCacheHeaderSlot,
+        pool: [String],
+        into codexEvents: inout [CodexRawLedgerEvent]
+    ) -> Bool {
+        guard header.source == .codex else { return false }
+        return mappedData.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return false }
+            let fullBuf = UnsafeBufferPointer(start: base, count: raw.count)
+            let timeEnd = header.payloadStart &+ header.timeLen
+            guard timeEnd >= 0, header.payloadEnd >= timeEnd, header.payloadEnd <= fullBuf.count else { return false }
+            var r = BinaryReader(buf: fullBuf, end: header.payloadEnd, pos: timeEnd)
+            let sidHash = nonZeroHash64(header.sessionId)
+            guard let evCount = r.readBoundedCount(minBytesPerItem: 10) else { return false }
+            for _ in 0..<evCount {
+                guard let kRaw = r.readUInt8(), let kind = CodexRawEventKind(rawValue: kRaw),
+                      let ep64 = r.readInt64LE(), let usec = r.readNonNegInt() else { return false }
+                switch kind {
+                case .turnContext:
+                    let mdl = r.readOptionalInterned(pool); guard mdl.ok else { return false }
+                    let c = r.readOptionalInterned(pool); guard c.ok else { return false }
+                    guard let tFlags = r.readUInt8(), (tFlags & ~0x1) == 0 else { return false }
+                    var tHash: UInt64 = 0
+                    if (tFlags & 1) != 0 {
+                        guard let th = r.readUInt64LE() else { return false }
+                        tHash = th
+                    }
+                    codexEvents.append(CodexRawLedgerEvent(epochSec: Int(ep64), microsec: usec, kind: .turnContext, model: mdl.value, cwd: c.value, turnHash: tHash))
+                case .tokenUsageRecord:
+                    guard let flags = r.readUInt8(), (flags & ~0x3F) == 0 else { return false }
+                    var rLo: UInt64 = 0, rHi: UInt64 = 0
+                    if (flags & 16) != 0 {
+                        guard let lo = r.readUInt64LE(), let hi = r.readUInt64LE() else { return false }
+                        rLo = lo; rHi = hi
+                    }
+                    var threadHash: UInt64 = 0
+                    if (flags & 1) != 0 { threadHash = sidHash }
+                    else if (flags & 2) != 0 {
+                        guard let th = r.readUInt64LE() else { return false }
+                        threadHash = th
+                    }
+                    var tHash: UInt64 = 0
+                    if (flags & 32) != 0 {
+                        guard let th = r.readUInt64LE() else { return false }
+                        tHash = th
+                    }
+                    var u: CodexUsageCounts? = nil
+                    if (flags & 4) != 0 {
+                        guard let parsed = r.readCodexCounts() else { return false }
+                        u = parsed
+                    }
+                    var t: CodexUsageCounts? = nil
+                    if (flags & 8) != 0 {
+                        guard let parsed = r.readCodexCounts() else { return false }
+                        t = parsed
+                    }
+                    codexEvents.append(CodexRawLedgerEvent(
+                        epochSec: Int(ep64), microsec: usec, kind: .tokenUsageRecord,
+                        turnHash: tHash, respHashLo: rLo, respHashHi: rHi, threadHash: threadHash, usage: u, totalUsage: t
+                    ))
+                case .legacyTokenCount:
+                    guard let flags = r.readUInt8(), (flags & ~0x0F) == 0 else { return false }
+                    var u: CodexUsageCounts? = nil
+                    if (flags & 1) != 0 {
+                        guard let parsed = r.readCodexCounts() else { return false }
+                        u = parsed
+                    }
+                    var t: CodexUsageCounts? = nil
+                    if (flags & 2) != 0 {
+                        guard let parsed = r.readCodexCounts() else { return false }
+                        t = parsed
+                    }
+                    codexEvents.append(CodexRawLedgerEvent(
+                        epochSec: Int(ep64), microsec: usec, kind: .legacyTokenCount,
+                        usage: u, totalUsage: t,
+                        hadInvalidUsage: (flags & 4) != 0,
+                        hadInvalidTotal: (flags & 8) != 0
+                    ))
+                }
+            }
+            return r.pos == header.payloadEnd
+        }
+    }
+
+    fileprivate static func decodeMappedFullEntry(
+        mappedData: Data,
+        header: ExternalCacheHeaderSlot,
+        pool: [String]
+    ) -> ExternalParsedFileEntry? {
+        mappedData.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return nil }
+            let fullBuf = UnsafeBufferPointer(start: base, count: raw.count)
+            let timeEnd = header.payloadStart &+ header.timeLen
+            guard let timeIvs = decodeTimeSliceFromBuffer(fullBuf, start: header.payloadStart, end: timeEnd, pool: pool) else { return nil }
+
+            var r = BinaryReader(buf: fullBuf, end: header.payloadEnd, pos: timeEnd)
+            var codexEvents: [CodexRawLedgerEvent] = []
+            var claudeAgg: [String: [String: ExternalModelTokenAccum]] = [:]
+            var claudeAggNoTs: [String: [String: ExternalModelTokenAccum]] = [:]
+            var claudeCliffs: [String: [String: NativeCliffAccum]] = [:]
+            var claudeCliffsNoTs: [String: [String: NativeCliffAccum]] = [:]
+
+            if header.source == .codex {
+                let sidHash = nonZeroHash64(header.sessionId)
+                guard let evCount = r.readBoundedCount(minBytesPerItem: 10) else { return nil }
+                codexEvents.reserveCapacity(evCount)
+                for _ in 0..<evCount {
+                    guard let kRaw = r.readUInt8(), let kind = CodexRawEventKind(rawValue: kRaw),
+                          let ep64 = r.readInt64LE(), let usec = r.readNonNegInt() else { return nil }
+                    switch kind {
+                    case .turnContext:
+                        let mdl = r.readOptionalInterned(pool); guard mdl.ok else { return nil }
+                        let c = r.readOptionalInterned(pool); guard c.ok else { return nil }
+                        guard let tFlags = r.readUInt8(), (tFlags & ~0x1) == 0 else { return nil }
+                        var tHash: UInt64 = 0
+                        if (tFlags & 1) != 0 {
+                            guard let th = r.readUInt64LE() else { return nil }
+                            tHash = th
+                        }
+                        codexEvents.append(CodexRawLedgerEvent(epochSec: Int(ep64), microsec: usec, kind: .turnContext, model: mdl.value, cwd: c.value, turnHash: tHash))
+                    case .tokenUsageRecord:
+                        guard let flags = r.readUInt8(), (flags & ~0x3F) == 0 else { return nil }
+                        var rLo: UInt64 = 0, rHi: UInt64 = 0
+                        if (flags & 16) != 0 {
+                            guard let lo = r.readUInt64LE(), let hi = r.readUInt64LE() else { return nil }
+                            rLo = lo; rHi = hi
+                        }
+                        var threadHash: UInt64 = 0
+                        if (flags & 1) != 0 { threadHash = sidHash }
+                        else if (flags & 2) != 0 {
+                            guard let th = r.readUInt64LE() else { return nil }
+                            threadHash = th
+                        }
+                        var tHash: UInt64 = 0
+                        if (flags & 32) != 0 {
+                            guard let th = r.readUInt64LE() else { return nil }
+                            tHash = th
+                        }
+                        var u: CodexUsageCounts? = nil
+                        if (flags & 4) != 0 {
+                            guard let parsed = r.readCodexCounts() else { return nil }
+                            u = parsed
+                        }
+                        var t: CodexUsageCounts? = nil
+                        if (flags & 8) != 0 {
+                            guard let parsed = r.readCodexCounts() else { return nil }
+                            t = parsed
+                        }
+                        codexEvents.append(CodexRawLedgerEvent(
+                            epochSec: Int(ep64), microsec: usec, kind: .tokenUsageRecord,
+                            turnHash: tHash, respHashLo: rLo, respHashHi: rHi, threadHash: threadHash, usage: u, totalUsage: t
+                        ))
+                    case .legacyTokenCount:
+                        guard let flags = r.readUInt8(), (flags & ~0x0F) == 0 else { return nil }
+                        var u: CodexUsageCounts? = nil
+                        if (flags & 1) != 0 {
+                            guard let parsed = r.readCodexCounts() else { return nil }
+                            u = parsed
+                        }
+                        var t: CodexUsageCounts? = nil
+                        if (flags & 2) != 0 {
+                            guard let parsed = r.readCodexCounts() else { return nil }
+                            t = parsed
+                        }
+                        codexEvents.append(CodexRawLedgerEvent(
+                            epochSec: Int(ep64), microsec: usec, kind: .legacyTokenCount,
+                            usage: u, totalUsage: t,
+                            hadInvalidUsage: (flags & 4) != 0,
+                            hadInvalidTotal: (flags & 8) != 0
+                        ))
+                    }
+                }
+            } else {
+                guard let a1 = r.readClaudeAgg(pool),
+                      let a2 = r.readClaudeAgg(pool),
+                      let c1 = r.readCliffs(pool),
+                      let c2 = r.readCliffs(pool) else { return nil }
+                claudeAgg = a1
+                claudeAggNoTs = a2
+                claudeCliffs = c1
+                claudeCliffsNoTs = c2
+            }
+            guard r.pos == header.payloadEnd else { return nil }
+
+            return ExternalParsedFileEntry(
+                source: header.source,
+                path: header.path,
+                inode: header.inode,
+                mtimeNs: header.mtimeNs,
+                size: header.size,
+                sessionId: header.sessionId,
+                cwd: header.cwd,
+                firstMsg: header.firstMsg,
+                firstTsEpoch: header.firstTsEpoch,
+                lastTsEpoch: header.lastTsEpoch,
+                isSubagent: header.isSubagent,
+                stepCount: header.stepCount,
+                time: timeIvs,
+                codexEvents: codexEvents,
+                claudeAgg: claudeAgg,
+                claudeAggNoTs: claudeAggNoTs,
+                claudeCliffs: claudeCliffs,
+                claudeCliffsNoTs: claudeCliffsNoTs
+            )
+        }
+    }
+
+    public static func decodeExternalCacheBinary(
+        _ data: Data,
+        expectedTZStamp: String,
+        expectedGapMinutes: Int = NativeScannerLogic.defaultGapMinutes
+    ) -> [ExternalCacheKey: ExternalParsedFileEntry]? {
+        guard let index = openMappedCache(data, expectedTZStamp: expectedTZStamp, expectedGapMinutes: expectedGapMinutes) else {
+            return nil
+        }
+        var out: [ExternalCacheKey: ExternalParsedFileEntry] = [:]
+        out.reserveCapacity(index.headers.count)
+        for i in 0..<index.headers.count {
+            guard let full = index.decodeFullEntry(at: i) else { return nil }
+            out[ExternalCacheKey(source: full.source, path: full.path)] = full
+        }
+        return out
     }
 }

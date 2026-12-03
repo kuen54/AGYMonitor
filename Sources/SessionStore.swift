@@ -78,6 +78,10 @@ final class SessionStore: ObservableObject {
         normalized.insert(.antigravity)
         monitor.setEnabledSources(normalized)
         replayService.setEnabledSources(normalized)
+        dispatchReplay(.pruneDisabledSources(normalized, loadFallbackTimeline: deckMode == .blackBox))
+        if deckMode == .blackBox && replayState.indexPhase == .idle {
+            openBlackBox(force: true)
+        }
     }
     func markSeen(_ sessionId: String) { monitor.markSeen(sessionId: sessionId) }
     func trimIdleMemory() { monitor.trimIdleCaches() }

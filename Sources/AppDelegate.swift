@@ -151,6 +151,10 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             },
             store.$displayMode.removeDuplicates().receive(on: RunLoop.main).sink { [weak self] in self?.dispatchPresentation(.displaySurfaceChanged($0 == .notch ? .notch : .menubar)) },
             store.$globalHotkeyEnabled.removeDuplicates().receive(on: RunLoop.main).sink { [weak self] in self?.dispatchPresentation(.hotkeyPreferenceChanged($0)) },
+            store.$dataSources.map(\.enabledSourcesMask).removeDuplicates().dropFirst().receive(on: RunLoop.main).sink { [weak self] _ in
+                guard let self = self else { return }
+                self.dispatchBrainWatcher(.reconcileWatchPaths(candidatePaths: self.candidateBrainWatchPaths(), now: Date()))
+            },
         ]
     }
 
@@ -400,6 +404,22 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             return AppFS.isDir(surf) ? surf : nil
         }
         if paths.isEmpty, AppFS.isDir(AGYLocator.geminiRoot(home: home)) { paths.append(AGYLocator.geminiRoot(home: home)) }
+        if store.dataSources.isEnabled(.codex) {
+            let envCodex = ProcessInfo.processInfo.environment["CODEX_HOME"]
+            let sessDir = AGYLocator.codexSessionsDir(home: home, envCodexHome: envCodex)
+            let archDir = AGYLocator.codexArchivedSessionsDir(home: home, envCodexHome: envCodex)
+            let codexRoot = AGYLocator.codexRoot(home: home, envCodexHome: envCodex)
+            if AppFS.isDir(sessDir) { paths.append(sessDir) }
+            else if AppFS.isDir(codexRoot) { paths.append(codexRoot) }
+            if AppFS.isDir(archDir) { paths.append(archDir) }
+        }
+        if store.dataSources.isEnabled(.claudeCode) {
+            let envClaude = ProcessInfo.processInfo.environment["CLAUDE_CONFIG_DIR"]
+            let projDir = AGYLocator.claudeProjectsDir(home: home, envConfigDir: envClaude)
+            let claudeRoot = AGYLocator.claudeRoot(home: home, envConfigDir: envClaude)
+            if AppFS.isDir(projDir) { paths.append(projDir) }
+            else if AppFS.isDir(claudeRoot) { paths.append(claudeRoot) }
+        }
         return Array(Set(paths)).sorted()
     }
 

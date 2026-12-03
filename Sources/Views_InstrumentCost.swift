@@ -46,6 +46,7 @@ struct InstrumentUsageShell<Content: View>: View {
     let selectedScope: Binding<UsagePeriodScope>?
     let year: Int
     let month: Int
+    var includesCodexRates: Bool = false
     @ViewBuilder let content: (_ daily: [DailyUsage]?, _ activeScope: UsagePeriodScope) -> Content
     @Environment(\.localizer) private var loc
 
@@ -60,7 +61,7 @@ struct InstrumentUsageShell<Content: View>: View {
             content(daily, activeScope)
             HairlineRule(showCrosshairs: false)
             SpecimenColophon(
-                note: isCost ? "* \(loc("costApiEquivNote"))" : "* Token counts combine uncached input, completion, and prompt-cache reads",
+                note: isCost ? "* \(loc(includesCodexRates ? "costApiEquivMultiNote" : "costApiEquivNote"))" : "* Token counts combine uncached input, completion, and prompt-cache reads",
                 figure: isCost ? "FIG. 01" : "FIG. 02"
             )
         }
@@ -78,13 +79,14 @@ struct CostInstrumentView: View {
     var gitOutcomes: [String: WorkspaceGitOutcome] = [:]
     var drillDownPhase: CostDrillDownPhase = .collapsed
     var showSourceBadge: Bool = false
+    var includesCodexRates: Bool = false
     var onToggleDay: ((Int, DailyUsage?) -> Void)? = nil
     var onToggleWorkspace: ((WorkspaceUsage) -> Void)? = nil
     var onCollapseDrillDown: (() -> Void)? = nil
     var onOpenReplay: ((String) -> Void)? = nil
 
     var body: some View {
-        InstrumentUsageShell(metric: .cost, usage: usage, bundle: bundle, dailyOverride: dailyOverride, selectedScope: selectedScope, year: year, month: month) { daily, activeScope in
+        InstrumentUsageShell(metric: .cost, usage: usage, bundle: bundle, dailyOverride: dailyOverride, selectedScope: selectedScope, year: year, month: month, includesCodexRates: includesCodexRates) { daily, activeScope in
             let effectiveWorkspaces = resolveEffectiveWorkspaces(usage: usage, scope: activeScope, daily: daily)
             if let daily, !daily.isEmpty {
                 HairlineRule(showCrosshairs: true)

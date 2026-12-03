@@ -398,9 +398,11 @@ struct MultiSourceStateTests {
         #expect(waitRes.status == .waiting)
         #expect(waitRes.waitingToolName == "exec")
 
-        // Process & Desktop app classification
+        // Process & Desktop app classification (including standalone Codex.app GUI exclusion vs embedded CLI)
         #expect(SessionLogic.isCodexProcess(comm: "/opt/homebrew/bin/codex"))
         #expect(SessionLogic.isCodexProcess(comm: "/Applications/ChatGPT.app/Contents/Resources/CodexCLI.app/Contents/MacOS/codex"))
+        #expect(SessionLogic.isCodexProcess(comm: "/Applications/Codex.app/Contents/Resources/codex"))
+        #expect(!SessionLogic.isCodexProcess(comm: "/Applications/Codex.app/Contents/MacOS/Codex"))
         #expect(SessionLogic.isClaudeProcess(comm: "/usr/local/bin/claude"))
         #expect(SessionLogic.isClaudeProcess(comm: "/Users/alice/.local/share/claude/versions/2.1.83"))
         #expect(!SessionLogic.isClaudeProcess(comm: "/Applications/Claude.app/Contents/MacOS/Claude"))
@@ -415,5 +417,38 @@ struct MultiSourceStateTests {
         #expect(target.isDesktopApp == true)
         #expect(target.procTarget.appPid == 100)
         #expect(target.procTarget.appBundlePath == "/Applications/ChatGPT.app")
+    }
+
+    @Test("ReplayStoreMachine.pruneDisabledSources removes disabled external missions/timelines and switches cleanly to enabled mission")
+    func replayStorePruneDisabledSources() {
+        let now = Date(timeIntervalSince1970: 1_780_000_000)
+        let agyMission = ReplayMissionSummary(
+            id: "agy-1", title: "AGY Swarm", workspaceLabel: "AGYMonitor", topology: .swarm,
+            startedAt: 100, lastActiveAt: 200, durationSec: 100, trackCount: 2, stepCount: 20, isLive: false, source: .antigravity
+        )
+        let cdxMission = ReplayMissionSummary(
+            id: "cdx:sess-1", title: "Codex Rollout", workspaceLabel: "mia", topology: .solo,
+            startedAt: 150, lastActiveAt: 250, durationSec: 100, trackCount: 1, stepCount: 12, isLive: false, source: .codex
+        )
+        let cdxTimeline = ReplayTimeline(
+            id: "cdx:sess-1", title: "Codex Rollout", workspaceLabel: "mia", topology: .solo,
+            dateLabel: "2026-12-03", totalDurationSec: 100, tracks: [], beams: [],
+            totalCostUSD: 1.5, totalTokens: 50_000, retryWasteUSD: 0, retryWastePercent: 0,
+            humanWaitSec: 0, humanWaitPercent: 0, totalRetryLoops: 0, source: .codex
+        )
+        var state = ReplayStoreState(
+            indexPhase: .loaded([cdxMission, agyMission], loadedAt: now),
+            timelinePhase: .loaded(cdxTimeline),
+            selectedMissionId: "cdx:sess-1",
+            indexGeneration: 1,
+            timelineGeneration: 1
+        )
+
+        // Disabling Codex while Black Box is open prunes cdx:sess-1 and loads agy-1 fallback
+        let effects = ReplayStoreMachine.reduce(&state, event: .pruneDisabledSources([.antigravity], loadFallbackTimeline: true))
+        #expect(state.missions.map(\.id) == ["agy-1"])
+        #expect(state.selectedMissionId == "agy-1")
+        #expect(state.activeReplay == nil)
+        #expect(effects == [.loadTimeline(missionId: "agy-1", generation: 2)])
     }
 }

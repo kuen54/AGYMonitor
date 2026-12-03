@@ -63,6 +63,7 @@ final class SessionMonitor {
         let path: String
         let size: Int64
         let mtime: Double
+        let fetchedInstruction: Bool
         let title, instruction: String?
         let tailSummary: TranscriptSummary
     }
@@ -236,7 +237,9 @@ final class SessionMonitor {
             dirs.append(AGYLocator.codexSessionsDir(home: homeDir, envCodexHome: ProcessInfo.processInfo.environment["CODEX_HOME"]))
         }
         if enabledSources.contains(.claudeCode) {
-            dirs.append(AGYLocator.claudeSessionsDir(home: homeDir, envConfigDir: ProcessInfo.processInfo.environment["CLAUDE_CONFIG_DIR"]))
+            let envClaude = ProcessInfo.processInfo.environment["CLAUDE_CONFIG_DIR"]
+            dirs.append(AGYLocator.claudeSessionsDir(home: homeDir, envConfigDir: envClaude))
+            dirs.append(AGYLocator.claudeProjectsDir(home: homeDir, envConfigDir: envClaude))
         }
         return Array(Set(dirs)).sorted().filter(AppFS.isDir)
     }
@@ -364,7 +367,7 @@ final class SessionMonitor {
 
         var allActiveSubs = Set<String>(), childTx: [String: TranscriptCacheEntry] = [:], childDB: [String: ConversationDBTelemetry] = [:]
         func childState(_ cid: String) -> (TranscriptCacheEntry?, ConversationDBTelemetry?) {
-            let tx = childTx[cid] ?? readCachedTranscript(sessionId: cid)
+            let tx = childTx[cid] ?? readCachedTranscript(sessionId: cid, needInstruction: false)
             if let tx = tx { childTx[cid] = tx }
             let db = childDB[cid] ?? readCachedConversationDBTelemetry(sessionId: cid, modelHint: tx?.tailSummary.latestModel)
             if let db = db { childDB[cid] = db }
@@ -995,21 +998,26 @@ final class SessionMonitor {
             return [:]
         }
         if st.mtime == cachedJSONStamp.mtime && st.size == cachedJSONStamp.size { return cachedJSONRows }
-        guard let data = try? Data(contentsOf: URL(fileURLWithPath: path)),
-              (try? JSONSerialization.jsonObject(with: data) as? [String: Any]) != nil else { return cachedJSONRows }
-        var out: [String: ConvMeta] = [:]
-        for (cid, agy) in SessionLogic.parseConversationMetadataJSON(data) {
-            out[cid] = ConvMeta(
-                id: agy.conversationId, title: agy.title ?? "", preview: TranscriptParse.cleaned(agy.preview) ?? "", stepCount: agy.stepCount,
-                updatedAtMs: agy.effectiveUpdatedAtMs, cwd: agy.primaryWorkspace ?? "", rawStatus: agy.status ?? "",
-                notFullyIdle: agy.notFullyIdle, killed: agy.isKilled, isInternal: SessionLogic.isSubagentOrInternal(agy),
-                parentConversationId: agy.parentConversationId ?? "", appDataDir: agy.appDataDir ?? AGYSurface.cli.rawValue, source: "", dbSurface: AGYSurface.cli.rawValue
-            )
+        return autoreleasepool {
+            guard let data = try? Data(contentsOf: URL(fileURLWithPath: path), options: .alwaysMapped),
+                  !data.isEmpty else { return cachedJSONRows }
+            let parsed = SessionLogic.parseConversationMetadataJSON(data)
+            guard !parsed.isEmpty || data.count <= 64 else { return cachedJSONRows }
+            var out: [String: ConvMeta] = [:]
+            out.reserveCapacity(parsed.count)
+            for (cid, agy) in parsed {
+                out[cid] = ConvMeta(
+                    id: agy.conversationId, title: agy.title ?? "", preview: TranscriptParse.cleaned(agy.preview) ?? "", stepCount: agy.stepCount,
+                    updatedAtMs: agy.effectiveUpdatedAtMs, cwd: agy.primaryWorkspace ?? "", rawStatus: agy.status ?? "",
+                    notFullyIdle: agy.notFullyIdle, killed: agy.isKilled, isInternal: SessionLogic.isSubagentOrInternal(agy),
+                    parentConversationId: agy.parentConversationId ?? "", appDataDir: agy.appDataDir ?? AGYSurface.cli.rawValue, source: "", dbSurface: AGYSurface.cli.rawValue
+                )
+            }
+            cachedJSONStamp = (st.mtime, st.size)
+            cachedJSONRows = out
+            mergedMetaDirty = true
+            return out
         }
-        cachedJSONStamp = (st.mtime, st.size)
-        cachedJSONRows = out
-        mergedMetaDirty = true
-        return out
     }
 
     private func loadSQLiteSummariesCached() -> [String: ConvMeta] {
@@ -1064,14 +1072,14 @@ final class SessionMonitor {
 
     // MARK: - Stat-Gated Per-Session Caches
 
-    private func readCachedTranscript(sessionId: String) -> TranscriptCacheEntry? {
+    private func readCachedTranscript(sessionId: String, needInstruction: Bool = true) -> TranscriptCacheEntry? {
         let path = transcriptCache[sessionId]?.path ?? AITitleReader.transcriptPath(sessionId: sessionId, home: homeDir, envDataDir: envDataDir)
         guard let p = path, let st = AppFS.stat(p), !st.isDir else { return nil }
-        if let hit = transcriptCache[sessionId], hit.path == p, hit.size == st.size, hit.mtime == st.mtime { return hit }
+        if let hit = transcriptCache[sessionId], hit.path == p, hit.size == st.size, hit.mtime == st.mtime, (!needInstruction || hit.fetchedInstruction || hit.instruction != nil) { return hit }
         let prev = transcriptCache[sessionId]
-        let fastTail = prev != nil && prev?.path == p && st.size > prev!.size && (st.size - prev!.size) <= 128 * 1024 && prev?.instruction != nil
-        let sum = AITitleReader.summary(inFileAt: p, needInstruction: true, fileMtime: st.mtime, maxWindowBytes: fastTail ? 256 * 1024 : 4 * 1024 * 1024)
-        let entry = TranscriptCacheEntry(path: p, size: st.size, mtime: st.mtime, title: sum.title ?? (fastTail ? prev?.title : nil), instruction: sum.instruction ?? (fastTail ? prev?.instruction : nil), tailSummary: sum)
+        let fastTail = !needInstruction || (prev != nil && prev?.path == p && st.size > prev!.size && (st.size - prev!.size) <= 128 * 1024 && prev?.instruction != nil)
+        let sum = AITitleReader.summary(inFileAt: p, needInstruction: needInstruction, fileMtime: st.mtime, maxWindowBytes: fastTail ? 256 * 1024 : 4 * 1024 * 1024)
+        let entry = TranscriptCacheEntry(path: p, size: st.size, mtime: st.mtime, fetchedInstruction: needInstruction, title: sum.title ?? prev?.title, instruction: sum.instruction ?? prev?.instruction, tailSummary: sum)
         transcriptCache[sessionId] = entry
         return entry
     }

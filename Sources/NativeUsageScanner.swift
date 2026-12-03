@@ -309,7 +309,7 @@ final class NativeUsageScanner: @unchecked Sendable {
     private var rangeResponseCache: [RangeResponseCacheKey: NativeScanReport] = [:]
     private var rangeCLIBytesCache: [RangeResponseCacheKey: Data] = [:]
     private var rangeResponseOrder: [RangeResponseCacheKey] = []
-    private var yearResponseCache: [YearResponseCacheKey: [String: Int]] = [:]
+    private var yearResponseCache: [YearResponseCacheKey: [String: DayTimeUsage]] = [:]
     private var yearResponseOrder: [YearResponseCacheKey] = []
     private var memConvSnapshots: [String: (sigLo: UInt64, sigHi: UInt64, count: Int, snap: ConversationsDirSnapshot)] = [:]
     private var memBrainListings: [String: BrainDirListing] = [:]
@@ -473,7 +473,7 @@ final class NativeUsageScanner: @unchecked Sendable {
         return (report, respKey, eligible)
     }
 
-    func scanYearTime(
+    func scanYearTimeIntervals(
         year: Int,
         dataDirs: [String]? = nil,
         cacheDir: String? = nil,
@@ -481,7 +481,7 @@ final class NativeUsageScanner: @unchecked Sendable {
         useCache: Bool = true,
         gapMinutes: Int = NativeScannerLogic.defaultGapMinutes,
         timeZone: TimeZone? = nil
-    ) -> (year: Int, gapMinutes: Int, days: [String: Int])? {
+    ) -> (year: Int, gapMinutes: Int, days: [String: DayTimeUsage])? {
         guard gapMinutes >= 1, (1970...9998).contains(year) else { return nil }
         let tz = resolveTimeZone(timeZone)
         let spec = String(format: "%04d-01-01:%04d-12-31", year, year)
@@ -547,7 +547,7 @@ final class NativeUsageScanner: @unchecked Sendable {
             timeZone: tz
         )
 
-        let days = NativeScannerLogic.aggregateYearTime(
+        let days = NativeScannerLogic.aggregateYearTimeIntervals(
             entries: resolved.entries,
             year: year,
             gapMinutes: gapMinutes,
@@ -558,6 +558,27 @@ final class NativeUsageScanner: @unchecked Sendable {
             storeYearResponse(days, for: respKey)
         }
         return (year: year, gapMinutes: gapMinutes, days: days)
+    }
+
+    func scanYearTime(
+        year: Int,
+        dataDirs: [String]? = nil,
+        cacheDir: String? = nil,
+        projectFilter: String? = nil,
+        useCache: Bool = true,
+        gapMinutes: Int = NativeScannerLogic.defaultGapMinutes,
+        timeZone: TimeZone? = nil
+    ) -> (year: Int, gapMinutes: Int, days: [String: Int])? {
+        guard let ivs = scanYearTimeIntervals(
+            year: year,
+            dataDirs: dataDirs,
+            cacheDir: cacheDir,
+            projectFilter: projectFilter,
+            useCache: useCache,
+            gapMinutes: gapMinutes,
+            timeZone: timeZone
+        ) else { return nil }
+        return (year: ivs.year, gapMinutes: ivs.gapMinutes, days: ivs.days.mapValues(\.totalSeconds))
     }
 
     /// CLI-compatible entry point for Golden Oracle parity testing & benchmark harness.
@@ -2052,15 +2073,18 @@ final class NativeUsageScanner: @unchecked Sendable {
         if let hit = stateLock.withLock({ memScanCacheKey == key ? memScanCacheIndex : nil }) {
             return hit
         }
-        guard let data = try? Data(contentsOf: URL(fileURLWithPath: cachePath)),
-              let decoded = NativeScannerLogic.decodeScanCacheBinary(
-                  data,
-                  expectedTZStamp: tzStamp,
-                  expectedGapMinutes: gapMinutes
-              ) else {
-            return nil
+        let builtOpt: ScanCacheIndex? = autoreleasepool {
+            guard let data = try? Data(contentsOf: URL(fileURLWithPath: cachePath), options: .alwaysMapped),
+                  let decoded = NativeScannerLogic.decodeScanCacheBinary(
+                      data,
+                      expectedTZStamp: tzStamp,
+                      expectedGapMinutes: gapMinutes
+                  ) else {
+                return nil
+            }
+            return ScanCacheIndex(files: decoded)
         }
-        let built = ScanCacheIndex(files: decoded)
+        guard let built = builtOpt else { return nil }
         stateLock.withLock {
             memScanCacheKey = key
             memScanCacheIndex = built
@@ -2115,7 +2139,7 @@ final class NativeUsageScanner: @unchecked Sendable {
         }
     }
 
-    private func storeYearResponse(_ days: [String: Int], for key: YearResponseCacheKey) {
+    private func storeYearResponse(_ days: [String: DayTimeUsage], for key: YearResponseCacheKey) {
         stateLock.withLock {
             if yearResponseCache[key] == nil {
                 while yearResponseOrder.count >= Self.maxResponseCacheEntries {
@@ -2126,6 +2150,26 @@ final class NativeUsageScanner: @unchecked Sendable {
             }
             yearResponseCache[key] = days
         }
+    }
+
+    func hasWarmPricingCatalog(cacheDir: String? = nil) -> Bool {
+        let dir = resolveCacheDir(cacheDir)
+        let pricingPath = Self.joinPath(dir, Self.pricingCacheFileName)
+        guard let st = Self.posixStat(pricingPath), st.isRegularFile else { return false }
+        let fileKey = PricingFileKey(pricingPath: pricingPath, mtimeNs: st.mtimeNs, size: st.size)
+        return stateLock.withLock { memPricingFileKey == fileKey && memPricingCatalog != nil }
+    }
+
+    func sharedReadOnlyPricingCatalog(cacheDir: String? = nil) -> NativePricingCatalog {
+        let dir = resolveCacheDir(cacheDir)
+        let pricingPath = Self.joinPath(dir, Self.pricingCacheFileName)
+        if let st = Self.posixStat(pricingPath), st.isRegularFile {
+            let fileKey = PricingFileKey(pricingPath: pricingPath, mtimeNs: st.mtimeNs, size: st.size)
+            if let hit = stateLock.withLock({ memPricingFileKey == fileKey ? memPricingCatalog : nil }) {
+                return hit
+            }
+        }
+        return loadPricing(cacheDir: dir, offline: true, now: Date()).catalog
     }
 
     // MARK: - LiteLLM Pricing Loader (PricingRefreshMachine + Ephemeral URLSession)
@@ -2173,7 +2217,7 @@ final class NativeUsageScanner: @unchecked Sendable {
             diskCatalog = stateLock.withLock {
                 memPricingFileKey == fileKey ? memPricingCatalog : nil
             }
-            if diskCatalog == nil, let data = try? Data(contentsOf: URL(fileURLWithPath: pricingPath)) {
+            if diskCatalog == nil, let data = try? Data(contentsOf: URL(fileURLWithPath: pricingPath), options: .alwaysMapped) {
                 diskCatalog = NativePricingCatalog.parseLiteLLMJSON(data)
             }
         }

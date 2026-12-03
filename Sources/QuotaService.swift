@@ -84,17 +84,20 @@ private enum AGYStateStore {
 
         var email: String?, tier: String?
         for (path, _, st) in logs.prefix(5) {
-            let parsed: (email: String?, tier: String?)
-            if let hit = logLock.withLock({ logCache[path] }), hit.mtime == st.mtime, hit.size == st.size {
-                parsed = (hit.email, hit.tier)
-            } else if let ht = AppFS.readHeadTailData(at: path, headBytes: 256 * 1024, tailBytes: 256 * 1024) {
-                let head = String(decoding: ht.head, as: UTF8.self)
-                parsed = AGYQuotaParser.parseCLILogAccountInfo(ht.size <= 512 * 1024 ? head : head + "\n" + String(decoding: ht.tail, as: UTF8.self))
-                logLock.withLock {
-                    if logCache.count > 16 { logCache.removeAll(keepingCapacity: true) }
-                    logCache[path] = (st.mtime, st.size, parsed.email, parsed.tier)
+            let parsed: (email: String?, tier: String?) = autoreleasepool {
+                if let hit = logLock.withLock({ logCache[path] }), hit.mtime == st.mtime, hit.size == st.size {
+                    return (hit.email, hit.tier)
+                } else if let ht = AppFS.readHeadTailData(at: path, headBytes: 256 * 1024, tailBytes: 256 * 1024) {
+                    let head = String(decoding: ht.head, as: UTF8.self)
+                    let p = AGYQuotaParser.parseCLILogAccountInfo(ht.size <= 512 * 1024 ? head : head + "\n" + String(decoding: ht.tail, as: UTF8.self))
+                    logLock.withLock {
+                        if logCache.count > 16 { logCache.removeAll(keepingCapacity: true) }
+                        logCache[path] = (st.mtime, st.size, p.email, p.tier)
+                    }
+                    return p
                 }
-            } else { continue }
+                return (nil, nil)
+            }
             if email == nil, let e = parsed.email, !e.isEmpty { email = e }
             if tier == nil, let t = parsed.tier, !t.isEmpty { tier = t }
             if email != nil && tier != nil { break }
@@ -191,10 +194,11 @@ private enum CodexQuotaStore {
             return true
         }
         for file in newestSessionJSONLFiles(home: home, limit: maxRecentFiles) {
-            if let ht = AppFS.readHeadTailData(at: file.path, headBytes: 0, tailBytes: tailReadBytes),
-               !CodexQuotaParser.extractLatestRateLimits(fromJSONLChunk: ht.tail).isEmpty {
-                return true
+            let hasLimits = autoreleasepool {
+                guard let ht = AppFS.readHeadTailData(at: file.path, headBytes: 0, tailBytes: tailReadBytes) else { return false }
+                return !CodexQuotaParser.extractLatestRateLimits(fromJSONLChunk: ht.tail).isEmpty
             }
+            if hasLimits { return true }
         }
         return false
     }
@@ -208,10 +212,12 @@ private enum CodexQuotaStore {
 
         var mergedLimits: [String: CodexRateLimitEntry] = [:]
         for file in newestSessionJSONLFiles(home: home, limit: maxRecentFiles) {
-            guard let ht = AppFS.readHeadTailData(at: file.path, headBytes: 0, tailBytes: tailReadBytes) else { continue }
-            let found = CodexQuotaParser.extractLatestRateLimits(fromJSONLChunk: ht.tail)
-            if !found.isEmpty {
-                mergedLimits = CodexQuotaParser.mergeRateLimits(mergedLimits, with: found, incomingFallbackTimestamp: file.mtime)
+            autoreleasepool {
+                guard let ht = AppFS.readHeadTailData(at: file.path, headBytes: 0, tailBytes: tailReadBytes) else { return }
+                let found = CodexQuotaParser.extractLatestRateLimits(fromJSONLChunk: ht.tail)
+                if !found.isEmpty {
+                    mergedLimits = CodexQuotaParser.mergeRateLimits(mergedLimits, with: found, incomingFallbackTimestamp: file.mtime)
+                }
             }
         }
 

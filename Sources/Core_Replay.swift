@@ -3130,6 +3130,7 @@ public enum ReplayStoreEvent: Equatable, Sendable {
     case indexLoaded(generation: Int, missions: [ReplayMissionSummary], now: Date)
     case selectMission(id: String, force: Bool = false)
     case timelineLoaded(generation: Int, missionId: String, timeline: ReplayTimeline?)
+    case pruneDisabledSources(Set<AgentSource>, loadFallbackTimeline: Bool = true)
     case clearSelection
 }
 public enum ReplayStoreEffect: Equatable, Sendable { case scanIndex(generation: Int), loadTimeline(missionId: String, generation: Int) }
@@ -3174,6 +3175,45 @@ public enum ReplayStoreMachine {
                 state.timelinePhase = .loaded(tl)
             } else {
                 state.timelinePhase = .unavailable(missionId: missionId)
+            }
+            return []
+        case .pruneDisabledSources(let enabled, let loadFallback):
+            var allowed = enabled
+            allowed.insert(.antigravity)
+            func idSource(_ id: String) -> AgentSource {
+                if id.hasPrefix("cdx:") { return .codex }
+                if id.hasPrefix("cc:") { return .claudeCode }
+                return .antigravity
+            }
+            switch state.indexPhase {
+            case .idle:
+                break
+            case .loading(let cached, _):
+                state.indexGeneration += 1
+                let filtered = cached.filter { allowed.contains($0.source) && allowed.contains(idSource($0.id)) }
+                state.indexPhase = filtered.isEmpty ? .idle : .loaded(filtered, loadedAt: .distantPast)
+            case .loaded(let list, let at):
+                let filtered = list.filter { allowed.contains($0.source) && allowed.contains(idSource($0.id)) }
+                if filtered.count != list.count {
+                    state.indexPhase = .loaded(filtered, loadedAt: at)
+                }
+            }
+            if let pref = state.pendingPreferredMissionId, !allowed.contains(idSource(pref)) {
+                state.pendingPreferredMissionId = nil
+            }
+            let selDisallowed = state.selectedMissionId.map { !allowed.contains(idSource($0)) } ?? false
+            let tlDisallowed: Bool = {
+                switch state.timelinePhase {
+                case .idle: return false
+                case .loaded(let tl): return !allowed.contains(tl.source) || !allowed.contains(idSource(tl.id))
+                case .loading(let id, _), .unavailable(let id): return !allowed.contains(idSource(id))
+                }
+            }()
+            if selDisallowed || tlDisallowed {
+                if loadFallback, let first = state.missions.first {
+                    return startTimelineLoad(&state, missionId: first.id, force: false).map { [$0] } ?? []
+                }
+                clearTimelineSelection(&state)
             }
             return []
         case .clearSelection:

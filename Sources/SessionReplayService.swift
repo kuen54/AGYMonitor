@@ -102,8 +102,10 @@ final class SessionReplayService {
                 return
             }
             let tl: ReplayTimeline?
-            if Self.isExternalMissionId(missionId) {
-                tl = ExternalUsageScanner.shared.loadTimeline(missionId: missionId)
+            if let (extSrc, _) = ExternalParsersLogic.parseNamespacedMissionId(missionId) {
+                tl = self.currentEnabledSources().contains(extSrc)
+                    ? ExternalUsageScanner.shared.loadTimeline(missionId: missionId)
+                    : nil
             } else {
                 tl = self.buildAndCacheTimeline(missionId: missionId, isCurrent: isCurrent)
             }
@@ -428,7 +430,8 @@ final class SessionReplayService {
         }
 
         if let rawEnsure = ensureTrimmed, !rawEnsure.isEmpty,
-           Self.isExternalMissionId(rawEnsure),
+           let (ensureSrc, _) = ExternalParsersLogic.parseNamespacedMissionId(rawEnsure),
+           currentEnabledSources().contains(ensureSrc),
            Self.isSafeMissionId(rawEnsure),
            !missions.contains(where: { $0.id == rawEnsure }),
            let tl = ExternalUsageScanner.shared.loadTimeline(missionId: rawEnsure) {
