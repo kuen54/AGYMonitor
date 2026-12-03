@@ -24,7 +24,7 @@ import unittest
 from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-SCRIPT_PATH = REPO_ROOT / "Resources" / "analyze_usage.py"
+SCRIPT_PATH = REPO_ROOT / "Tests" / "Fixtures" / "reference_scanner.py"
 MODEL_CLASS_SWIFT = REPO_ROOT / "Sources" / "Core_ModelClass.swift"
 
 T = TypeVar("T")

@@ -153,12 +153,23 @@ This document serves as the single reference for **UX invariants**, **DX mainten
   - Each newly discovered version (`remote > current`, non-prerelease) posts a macOS `UNUserNotificationCenter` notification **at most once** across restarts (`notifiedVersion` persisted atomically in the reducer), while storing `knownRelease` orthogonally to transient check phases (and restoring from `cachedLatestTag` across restarts) so offline retries or manual check failures never flicker or wipe a known update banner until upgraded or skipped.
   - Skipping a version hides the banner until either a newer version ships or the user manually triggers "Check for Updates…" (which un-skips that version). `UNUserNotificationCenter.current()` is strictly guarded to `.app` bundles with a `CFBundleIdentifier` so `docs/render_mockups.swift` and CLI runs never crash.
 
+### 12. Zero-Python Native Scanner LiteLLM Pricing Refresh & Backoff
+- **Core**: `Sources/Core_NativeScanner.swift` — `PricingRefreshMachine` (`PricingRefreshState`, `PricingRefreshPhase`, `PricingRefreshEvent`, `PricingRefreshEffect`), `NativePricingCatalog`, `NativeScannerLogic`
+- **Shell**: `Sources/NativeUsageScanner.swift`, `Sources/UsageStore.swift`
+- **Tests**: `Tests/AGYCoreTests/`, `Tests/test_native_oracle_parity.py`
+- **Phases**: `.fallback` | `.cachedFresh(cachedAtEpoch:)` | `.cachedStale(cachedAtEpoch:)` | `.fetching(generation:previousCachedAtEpoch:)` | `.backoff(untilEpoch:)`
+- **Key Invariants**:
+  - `PricingRefreshState.isFetching` is derived purely from `case .fetching = phase` (zero shell shadow booleans), and monotonic `generation` ensures late or superseded LiteLLM network completions never clobber newer evaluations or resets.
+  - Offline scans (`offline == true`) never emit `.startNetworkFetch`: valid cached `litellm_pricing.json` resolves via `.useDiskCache` and missing/corrupt caches resolve via `.useFallback`.
+  - Fresh disk caches (`now - cachedAt < 86_400s`) serve immediately via `.useDiskCache`; corrupt caches emit `.removeCorruptCache` and honor the 1-hour backoff window (`3_600s`) before retrying network fetches.
+  - Failed refreshes against a usable stale cache emit `.touchStaleCacheGraceWindow` (1-hour grace window before next fetch attempt) plus `.writeBackoffMarker`; successful fetches emit `.clearBackoffMarker` and transition to `.cachedFresh`.
+
 ---
 
 ## Intentionally Stateless / Local Boundaries (Do NOT Extract to `AGYCore`)
 
 To preserve crisp DX and prevent over-abstraction, the following components are intentionally kept out of `Core_*State.swift`:
-- **Impure OS / FFI / Hardware Bridges**: `NotchFullscreen.swift` (one-shot `dlopen`/`dlsym` SkyLight wrappers), `ProcessRunner.swift` & `UsageScriptClient.swift` (locked `SIGTERM → SIGKILL` subprocess watchdogs), `AITitleReader.swift` (stateless Foundation file reader), `SessionReplayService.swift` (stateless disk/transcript reader shell feeding `ReplayLogic` & `ReplayStoreMachine`), and the AppKit/`NSSound`/`NSHapticFeedbackManager`/`NSWorkspace`/`NSSavePanel` I/O edges inside `CraftEngine.swift`, `WallpaperGenerator.swift`, and `SpecimenExporter.swift` (whose lifecycles live in `Core_CraftState.swift`).
+- **Impure OS / FFI / Hardware Bridges**: `NotchFullscreen.swift` (one-shot `dlopen`/`dlsym` SkyLight wrappers), `ProcessRunner.swift` (locked `SIGTERM → SIGKILL` subprocess watchdogs + shared POSIX `AppFS` and read-only `AppSQLite` helpers), `NativeUsageScanner.swift` (stateless `mmap` + POSIX dir/stat + read-only `sqlite3` + `scan-cache-v3.bin` I/O shell feeding `NativeScannerLogic` & `PricingRefreshMachine`), `AITitleReader.swift` (stateless Foundation file reader), `SessionReplayService.swift` (stateless disk/transcript reader shell feeding `ReplayLogic` & `ReplayStoreMachine`), and the AppKit/`NSSound`/`NSHapticFeedbackManager`/`NSWorkspace`/`NSSavePanel` I/O edges inside `CraftEngine.swift`, `WallpaperGenerator.swift`, and `SpecimenExporter.swift` (whose lifecycles live in `Core_CraftState.swift`).
 - **Stateless Geometry / Rendering**: `AGYLogo.swift`, `ArchivalGrainOverlay` (immutable pre-baked static tiles), `Core_Instruments.swift` pure math, and stateless `Canvas` drawing layers.
 - **Single-Control Local Visual Hover**: Isolated `@State private var hovering = false` highlights on single buttons (`ToolbarIconButton`, `TelemetryStepper`) or single-strip hover highlight (`TokensInstrumentView.hoveredScope`, cleared on `.onDisappear`) that have no cross-view coupling or global side effects.
 - **Locale Memoization**: `UsageStore.monthLabelFormatters` & `TimeDateFormatters` (small `NSLock` caches bounded by `AppLanguage.allCases.count`).

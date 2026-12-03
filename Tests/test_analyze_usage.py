@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Comprehensive unit tests for Resources/analyze_usage.py (Python 3.9+ compatible)."""
+"""Comprehensive unit tests for Tests/Fixtures/reference_scanner.py (Golden Oracle, Python 3.9+ compatible)."""
 from __future__ import annotations
 
 import ast
@@ -19,7 +19,7 @@ import unittest
 from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-SCRIPT_PATH = REPO_ROOT / "Resources" / "analyze_usage.py"
+SCRIPT_PATH = REPO_ROOT / "Tests" / "Fixtures" / "reference_scanner.py"
 
 
 def _load_module() -> Any:
@@ -101,7 +101,7 @@ class TestPython39CompatibilityAndMeta(unittest.TestCase):
     def test_python39_syntax_and_version(self) -> None:
         src = SCRIPT_PATH.read_text(encoding="utf-8")
         tree = ast.parse(src, filename=str(SCRIPT_PATH))
-        self.assertEqual(au.__version__, "2.3.0")
+        self.assertEqual(au.__version__, "3.0.0")
         self.assertEqual(
             au.MODEL_CLASSES,
             ("carbon", "argon", "neon", "hydrogen", "flash", "claude", "other"),
