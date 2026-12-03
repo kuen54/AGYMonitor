@@ -3984,6 +3984,222 @@ struct FormalStateMachineProofTests {
         let negInit = CostDrillDownState(generation: -7)
         #expect(negInit.generation == 0)
     }
+
+    // -------------------------------------------------------------------------
+    // Domain 13: PricingRefreshMachine (v3.0.0 LiteLLM cache, backoff & single-flight)
+    // -------------------------------------------------------------------------
+    @Test("Domain 13 — PricingRefreshMachine exhaustive BFS proves single-flight, 24h TTL, 1h backoff, grace window, corrupt cleanup & recoverability")
+    func provePricingRefreshMachine() {
+        let now: Double = 1_750_000_000
+        let ttl = NativePricingCatalog.cacheTTLSeconds       // 86_400
+        let backoffTTL = NativePricingCatalog.backoffTTLSeconds // 3_600
+        let freshMtime = now - 120.0
+        let staleMtime = now - ttl - 600.0
+        let activeBackoff = now - 300.0
+        let expiredBackoff = now - backoffTTL - 60.0
+
+        struct Key: Hashable {
+            let phaseKind: Int // 0 fallback, 1 fresh, 2 stale, 3 fetching, 4 backoff
+            let epochBucket: Int
+            let hasPrev: Bool
+        }
+        func makeKey(_ s: PricingRefreshState) -> Key {
+            switch s.phase {
+            case .fallback:
+                return Key(phaseKind: 0, epochBucket: 0, hasPrev: false)
+            case .cachedFresh(let ep):
+                return Key(phaseKind: 1, epochBucket: Int(ep.rounded()), hasPrev: false)
+            case .cachedStale(let ep):
+                return Key(phaseKind: 2, epochBucket: Int(ep.rounded()), hasPrev: false)
+            case .fetching(_, let prev):
+                return Key(phaseKind: 3, epochBucket: prev.map { Int($0.rounded()) } ?? 0, hasPrev: prev != nil)
+            case .backoff(let until):
+                return Key(phaseKind: 4, epochBucket: Int(until.rounded()), hasPrev: false)
+            }
+        }
+
+        let diskConfigs: [(String, Double?, Bool)] = [
+            ("none", nil, false),
+            ("fresh", freshMtime, true),
+            ("stale", staleMtime, true),
+            ("corruptFresh", freshMtime, false),
+            ("corruptStale", staleMtime, false),
+        ]
+        let backoffConfigs: [(String, Double?)] = [
+            ("noBO", nil),
+            ("actBO", activeBackoff),
+            ("expBO", expiredBackoff),
+        ]
+
+        let report = FiniteStateModelChecker.explore(
+            initialStates: [PricingRefreshState()],
+            key: makeKey,
+            eventsFor: { s in
+                let curGen = s.generation
+                let staleGen = curGen > 0 ? curGen - 1 : 99
+                var evs: [(String, PricingRefreshEvent)] = [
+                    ("ok(cur)", .fetchSucceeded(generation: curGen, nowEpoch: now)),
+                    ("ok(stale)", .fetchSucceeded(generation: staleGen, nowEpoch: now)),
+                    ("fail(cur,stale)", .fetchFailed(generation: curGen, hadUsableStaleCache: true, nowEpoch: now)),
+                    ("fail(cur,noStale)", .fetchFailed(generation: curGen, hadUsableStaleCache: false, nowEpoch: now)),
+                    ("fail(stale,stale)", .fetchFailed(generation: staleGen, hadUsableStaleCache: true, nowEpoch: now)),
+                    ("fail(stale,noStale)", .fetchFailed(generation: staleGen, hadUsableStaleCache: false, nowEpoch: now)),
+                    ("reset", .reset),
+                ]
+                for offline in [false, true] {
+                    for (dLbl, dMtime, dValid) in diskConfigs {
+                        for (bLbl, bMtime) in backoffConfigs {
+                            evs.append((
+                                "eval(off:\(offline),\(dLbl),\(bLbl))",
+                                .evaluate(
+                                    offline: offline,
+                                    diskCacheMtimeEpoch: dMtime,
+                                    diskCacheValid: dValid,
+                                    backoffMtimeEpoch: bMtime,
+                                    nowEpoch: now
+                                )
+                            ))
+                        }
+                    }
+                }
+                return evs
+            },
+            step: { PricingRefreshMachine.reduce(&$0, event: $1) },
+            stateInvariant: { s in
+                if s.generation < 0 { return "negative generation: \(s.generation)" }
+                switch s.phase {
+                case .fallback:
+                    if s.isFetching { return "fallback reported isFetching" }
+                case .cachedFresh(let ep), .cachedStale(let ep):
+                    if !ep.isFinite { return "non-finite cache epoch" }
+                    if s.isFetching { return "cached phase reported isFetching" }
+                case .fetching(let g, let prev):
+                    if g != s.generation || g <= 0 { return "fetching generation mismatch: \(g) vs \(s.generation)" }
+                    if let prev, !prev.isFinite { return "non-finite previousCachedAtEpoch" }
+                    if !s.isFetching { return "fetching phase reported !isFetching" }
+                case .backoff(let until):
+                    if !until.isFinite { return "non-finite backoff untilEpoch" }
+                    if s.isFetching { return "backoff phase reported isFetching" }
+                }
+                return nil
+            },
+            transitionInvariant: { before, ev, after, effects in
+                func hasNetworkFetch(_ effs: [PricingRefreshEffect]) -> Bool {
+                    effs.contains { if case .startNetworkFetch = $0 { return true }; return false }
+                }
+                switch ev {
+                case .reset:
+                    if after.phase != .fallback || after.isFetching || after.generation != before.generation + 1 || !effects.isEmpty {
+                        return "reset invariant failed: after=\(after), effects=\(effects)"
+                    }
+
+                case .evaluate(let offline, let rawDiskMtime, let diskValid, let rawBackoffMtime, let rawNow):
+                    let hasValidDisk = (rawDiskMtime != nil && rawDiskMtime!.isFinite && diskValid)
+                    let isCorruptDisk = (rawDiskMtime != nil && rawDiskMtime!.isFinite && !diskValid)
+                    if before.isFetching {
+                        if after != before { return "evaluate mutated in-flight fetching state" }
+                        if hasNetworkFetch(effects) { return "single-flight violation: spawned duplicate fetch" }
+                        let expected: [PricingRefreshEffect] = hasValidDisk ? [.useDiskCache] : [.useFallback]
+                        if effects != expected { return "in-flight evaluate unexpected effects: \(effects)" }
+                        return nil
+                    }
+                    let isFreshDisk = hasValidDisk && (rawNow - rawDiskMtime!) < ttl
+                    if isFreshDisk {
+                        if after.phase != .cachedFresh(cachedAtEpoch: rawDiskMtime!) || effects != [.useDiskCache] {
+                            return "fresh cache did not serve cleanly: after=\(after), effects=\(effects)"
+                        }
+                        return nil
+                    }
+                    if offline {
+                        if hasNetworkFetch(effects) || effects.contains(.removeCorruptCache) {
+                            return "offline evaluate emitted network or disk-delete effect: \(effects)"
+                        }
+                        if hasValidDisk {
+                            if after.phase != .cachedStale(cachedAtEpoch: rawDiskMtime!) || effects != [.useDiskCache] {
+                                return "offline stale cache mismatch: after=\(after), effects=\(effects)"
+                            }
+                        } else {
+                            if after.phase != .fallback || effects != [.useFallback] {
+                                return "offline fallback mismatch: after=\(after), effects=\(effects)"
+                            }
+                        }
+                        return nil
+                    }
+                    // Online and not fresh valid disk cache
+                    if isCorruptDisk && !effects.contains(.removeCorruptCache) {
+                        return "online corrupt cache missing .removeCorruptCache: \(effects)"
+                    }
+                    if !isCorruptDisk && effects.contains(.removeCorruptCache) {
+                        return "non-corrupt cache emitted spurious .removeCorruptCache"
+                    }
+                    let inBackoff = !hasValidDisk && rawBackoffMtime != nil && rawBackoffMtime!.isFinite && (rawNow - rawBackoffMtime!) < backoffTTL
+                    if inBackoff {
+                        if hasNetworkFetch(effects) { return "active backoff failed to suppress network fetch" }
+                        if after.phase != .backoff(untilEpoch: rawBackoffMtime! + backoffTTL) || !effects.contains(.useFallback) {
+                            return "backoff transition mismatch: after=\(after), effects=\(effects)"
+                        }
+                    } else {
+                        if !after.isFetching || after.generation != before.generation + 1 {
+                            return "online refresh did not enter .fetching: after=\(after)"
+                        }
+                        if !effects.contains(.startNetworkFetch(generation: after.generation)) {
+                            return "missing .startNetworkFetch(generation: \(after.generation)): \(effects)"
+                        }
+                    }
+
+                case .fetchSucceeded(let g, let rawNow):
+                    guard case .fetching(let activeGen, _) = before.phase, activeGen == g else {
+                        if after != before || !effects.isEmpty {
+                            return "stale fetchSucceeded mutated state: after=\(after), effects=\(effects)"
+                        }
+                        return nil
+                    }
+                    if after.phase != .cachedFresh(cachedAtEpoch: rawNow) || effects != [.clearBackoffMarker, .useDiskCache] {
+                        return "matching fetchSucceeded mismatch: after=\(after), effects=\(effects)"
+                    }
+
+                case .fetchFailed(let g, let hadStale, let rawNow):
+                    guard case .fetching(let activeGen, _) = before.phase, activeGen == g else {
+                        if after != before || !effects.isEmpty {
+                            return "stale fetchFailed mutated state: after=\(after), effects=\(effects)"
+                        }
+                        return nil
+                    }
+                    if hadStale {
+                        let expectedGrace = rawNow - (ttl - backoffTTL)
+                        if after.phase != .cachedStale(cachedAtEpoch: expectedGrace)
+                            || effects != [.touchStaleCacheGraceWindow(newMtimeEpoch: expectedGrace), .useDiskCache] {
+                            return "stale-cache grace failure mismatch: after=\(after), effects=\(effects)"
+                        }
+                    } else {
+                        if after.phase != .backoff(untilEpoch: rawNow + backoffTTL)
+                            || effects != [.writeBackoffMarker(nowEpoch: rawNow), .useFallback] {
+                            return "no-cache failure backoff mismatch: after=\(after), effects=\(effects)"
+                        }
+                    }
+                }
+                return nil
+            },
+            isRecoverableTarget: { $0.phase == .fallback && !$0.isFetching }
+        )
+
+        #expect(!report.truncated)
+        #expect(report.reachableStates >= 7)
+        #expect(report.violations.isEmpty, Comment(rawValue: report.violationSummary))
+        #expect(report.unrecoverableStates == 0)
+
+        // Adversarial non-finite epoch totality check: NaN/Inf never poisons phase
+        var nanState = PricingRefreshState()
+        let nanEval = PricingRefreshMachine.reduce(
+            &nanState,
+            event: .evaluate(offline: false, diskCacheMtimeEpoch: .nan, diskCacheValid: true, backoffMtimeEpoch: .infinity, nowEpoch: .nan)
+        )
+        #expect(nanState.isFetching)
+        #expect(nanEval == [.startNetworkFetch(generation: 1)])
+        let nanOk = PricingRefreshMachine.reduce(&nanState, event: .fetchSucceeded(generation: 1, nowEpoch: .infinity))
+        #expect(nanState.phase == .cachedFresh(cachedAtEpoch: 0.0))
+        #expect(nanOk == [.clearBackoffMarker, .useDiskCache])
+    }
 }
 
 // MARK: - Suite 2: Algorithmic, Calendar, Numerical & Parser Formal Proofs
