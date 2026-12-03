@@ -1489,6 +1489,68 @@ private enum NativeJSONScanner {
 
 // MARK: - DST-Exact Local Day Bracket Cache (CE-09a/b)
 
+private struct ScannerTZTable: Sendable {
+    static let minEpoch = 0
+    static let maxEpoch = 4_102_444_800 // 2100-01-01T00:00:00Z
+    let initialOffset: Int
+    let lastOffset: Int
+    let lastEpoch: Int
+    let epochs: [Int]
+    let offsets: [Int]
+
+    init(timeZone tz: TimeZone) {
+        let initOff = tz.secondsFromGMT(for: Date(timeIntervalSince1970: Double(Self.minEpoch)))
+        var eps: [Int] = []
+        var offs: [Int] = []
+        var cursor = Date(timeIntervalSince1970: Double(Self.minEpoch))
+        while let next = tz.nextDaylightSavingTimeTransition(after: cursor) {
+            let ep = next.timeIntervalSince1970
+            if ep >= Double(Self.maxEpoch) || ep <= cursor.timeIntervalSince1970 { break }
+            let epInt = Int(floor(ep))
+            eps.append(epInt)
+            offs.append(tz.secondsFromGMT(for: next))
+            cursor = next
+        }
+        self.initialOffset = initOff
+        self.epochs = eps
+        self.offsets = offs
+        self.lastEpoch = eps.last ?? Self.minEpoch
+        self.lastOffset = offs.last ?? initOff
+    }
+
+    @inline(__always)
+    func offsetSeconds(forEpoch ep: Int, fallback tz: TimeZone) -> Int {
+        if ep >= lastEpoch && ep < Self.maxEpoch { return lastOffset }
+        if ep >= Self.minEpoch && ep < Self.maxEpoch {
+            if epochs.isEmpty || ep < epochs[0] { return initialOffset }
+            var lo = 0
+            var hi = epochs.count &- 1
+            while lo < hi {
+                let mid = (lo &+ hi &+ 1) >> 1
+                if epochs[mid] <= ep { lo = mid } else { hi = mid &- 1 }
+            }
+            return offsets[lo]
+        }
+        return tz.secondsFromGMT(for: Date(timeIntervalSince1970: Double(ep)))
+    }
+}
+
+private enum ScannerTZTableStore {
+    private static let lock = NSLock()
+    private static var tables: [String: ScannerTZTable] = [:]
+
+    static func table(for tz: TimeZone) -> ScannerTZTable {
+        let key = NativeScannerLogic.timeZoneStamp(for: tz)
+        if let hit = lock.withLock({ tables[key] }) { return hit }
+        let built = ScannerTZTable(timeZone: tz)
+        lock.withLock {
+            if tables.count >= 64 { tables.removeAll(keepingCapacity: true) }
+            tables[key] = built
+        }
+        return built
+    }
+}
+
 private final class LocalDayBracketCache {
     struct Bracket {
         let startUTC: Int
@@ -1499,15 +1561,17 @@ private final class LocalDayBracketCache {
     }
 
     let timeZone: TimeZone
+    private let tzTable: ScannerTZTable
     private var cache: [Int: Bracket] = [:]
 
     init(timeZone: TimeZone) {
         self.timeZone = timeZone
+        self.tzTable = ScannerTZTableStore.table(for: timeZone)
     }
 
     @inline(__always)
     func offsetSec(forEpoch ep: Int) -> Int {
-        timeZone.secondsFromGMT(for: Date(timeIntervalSince1970: Double(ep)))
+        tzTable.offsetSeconds(forEpoch: ep, fallback: timeZone)
     }
 
     @inline(__always)
@@ -1627,11 +1691,54 @@ public enum NativeScannerLogic {
         return r
     }()
 
+    /// Exact single-rounding IEEE-754 binary64 -> decimal 10^-4 round-half-to-even (matches CPython `round(c, 4)`).
     @inline(__always)
     public static func safeCost(_ c: Double) -> Double {
-        guard c.isFinite else { return 0.0 }
-        let rounded = (c * 10_000.0).rounded(.toNearestOrEven) / 10_000.0
-        return rounded == 0.0 ? 0.0 : rounded
+        guard c.isFinite, c != 0.0 else { return 0.0 }
+        let neg = c < 0.0
+        let absC = abs(c)
+        if absC >= 450_359_962_737.0 { // >= 2^52 / 10_000 -> fallback for astronomical values
+            let r = (c * 10_000.0).rounded(.toNearestOrEven) / 10_000.0
+            return r == 0.0 ? 0.0 : r
+        }
+        let sig: UInt64
+        let exp: Int
+        if absC.floatingPointClass == .positiveSubnormal {
+            sig = absC.significandBitPattern
+            exp = -1074
+        } else {
+            sig = (UInt64(1) << 52) | absC.significandBitPattern
+            exp = Int(absC.exponent) &- 52
+        }
+        if exp >= 0 { return c }
+        let shift = -exp // >= 13 since absC < 4.5e11 < 2^39
+        if shift >= 128 { return 0.0 }
+
+        let (hi, lo) = sig.multipliedFullWidth(by: 10_000)
+        var q: UInt64
+        let halfBit: UInt64
+        let sticky: UInt64
+        if shift < 64 {
+            q = (hi << (64 &- shift)) | (lo >> shift)
+            halfBit = (lo >> (shift &- 1)) & 1
+            sticky = shift == 1 ? 0 : (lo & ((UInt64(1) << (shift &- 1)) &- 1))
+        } else if shift == 64 {
+            q = hi
+            halfBit = lo >> 63
+            sticky = lo & 0x7FFF_FFFF_FFFF_FFFF
+        } else {
+            let s2 = shift &- 64 // 1...63
+            q = hi >> s2
+            halfBit = (hi >> (s2 &- 1)) & 1
+            let hiRem = s2 == 1 ? 0 : (hi & ((UInt64(1) << (s2 &- 1)) &- 1))
+            sticky = hiRem | lo
+        }
+        if halfBit == 1 && (sticky != 0 || (q & 1) == 1) {
+            q &+= 1
+        }
+        if q == 0 { return 0.0 }
+        let res = Double(q) / 10_000.0
+        return neg ? -res : res
     }
 
     // MARK: - Protobuf Wire Reader & SQLite gen_metadata Supplement (CE-13n)
@@ -3315,8 +3422,21 @@ public enum NativeScannerLogic {
         var cacheRead = 0
         var messages = 0
         var cost = 0.0
+        var costComp = 0.0
 
         var totalTokens: Int { inputTokens &+ outputTokens &+ cacheWrite &+ cacheRead }
+        var effectiveCost: Double { cost + costComp }
+
+        @inline(__always)
+        mutating func addCost(_ x: Double) {
+            let t = cost + x
+            if abs(cost) >= abs(x) {
+                costComp += (cost - t) + x
+            } else {
+                costComp += (x - t) + cost
+            }
+            cost = t
+        }
 
         mutating func add(_ other: MutableModelUsage) {
             inputTokens &+= other.inputTokens
@@ -3324,7 +3444,8 @@ public enum NativeScannerLogic {
             cacheWrite &+= other.cacheWrite
             cacheRead &+= other.cacheRead
             messages &+= other.messages
-            cost += other.cost
+            addCost(other.cost)
+            costComp += other.costComp
         }
     }
 
@@ -3357,17 +3478,25 @@ public enum NativeScannerLogic {
         var out: [ModelUsage] = []
         out.reserveCapacity(map.count)
         var totalCost = 0.0
+        var totalComp = 0.0
         var totalMessages = 0
         var totalTokens = 0
         for mc in ModelClass.allCases {
             guard let mu = map[mc] else { continue }
-            totalCost += mu.cost
+            let mcCost = mu.effectiveCost
+            let t = totalCost + mcCost
+            if abs(totalCost) >= abs(mcCost) {
+                totalComp += (totalCost - t) + mcCost
+            } else {
+                totalComp += (mcCost - t) + totalCost
+            }
+            totalCost = t
             totalMessages &+= mu.messages
             totalTokens &+= mu.totalTokens
             out.append(ModelUsage(
                 id: mc.rawValue,
                 name: mc.displayName,
-                cost: safeCost(mu.cost),
+                cost: safeCost(mcCost),
                 messages: mu.messages,
                 inputTokens: mu.inputTokens,
                 outputTokens: mu.outputTokens,
@@ -3375,7 +3504,7 @@ public enum NativeScannerLogic {
                 cacheWrite: mu.cacheWrite
             ))
         }
-        return (out, totalCost, totalMessages, totalTokens)
+        return (out, totalCost + totalComp, totalMessages, totalTokens)
     }
 
     private static func formatTopWorkspaces(_ map: [String: MutableWorkspaceAccum], limit: Int = 5) -> [WorkspaceUsage] {
@@ -3481,7 +3610,8 @@ public enum NativeScannerLogic {
 
         func accumulateDayModels(_ sdata: MutableSessionAccum, dayKey: String, models: [String: NativeModelTokenAccum]) {
             var daily = sdata.dailyModels[dayKey] ?? [:]
-            for (modelStr, s) in models {
+            for modelStr in models.keys.sorted() {
+                let s = models[modelStr]!
                 let cls = ModelClass.classify(modelStr)
                 let rates = ratesFor(modelStr)
                 let cost = rates.costUSD(input: s.inputTokens, output: s.outputTokens, cacheWrite: s.cacheWrite, cacheRead: s.cacheRead)
@@ -3492,7 +3622,7 @@ public enum NativeScannerLogic {
                 sm.cacheWrite &+= s.cacheWrite
                 sm.cacheRead &+= s.cacheRead
                 sm.messages &+= s.messages
-                sm.cost += cost
+                sm.addCost(cost)
                 sdata.models[cls] = sm
 
                 var dm = daily[cls] ?? MutableModelUsage()
@@ -3501,7 +3631,7 @@ public enum NativeScannerLogic {
                 dm.cacheWrite &+= s.cacheWrite
                 dm.cacheRead &+= s.cacheRead
                 dm.messages &+= s.messages
-                dm.cost += cost
+                dm.addCost(cost)
                 daily[cls] = dm
             }
             sdata.dailyModels[dayKey] = daily
@@ -3509,7 +3639,8 @@ public enum NativeScannerLogic {
 
         func accumulateDayCliffs(_ sdata: MutableSessionAccum, dayKey: String, modelCliffs: [String: NativeCliffAccum]) {
             var dc = sdata.dailyCliffs[dayKey] ?? (0, 0.0)
-            for (modelStr, rec) in modelCliffs {
+            for modelStr in modelCliffs.keys.sorted() {
+                let rec = modelCliffs[modelStr]!
                 guard rec.count > 0 else { continue }
                 let rates = ratesFor(modelStr)
                 let diff = (rates.inputPerM * 1e-6) - (rates.cacheReadPerM * 1e-6)
@@ -3534,17 +3665,17 @@ public enum NativeScannerLogic {
                 let sdata = MutableSessionAccum(file: finfo)
                 _ = ingestEntryMeta(sdata, entry, addUnique: true)
 
-                for (dk, models) in entry.agg where startDayKey <= dk && dk < endExclusiveDayKey {
-                    accumulateDayModels(sdata, dayKey: dk, models: models)
+                for dk in entry.agg.keys.sorted() where startDayKey <= dk && dk < endExclusiveDayKey {
+                    accumulateDayModels(sdata, dayKey: dk, models: entry.agg[dk]!)
                 }
-                for (dk, models) in entry.aggNoTs where dk == "unknown" || (startDayKey <= dk && dk < endExclusiveDayKey) {
-                    accumulateDayModels(sdata, dayKey: dk, models: models)
+                for dk in entry.aggNoTs.keys.sorted() where dk == "unknown" || (startDayKey <= dk && dk < endExclusiveDayKey) {
+                    accumulateDayModels(sdata, dayKey: dk, models: entry.aggNoTs[dk]!)
                 }
-                for (dk, mc) in entry.cliffs where startDayKey <= dk && dk < endExclusiveDayKey {
-                    accumulateDayCliffs(sdata, dayKey: dk, modelCliffs: mc)
+                for dk in entry.cliffs.keys.sorted() where startDayKey <= dk && dk < endExclusiveDayKey {
+                    accumulateDayCliffs(sdata, dayKey: dk, modelCliffs: entry.cliffs[dk]!)
                 }
-                for (dk, mc) in entry.cliffsNoTs where dk == "unknown" || (startDayKey <= dk && dk < endExclusiveDayKey) {
-                    accumulateDayCliffs(sdata, dayKey: dk, modelCliffs: mc)
+                for dk in entry.cliffsNoTs.keys.sorted() where dk == "unknown" || (startDayKey <= dk && dk < endExclusiveDayKey) {
+                    accumulateDayCliffs(sdata, dayKey: dk, modelCliffs: entry.cliffsNoTs[dk]!)
                 }
                 var cpR = entry.cpNoTs
                 for (dk, c) in entry.cpByDay where startDayKey <= dk && dk < endExclusiveDayKey {
@@ -3619,16 +3750,16 @@ public enum NativeScannerLogic {
                     dm[r.model] = acc
                     aggM[r.dayKey] = dm
                 }
-                for (dk, models) in aggM {
-                    accumulateDayModels(sdata, dayKey: dk, models: models)
+                for dk in aggM.keys.sorted() {
+                    accumulateDayModels(sdata, dayKey: dk, models: aggM[dk]!)
                 }
 
                 let (mCliffs, mCliffsNoTs) = computeCacheCliffs(orderedMerged)
-                for (dk, mc) in mCliffs where startDayKey <= dk && dk < endExclusiveDayKey {
-                    accumulateDayCliffs(sdata, dayKey: dk, modelCliffs: mc)
+                for dk in mCliffs.keys.sorted() where startDayKey <= dk && dk < endExclusiveDayKey {
+                    accumulateDayCliffs(sdata, dayKey: dk, modelCliffs: mCliffs[dk]!)
                 }
-                for (dk, mc) in mCliffsNoTs where dk == "unknown" || (startDayKey <= dk && dk < endExclusiveDayKey) {
-                    accumulateDayCliffs(sdata, dayKey: dk, modelCliffs: mc)
+                for dk in mCliffsNoTs.keys.sorted() where dk == "unknown" || (startDayKey <= dk && dk < endExclusiveDayKey) {
+                    accumulateDayCliffs(sdata, dayKey: dk, modelCliffs: mCliffsNoTs[dk]!)
                 }
 
                 var cpR = 0
@@ -3681,11 +3812,12 @@ public enum NativeScannerLogic {
                 var dCost = 0.0
                 var dTok = 0
                 var dayMap = daysModels[dk] ?? [:]
-                for (mc, mu) in dm {
+                for mc in ModelClass.allCases {
+                    guard let mu = dm[mc] else { continue }
                     var cur = dayMap[mc] ?? MutableModelUsage()
                     cur.add(mu)
                     dayMap[mc] = cur
-                    dCost += mu.cost
+                    dCost += mu.effectiveCost
                     dTok &+= mu.totalTokens
                 }
                 daysModels[dk] = dayMap
@@ -3823,6 +3955,19 @@ public enum NativeScannerLogic {
 
     private static let cacheMagic: (UInt8, UInt8, UInt8, UInt8) = (0x41, 0x47, 0x59, 0x33) // "AGY3"
 
+    private struct StringInternPool {
+        var indexByString: [String: Int] = [:]
+        var strings: [String] = []
+
+        mutating func intern(_ s: String) -> Int {
+            if let id = indexByString[s] { return id }
+            let id = strings.count
+            strings.append(s)
+            indexByString[s] = id
+            return id
+        }
+    }
+
     private struct BinaryWriter {
         var bytes: [UInt8] = []
 
@@ -3879,6 +4024,10 @@ public enum NativeScannerLogic {
             bytes.append(contentsOf: utf8)
         }
 
+        mutating func writeInterned(_ s: String, pool: inout StringInternPool) {
+            writeVarint(UInt64(pool.intern(s)))
+        }
+
         mutating func writeOptionalString(_ s: String?) {
             if let s = s {
                 writeUInt8(1)
@@ -3888,9 +4037,9 @@ public enum NativeScannerLogic {
             }
         }
 
-        mutating func writeStepRecord(_ r: NativeStepRecord) {
-            writeString(r.dayKey)
-            writeString(r.model)
+        mutating func writeStepRecord(_ r: NativeStepRecord, pool: inout StringInternPool) {
+            writeInterned(r.dayKey, pool: &pool)
+            writeInterned(r.model, pool: &pool)
             writeNonNegInt(r.inputTokens)
             writeNonNegInt(r.outputTokens)
             writeNonNegInt(r.cacheWrite)
@@ -3898,14 +4047,14 @@ public enum NativeScannerLogic {
             writeBool(r.hasNoTimestamp)
         }
 
-        mutating func writeAggMap(_ m: [String: [String: NativeModelTokenAccum]]) {
+        mutating func writeAggMap(_ m: [String: [String: NativeModelTokenAccum]], pool: inout StringInternPool) {
             writeVarint(UInt64(m.count))
             for dk in m.keys.sorted() {
-                writeString(dk)
+                writeInterned(dk, pool: &pool)
                 let inner = m[dk]!
                 writeVarint(UInt64(inner.count))
                 for mk in inner.keys.sorted() {
-                    writeString(mk)
+                    writeInterned(mk, pool: &pool)
                     let a = inner[mk]!
                     writeNonNegInt(a.inputTokens)
                     writeNonNegInt(a.outputTokens)
@@ -3916,14 +4065,14 @@ public enum NativeScannerLogic {
             }
         }
 
-        mutating func writeCliffsMap(_ m: [String: [String: NativeCliffAccum]]) {
+        mutating func writeCliffsMap(_ m: [String: [String: NativeCliffAccum]], pool: inout StringInternPool) {
             writeVarint(UInt64(m.count))
             for dk in m.keys.sorted() {
-                writeString(dk)
+                writeInterned(dk, pool: &pool)
                 let inner = m[dk]!
                 writeVarint(UInt64(inner.count))
                 for mk in inner.keys.sorted() {
-                    writeString(mk)
+                    writeInterned(mk, pool: &pool)
                     let c = inner[mk]!
                     writeNonNegInt(c.count)
                     writeNonNegInt(c.excessTokens)
@@ -4004,6 +4153,12 @@ public enum NativeScannerLogic {
             return String(bytes: UnsafeBufferPointer(rebasing: buf[s..<pos]), encoding: .utf8)
         }
 
+        @inline(__always)
+        mutating func readInterned(_ table: [String]) -> String? {
+            guard let id = readNonNegInt(), id < table.count else { return nil }
+            return table[id]
+        }
+
         mutating func readOptionalString() -> (ok: Bool, value: String?) {
             guard let flag = readUInt8() else { return (false, nil) }
             if flag == 0 { return (true, nil) }
@@ -4011,9 +4166,9 @@ public enum NativeScannerLogic {
             return (false, nil)
         }
 
-        mutating func readStepRecord() -> NativeStepRecord? {
-            guard let dk = readString(),
-                  let model = readString(),
+        mutating func readStepRecord(_ table: [String]) -> NativeStepRecord? {
+            guard let dk = readInterned(table),
+                  let model = readInterned(table),
                   let inp = readNonNegInt(),
                   let out = readNonNegInt(),
                   let cw = readNonNegInt(),
@@ -4022,16 +4177,16 @@ public enum NativeScannerLogic {
             return NativeStepRecord(dayKey: dk, model: model, inputTokens: inp, outputTokens: out, cacheWrite: cw, cacheRead: cr, hasNoTimestamp: noTs)
         }
 
-        mutating func readAggMap() -> [String: [String: NativeModelTokenAccum]]? {
+        mutating func readAggMap(_ table: [String]) -> [String: [String: NativeModelTokenAccum]]? {
             guard let outerCount = readBoundedCount(minBytesPerItem: 2) else { return nil }
             var out: [String: [String: NativeModelTokenAccum]] = [:]
             out.reserveCapacity(outerCount)
             for _ in 0..<outerCount {
-                guard let dk = readString(), let innerCount = readBoundedCount(minBytesPerItem: 6) else { return nil }
+                guard let dk = readInterned(table), let innerCount = readBoundedCount(minBytesPerItem: 6) else { return nil }
                 var inner: [String: NativeModelTokenAccum] = [:]
                 inner.reserveCapacity(innerCount)
                 for _ in 0..<innerCount {
-                    guard let mk = readString(),
+                    guard let mk = readInterned(table),
                           let inp = readNonNegInt(),
                           let outTok = readNonNegInt(),
                           let cw = readNonNegInt(),
@@ -4044,16 +4199,16 @@ public enum NativeScannerLogic {
             return out
         }
 
-        mutating func readCliffsMap() -> [String: [String: NativeCliffAccum]]? {
+        mutating func readCliffsMap(_ table: [String]) -> [String: [String: NativeCliffAccum]]? {
             guard let outerCount = readBoundedCount(minBytesPerItem: 2) else { return nil }
             var out: [String: [String: NativeCliffAccum]] = [:]
             out.reserveCapacity(outerCount)
             for _ in 0..<outerCount {
-                guard let dk = readString(), let innerCount = readBoundedCount(minBytesPerItem: 3) else { return nil }
+                guard let dk = readInterned(table), let innerCount = readBoundedCount(minBytesPerItem: 3) else { return nil }
                 var inner: [String: NativeCliffAccum] = [:]
                 inner.reserveCapacity(innerCount)
                 for _ in 0..<innerCount {
-                    guard let mk = readString(),
+                    guard let mk = readInterned(table),
                           let cnt = readNonNegInt(),
                           let excess = readNonNegInt() else { return nil }
                     inner[mk] = NativeCliffAccum(count: cnt, excessTokens: excess)
@@ -4079,7 +4234,80 @@ public enum NativeScannerLogic {
         tzStamp: String,
         gapMinutes: Int = defaultGapMinutes
     ) -> Data {
-        var w = BinaryWriter(capacity: max(256, files.count &* 256))
+        var body = BinaryWriter(capacity: max(256, files.count &* 160))
+        var pool = StringInternPool()
+
+        for path in files.keys.sorted() {
+            let e = files[path]!
+            body.writeString(path)
+            body.writeString(e.convId)
+            body.writeUInt64LE(e.inode)
+            body.writeInt64LE(e.mtimeNs)
+            body.writeInt64LE(e.size)
+            body.writeInt64LE(e.dbSig.dbMtimeNs)
+            body.writeInt64LE(e.dbSig.dbSize)
+            body.writeInt64LE(e.dbSig.walMtimeNs)
+            body.writeInt64LE(e.dbSig.walSize)
+            body.writeOptionalString(e.peekTs)
+            body.writeString(e.firstMsg)
+            body.writeOptionalString(e.firstTs)
+            body.writeAggMap(e.agg, pool: &pool)
+            body.writeAggMap(e.aggNoTs, pool: &pool)
+            body.writeCliffsMap(e.cliffs, pool: &pool)
+            body.writeCliffsMap(e.cliffsNoTs, pool: &pool)
+
+            body.writeVarint(UInt64(e.cpSteps.count))
+            for s in e.cpSteps { body.writeNonNegInt(s) }
+            body.writeVarint(UInt64(e.cpByDay.count))
+            for dk in e.cpByDay.keys.sorted() {
+                body.writeInterned(dk, pool: &pool)
+                body.writeNonNegInt(e.cpByDay[dk]!)
+            }
+            body.writeNonNegInt(e.cpNoTs)
+
+            body.writeVarint(UInt64(e.steps.count))
+            for idx in e.steps.keys.sorted() {
+                body.writeNonNegInt(idx)
+                body.writeStepRecord(e.steps[idx]!, pool: &pool)
+            }
+
+            body.writeVarint(UInt64(e.unindexed.count))
+            for u in e.unindexed { body.writeStepRecord(u, pool: &pool) }
+
+            body.writeVarint(UInt64(e.countersByDay.count))
+            for dk in e.countersByDay.keys.sorted() {
+                body.writeInterned(dk, pool: &pool)
+                let c = e.countersByDay[dk]!
+                body.writeNonNegInt(c.rawUsage)
+                body.writeNonNegInt(c.uniqueMessages)
+                body.writeNonNegInt(c.nullMsgId)
+                body.writeNonNegInt(c.usageUpgraded)
+            }
+            body.writeNonNegInt(e.countersNoTs.rawUsage)
+            body.writeNonNegInt(e.countersNoTs.uniqueMessages)
+            body.writeNonNegInt(e.countersNoTs.nullMsgId)
+            body.writeNonNegInt(e.countersNoTs.usageUpgraded)
+
+            body.writeNonNegInt(e.skippedLines)
+            body.writeNonNegInt(e.sentinelTsLines)
+            body.writeNonNegInt(e.sqliteSupplementedSteps)
+            body.writeNonNegInt(e.prefilteredLines)
+            body.writeNonNegInt(e.nullTsLines)
+            body.writeNonNegInt(e.timeEventLines)
+
+            body.writeVarint(UInt64(e.time.count))
+            for iv in e.time {
+                body.writeInt64LE(Int64(iv.startEpoch))
+                body.writeVarint(UInt64(max(0, iv.endEpoch &- iv.startEpoch)))
+                body.writeVarint(UInt64(iv.modelCounts.count))
+                for cls in iv.modelCounts.keys.sorted() {
+                    body.writeInterned(cls, pool: &pool)
+                    body.writeNonNegInt(iv.modelCounts[cls]!)
+                }
+            }
+        }
+
+        var w = BinaryWriter(capacity: body.bytes.count &+ pool.strings.count &* 16 &+ 64)
         w.writeUInt8(cacheMagic.0)
         w.writeUInt8(cacheMagic.1)
         w.writeUInt8(cacheMagic.2)
@@ -4088,77 +4316,12 @@ public enum NativeScannerLogic {
         w.writeString(version)
         w.writeString(tzStamp)
         w.writeUInt32LE(UInt32(max(0, gapMinutes)))
-        w.writeVarint(UInt64(files.count))
-
-        for path in files.keys.sorted() {
-            let e = files[path]!
-            w.writeString(path)
-            w.writeString(e.convId)
-            w.writeUInt64LE(e.inode)
-            w.writeInt64LE(e.mtimeNs)
-            w.writeInt64LE(e.size)
-            w.writeInt64LE(e.dbSig.dbMtimeNs)
-            w.writeInt64LE(e.dbSig.dbSize)
-            w.writeInt64LE(e.dbSig.walMtimeNs)
-            w.writeInt64LE(e.dbSig.walSize)
-            w.writeOptionalString(e.peekTs)
-            w.writeString(e.firstMsg)
-            w.writeOptionalString(e.firstTs)
-            w.writeAggMap(e.agg)
-            w.writeAggMap(e.aggNoTs)
-            w.writeCliffsMap(e.cliffs)
-            w.writeCliffsMap(e.cliffsNoTs)
-
-            w.writeVarint(UInt64(e.cpSteps.count))
-            for s in e.cpSteps { w.writeNonNegInt(s) }
-            w.writeVarint(UInt64(e.cpByDay.count))
-            for dk in e.cpByDay.keys.sorted() {
-                w.writeString(dk)
-                w.writeNonNegInt(e.cpByDay[dk]!)
-            }
-            w.writeNonNegInt(e.cpNoTs)
-
-            w.writeVarint(UInt64(e.steps.count))
-            for idx in e.steps.keys.sorted() {
-                w.writeNonNegInt(idx)
-                w.writeStepRecord(e.steps[idx]!)
-            }
-
-            w.writeVarint(UInt64(e.unindexed.count))
-            for u in e.unindexed { w.writeStepRecord(u) }
-
-            w.writeVarint(UInt64(e.countersByDay.count))
-            for dk in e.countersByDay.keys.sorted() {
-                w.writeString(dk)
-                let c = e.countersByDay[dk]!
-                w.writeNonNegInt(c.rawUsage)
-                w.writeNonNegInt(c.uniqueMessages)
-                w.writeNonNegInt(c.nullMsgId)
-                w.writeNonNegInt(c.usageUpgraded)
-            }
-            w.writeNonNegInt(e.countersNoTs.rawUsage)
-            w.writeNonNegInt(e.countersNoTs.uniqueMessages)
-            w.writeNonNegInt(e.countersNoTs.nullMsgId)
-            w.writeNonNegInt(e.countersNoTs.usageUpgraded)
-
-            w.writeNonNegInt(e.skippedLines)
-            w.writeNonNegInt(e.sentinelTsLines)
-            w.writeNonNegInt(e.sqliteSupplementedSteps)
-            w.writeNonNegInt(e.prefilteredLines)
-            w.writeNonNegInt(e.nullTsLines)
-            w.writeNonNegInt(e.timeEventLines)
-
-            w.writeVarint(UInt64(e.time.count))
-            for iv in e.time {
-                w.writeInt64LE(Int64(iv.startEpoch))
-                w.writeVarint(UInt64(max(0, iv.endEpoch &- iv.startEpoch)))
-                w.writeVarint(UInt64(iv.modelCounts.count))
-                for cls in iv.modelCounts.keys.sorted() {
-                    w.writeString(cls)
-                    w.writeNonNegInt(iv.modelCounts[cls]!)
-                }
-            }
+        w.writeVarint(UInt64(pool.strings.count))
+        for s in pool.strings {
+            w.writeString(s)
         }
+        w.writeVarint(UInt64(files.count))
+        w.bytes.append(contentsOf: body.bytes)
 
         let checksum = w.bytes.withUnsafeBufferPointer { fnv1a32($0, count: $0.count) }
         w.writeUInt32LE(checksum)
@@ -4190,6 +4353,13 @@ public enum NativeScannerLogic {
             guard let ver = r.readString(), ver == version else { return nil }
             guard let tz = r.readString(), tz == expectedTZStamp else { return nil }
             guard let gap = r.readUInt32LE(), Int(gap) == expectedGapMinutes else { return nil }
+            guard let internCount = r.readBoundedCount(minBytesPerItem: 1) else { return nil }
+            var stringTable: [String] = []
+            stringTable.reserveCapacity(internCount)
+            for _ in 0..<internCount {
+                guard let s = r.readString() else { return nil }
+                stringTable.append(s)
+            }
             guard let fileCount = r.readBoundedCount(minBytesPerItem: 32) else { return nil }
 
             var files: [String: NativeParsedFileEntry] = [:]
@@ -4208,10 +4378,10 @@ public enum NativeScannerLogic {
                 let peekRes = r.readOptionalString(); guard peekRes.ok else { return nil }
                 guard let firstMsg = r.readString() else { return nil }
                 let firstTsRes = r.readOptionalString(); guard firstTsRes.ok else { return nil }
-                guard let agg = r.readAggMap(),
-                      let aggNoTs = r.readAggMap(),
-                      let cliffs = r.readCliffsMap(),
-                      let cliffsNoTs = r.readCliffsMap() else { return nil }
+                guard let agg = r.readAggMap(stringTable),
+                      let aggNoTs = r.readAggMap(stringTable),
+                      let cliffs = r.readCliffsMap(stringTable),
+                      let cliffsNoTs = r.readCliffsMap(stringTable) else { return nil }
 
                 guard let cpStepsCount = r.readBoundedCount(minBytesPerItem: 1) else { return nil }
                 var cpSteps: [Int] = []
@@ -4225,24 +4395,24 @@ public enum NativeScannerLogic {
                 var cpByDay: [String: Int] = [:]
                 cpByDay.reserveCapacity(cpDayCount)
                 for _ in 0..<cpDayCount {
-                    guard let dk = r.readString(), let cnt = r.readNonNegInt() else { return nil }
+                    guard let dk = r.readInterned(stringTable), let cnt = r.readNonNegInt() else { return nil }
                     cpByDay[dk] = cnt
                 }
                 guard let cpNoTs = r.readNonNegInt() else { return nil }
 
-                guard let stepsCount = r.readBoundedCount(minBytesPerItem: 8) else { return nil }
+                guard let stepsCount = r.readBoundedCount(minBytesPerItem: 7) else { return nil }
                 var steps: [Int: NativeStepRecord] = [:]
                 steps.reserveCapacity(stepsCount)
                 for _ in 0..<stepsCount {
-                    guard let idx = r.readNonNegInt(), let rec = r.readStepRecord() else { return nil }
+                    guard let idx = r.readNonNegInt(), let rec = r.readStepRecord(stringTable) else { return nil }
                     steps[idx] = rec
                 }
 
-                guard let unidxCount = r.readBoundedCount(minBytesPerItem: 7) else { return nil }
+                guard let unidxCount = r.readBoundedCount(minBytesPerItem: 6) else { return nil }
                 var unindexed: [NativeStepRecord] = []
                 unindexed.reserveCapacity(unidxCount)
                 for _ in 0..<unidxCount {
-                    guard let rec = r.readStepRecord() else { return nil }
+                    guard let rec = r.readStepRecord(stringTable) else { return nil }
                     unindexed.append(rec)
                 }
 
@@ -4250,7 +4420,7 @@ public enum NativeScannerLogic {
                 var countersByDay: [String: NativeDayLineCounters] = [:]
                 countersByDay.reserveCapacity(cbdCount)
                 for _ in 0..<cbdCount {
-                    guard let dk = r.readString(),
+                    guard let dk = r.readInterned(stringTable),
                           let c0 = r.readNonNegInt(),
                           let c1 = r.readNonNegInt(),
                           let c2 = r.readNonNegInt(),
@@ -4284,7 +4454,7 @@ public enum NativeScannerLogic {
                     var mc: [String: Int] = [:]
                     mc.reserveCapacity(mcCount)
                     for _ in 0..<mcCount {
-                        guard let cls = r.readString(),
+                        guard let cls = r.readInterned(stringTable),
                               modelClassRank[cls] != nil,
                               let n = r.readNonNegInt(), n >= 1 else { return nil }
                         mc[cls] = n

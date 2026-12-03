@@ -825,7 +825,6 @@ def run_swift_benchmarks(repo_root: Path, dataset: Dict[str, Any]) -> Dict[str, 
     sources_dir = repo_root / "Sources"
     core_files = sorted(str(p) for p in sources_dir.glob("Core_*.swift"))
     native_scanner = str(sources_dir / "NativeUsageScanner.swift")
-    process_runner = str(sources_dir / "ProcessRunner.swift")
 
     with tempfile.TemporaryDirectory(prefix="agy_swift_bench_") as tmp:
         driver_path = Path(tmp) / "main.swift"
@@ -838,16 +837,12 @@ def run_swift_benchmarks(repo_root: Path, dataset: Dict[str, Any]) -> Dict[str, 
         compile_cmd = [
             "swiftc",
             "-O",
-            "-framework",
-            "Cocoa",
-            "-framework",
-            "CoreServices",
+            "-whole-module-optimization",
             "-lsqlite3",
             "-o",
             str(bin_path),
             str(driver_path),
             native_scanner,
-            process_runner,
             *core_files,
         ]
         subprocess.run(compile_cmd, check=True, env=env)

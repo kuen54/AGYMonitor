@@ -779,5 +779,15 @@ struct NativeScannerTests {
         #expect(wsReport.period.workspaces.count == 5)
         #expect(wsReport.period.workspaces.map(\.name) == ["Alpha", "Beta", "Gamma", "~", "Delta"])
         #expect(wsReport.dailyBreakdown.first?.workspaces.map(\.name) == ["Alpha", "Beta", "Gamma", "~", "Delta"])
+
+        // 4. Exact single-rounding IEEE-754 -> 10^-4 parity (1-ULP straddle around exact decimal 3.56375)
+        let belowHalfway = Double(bitPattern: 0x400c_828f_5c28_f5c2)      // 3.56374999999999975131 < 3.56375 (naive *10000 double-rounds to 3.5638!)
+        let belowFromSum = [0.6975, 0.89, 1.1625, 0.81375].reduce(0.0, +) // 0x400c828f5c28f5c2
+        let aboveHalfway = Double(bitPattern: 0x400c_828f_5c28_f5c3)      // 3.56375000000000019540 > 3.56375
+        #expect(NativeScannerLogic.safeCost(belowHalfway) == 3.5637)
+        #expect(NativeScannerLogic.safeCost(belowFromSum) == 3.5637)
+        #expect(NativeScannerLogic.safeCost(aboveHalfway) == 3.5638)
+        #expect(NativeScannerLogic.safeCost(0.00006) == 0.0001)
+        #expect(NativeScannerLogic.safeCost(0.00004) == 0.0)
     }
 }
