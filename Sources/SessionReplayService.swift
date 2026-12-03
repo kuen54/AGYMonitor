@@ -4,8 +4,10 @@ import SQLite3
 /// On-demand Black Box mission indexer & multi-track timeline loader (0% idle overhead).
 final class SessionReplayService {
     static let defaultMissionLimit = 30, maxChildTracks = 16, maxNestingDepth = 3, timelineCacheCapacity = 8
+    static let usageCacheCapacity = 1024
     static let maxTranscriptBytes: UInt64 = 8 * 1024 * 1024, maxBoardBytes: UInt64 = 4 * 1024 * 1024
     private static let maxSQLiteBlobBytes = 16 * 1024 * 1024
+    private static let coarseTimeFilterBufferSec = 86_400.0
     private static let peekBytes = 8 * 1024, workflowPeekBytes = 128 * 1024
     private static let wfToks = [Data("\"run_workflow\"".utf8), Data("default_api:run_workflow".utf8)]
     private static let subToks = [Data("\"invoke_subagent\"".utf8), Data("\"define_subagent\"".utf8)]
@@ -13,6 +15,9 @@ final class SessionReplayService {
     private let homeDir: String, envDataDir: String?
     private let queue = DispatchQueue(label: "com.kuen54.AGYMonitor.replay", qos: .userInitiated)
     private var timelineCache = BoundedLRUState<String, ReplayTimeline>(maxEntries: timelineCacheCapacity)
+    private var usageCache = BoundedLRUState<String, CachedConversationUsage>(maxEntries: usageCacheCapacity)
+    private var unindexedChildrenCache = BoundedLRUState<String, (mtime: Double, childIds: [String])>(maxEntries: usageCacheCapacity)
+    private var drillDownResultCache = BoundedLRUState<String, CachedDrillDownResult>(maxEntries: 32)
     private var cachedRecordsStamp = "", cachedRecords: [String: ConversationRecord] = [:]
 
     init(homeDir: String = NSHomeDirectory(), envDataDir: String? = ProcessInfo.processInfo.environment["ANTIGRAVITY_DATA_DIR"]) {
@@ -20,11 +25,35 @@ final class SessionReplayService {
         self.envDataDir = envDataDir
     }
 
-    func listRecentMissionsAsync(liveSessionIds: Set<String> = [], limit: Int = defaultMissionLimit, completion: @escaping ([ReplayMissionSummary]) -> Void) {
+    func listRecentMissionsAsync(
+        liveSessionIds: Set<String> = [],
+        limit: Int = defaultMissionLimit,
+        ensuringMissionId: String? = nil,
+        completion: @escaping ([ReplayMissionSummary]) -> Void
+    ) {
         let cap = max(1, limit)
         queue.async { [weak self] in
-            let list = self?.scanRecentMissions(liveSessionIds: liveSessionIds, limit: cap) ?? []
+            let list = self?.scanRecentMissions(liveSessionIds: liveSessionIds, limit: cap, ensuringMissionId: ensuringMissionId) ?? []
             DispatchQueue.main.async { completion(list) }
+        }
+    }
+
+    func queryTopSessionsAsync(
+        filter: SessionDrillDownFilter,
+        liveSessionIds: Set<String> = [],
+        limit: Int = 5,
+        isCurrent: (@Sendable () -> Bool)? = nil,
+        completion: @escaping ([SessionSummaryDigest]) -> Void
+    ) {
+        let cap = max(1, limit)
+        guard isCurrent?() ?? true else {
+            DispatchQueue.main.async { completion([]) }
+            return
+        }
+        queue.async { [weak self] in
+            let alive = isCurrent?() ?? true
+            let result = alive ? (self?.queryTopSessions(filter: filter, liveSessionIds: liveSessionIds, limit: cap, isCurrent: isCurrent) ?? []) : []
+            DispatchQueue.main.async { completion((isCurrent?() ?? true) ? result : []) }
         }
     }
 
@@ -59,6 +88,40 @@ final class SessionReplayService {
         var firstTs, lastTs: Double?
         var prompt: String?
         var hasWF = false, hasSub = false
+    }
+
+    private struct TurnUsageEntry {
+        let timestamp: Double
+        let modelClass: ModelClass
+        let tokens: Int
+        let costUSD: Double
+    }
+
+    private struct DayUsageBucket {
+        var costUSD: Double = 0
+        var totalTokens: Int = 0
+        var tokensByModel: [ModelClass: Int] = [:]
+        var countByModel: [ModelClass: Int] = [:]
+        var firstTs: Double = .greatestFiniteMagnitude
+        var lastTs: Double = 0
+    }
+
+    private struct CachedConversationUsage {
+        let stamp: String
+        let dayBuckets: [String: DayUsageBucket]
+        let turns: [TurnUsageEntry]
+        let firstTs: Double?
+        let lastTs: Double?
+        let isPlayable: Bool
+        let hasWorkflowTool: Bool
+        let hasSubagentTool: Bool
+    }
+
+    private struct CachedDrillDownResult {
+        let recordsStamp: String
+        let liveSessionIds: Set<String>
+        let watchedFiles: [(path: String, mtime: Double, size: Int64)]
+        let results: [SessionSummaryDigest]
     }
 
     // MARK: - 1. Stat-Cached Multi-Surface Metadata Indexing
@@ -209,18 +272,55 @@ final class SessionReplayService {
         return (children, battles)
     }
 
-    private func scanRecentMissions(liveSessionIds: Set<String>, limit: Int) -> [ReplayMissionSummary] {
+    private func buildMissionSummary(
+        for r: ConversationRecord,
+        records: [String: ConversationRecord],
+        childrenByParent: [String: [ConversationRecord]],
+        battleGroups: [String: [ConversationRecord]],
+        liveSessionIds: Set<String>,
+        claimed: inout Set<String>?
+    ) -> ReplayMissionSummary? {
+        let isLive = liveSessionIds.contains(r.id)
+        if let c = claimed, c.contains(r.id) && !isLive { return nil }
+        let brain = locateBrainDir(for: r.id, preferredSurface: r.appDataDir)
+        let txPath = brain.map { AGYLocator.transcriptPath(brainDir: $0, conversationId: r.id) }
+        let txStat = txPath.flatMap(AppFS.stat), hasTx = (txStat?.size ?? 0) > 0
+        let dbLoc = hasTx ? nil : locateConversationDB(for: r.id, preferredSurface: r.appDataDir)
+        let swarm = brain.flatMap { inspectSwarmDir(brainDir: $0, conversationId: r.id) }
+        let (children, wsHint) = discoverChildren(rootId: r.id, rootBrainDir: brain, rootRecord: r, records: records, childrenByParent: childrenByParent, battleGroups: battleGroups, preloadedSwarm: swarm?.members)
+        if claimed != nil {
+            for ch in children { claimed?.insert(ch.conversationId) }
+        }
+
+        let dbPeek: (stepCount: Int, firstTs: Double?, lastTs: Double?)? = (!hasTx && dbLoc != nil) ? Self.peekConversationDB(at: dbLoc!.path) : nil
+        let hasPlayableDB = (dbPeek?.stepCount ?? 0) > 0
+        if !hasTx && !hasPlayableDB && children.isEmpty && !isLive { return nil }
+
+        let needHints = r.battleId.isEmpty && swarm == nil && !children.contains { $0.kind == .battleBranch || $0.kind == .swarmWorker || $0.kind == .workflowStage }
+        let peek = (hasTx && txPath != nil) ? Self.peekTranscript(at: txPath!, needHints: needHints) : Peek()
+        let lastActive = max(r.lastModifiedSec, peek.lastTs ?? 0, txStat?.mtime ?? 0, dbPeek?.lastTs ?? 0, dbLoc?.stamp.activityMtime ?? 0)
+        let startedAt = [peek.firstTs, dbPeek?.firstTs, txStat?.birthtime].compactMap { $0 }.first { $0 > AITitleReader.minValidEpochSec }.map { min($0, lastActive > 0 ? lastActive : $0) } ?? lastActive
+        let topology: SessionTopologyKind = (!r.battleId.isEmpty || children.contains { $0.kind == .battleBranch }) ? .battle
+            : ((swarm != nil || children.contains { $0.kind == .swarmWorker }) ? .swarm
+                : ((children.contains { $0.kind == .workflowStage } || peek.hasWF) ? .dynamicWorkflow
+                    : ((!children.isEmpty || peek.hasSub) ? .subagentTree : .solo)))
+        let wsPath = !r.workspacePath.isEmpty ? r.workspacePath : wsHint
+        let effectiveSteps = max(r.stepCount, dbPeek?.stepCount ?? 0)
+        return ReplayMissionSummary(
+            id: r.id, title: resolveTitle(id: r.id, dbTitle: r.title, dbPreview: r.preview, swarmTitle: swarm?.title, prompt: peek.prompt),
+            workspaceLabel: wsPath.isEmpty ? "" : ReplayLogic.resolveWorkspaceDisplayName(wsPath, homeDir: homeDir), topology: topology, startedAt: startedAt, lastActiveAt: lastActive,
+            durationSec: max(0.0, lastActive - startedAt), trackCount: 1 + children.count,
+            stepCount: effectiveSteps > 0 ? effectiveSteps : ((hasTx || hasPlayableDB) ? 1 : 0), isLive: isLive
+        )
+    }
+
+    private func scanRecentMissions(liveSessionIds: Set<String>, limit: Int, ensuringMissionId: String? = nil) -> [ReplayMissionSummary] {
         let records = loadAllConversationRecords()
-        guard !records.isEmpty else { return [] }
         let (childrenByParent, battleGroups) = indexRelations(records)
 
         var skippedBattle = Set<String>()
         for group in battleGroups.values where group.count > 1 {
-            let wid = group.first { !$0.winningConversationId.isEmpty }?.winningConversationId
-            let primary = wid.flatMap { id in group.first { $0.id == id } } ?? group.max {
-                $0.lastModifiedSec != $1.lastModifiedSec ? $0.lastModifiedSec < $1.lastModifiedSec
-                    : ($0.stepCount != $1.stepCount ? $0.stepCount < $1.stepCount : $0.id > $1.id)
-            }!
+            let primary = Self.primaryBattleRecord(in: group)
             group.filter { $0.id != primary.id }.forEach { skippedBattle.insert($0.id) }
         }
 
@@ -234,41 +334,616 @@ final class SessionReplayService {
                 : ($0.stepCount != $1.stepCount ? $0.stepCount > $1.stepCount : $0.id < $1.id)
         }
 
-        var missions: [ReplayMissionSummary] = [], claimed = Set<String>()
+        var missions: [ReplayMissionSummary] = []
+        var claimedOpt: Set<String>? = Set<String>()
         for r in roots {
             guard missions.count < limit else { break }
-            let isLive = liveSessionIds.contains(r.id)
-            if claimed.contains(r.id) && !isLive { continue }
-            let brain = locateBrainDir(for: r.id, preferredSurface: r.appDataDir)
-            let txPath = brain.map { AGYLocator.transcriptPath(brainDir: $0, conversationId: r.id) }
-            let txStat = txPath.flatMap(AppFS.stat), hasTx = (txStat?.size ?? 0) > 0
-            let dbLoc = hasTx ? nil : locateConversationDB(for: r.id, preferredSurface: r.appDataDir)
-            let swarm = brain.flatMap { inspectSwarmDir(brainDir: $0, conversationId: r.id) }
-            let (children, wsHint) = discoverChildren(rootId: r.id, rootBrainDir: brain, rootRecord: r, records: records, childrenByParent: childrenByParent, battleGroups: battleGroups, preloadedSwarm: swarm?.members)
-            children.forEach { claimed.insert($0.conversationId) }
+            if let summary = buildMissionSummary(for: r, records: records, childrenByParent: childrenByParent, battleGroups: battleGroups, liveSessionIds: liveSessionIds, claimed: &claimedOpt) {
+                missions.append(summary)
+            }
+        }
 
-            let dbPeek: (stepCount: Int, firstTs: Double?, lastTs: Double?)? = (!hasTx && dbLoc != nil) ? Self.peekConversationDB(at: dbLoc!.path) : nil
-            let hasPlayableDB = (dbPeek?.stepCount ?? 0) > 0
-            if !hasTx && !hasPlayableDB && children.isEmpty && !isLive { continue }
-
-            let needHints = r.battleId.isEmpty && swarm == nil && !children.contains { $0.kind == .battleBranch || $0.kind == .swarmWorker || $0.kind == .workflowStage }
-            let peek = (hasTx && txPath != nil) ? Self.peekTranscript(at: txPath!, needHints: needHints) : Peek()
-            let lastActive = max(r.lastModifiedSec, peek.lastTs ?? 0, txStat?.mtime ?? 0, dbPeek?.lastTs ?? 0, dbLoc?.stamp.activityMtime ?? 0)
-            let startedAt = [peek.firstTs, dbPeek?.firstTs, txStat?.birthtime].compactMap { $0 }.first { $0 > AITitleReader.minValidEpochSec }.map { min($0, lastActive > 0 ? lastActive : $0) } ?? lastActive
-            let topology: SessionTopologyKind = (!r.battleId.isEmpty || children.contains { $0.kind == .battleBranch }) ? .battle
-                : ((swarm != nil || children.contains { $0.kind == .swarmWorker }) ? .swarm
-                    : ((children.contains { $0.kind == .workflowStage } || peek.hasWF) ? .dynamicWorkflow
-                        : ((!children.isEmpty || peek.hasSub) ? .subagentTree : .solo)))
-            let wsPath = !r.workspacePath.isEmpty ? r.workspacePath : wsHint
-            let effectiveSteps = max(r.stepCount, dbPeek?.stepCount ?? 0)
-            missions.append(ReplayMissionSummary(
-                id: r.id, title: resolveTitle(id: r.id, dbTitle: r.title, dbPreview: r.preview, swarmTitle: swarm?.title, prompt: peek.prompt),
-                workspaceLabel: wsPath.isEmpty ? "" : SessionLogic.basename(wsPath), topology: topology, startedAt: startedAt, lastActiveAt: lastActive,
-                durationSec: max(0.0, lastActive - startedAt), trackCount: 1 + children.count,
-                stepCount: effectiveSteps > 0 ? effectiveSteps : ((hasTx || hasPlayableDB) ? 1 : 0), isLive: isLive
-            ))
+        if let rawEnsure = ensuringMissionId?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !rawEnsure.isEmpty,
+           AGYLocator.isSafeConversationId(rawEnsure),
+           !missions.contains(where: { $0.id == rawEnsure }) {
+            let targetRec = records[rawEnsure] ?? ConversationRecord(id: rawEnsure)
+            var noClaim: Set<String>? = nil
+            if let ensured = buildMissionSummary(for: targetRec, records: records, childrenByParent: childrenByParent, battleGroups: battleGroups, liveSessionIds: liveSessionIds, claimed: &noClaim) {
+                missions.append(ensured)
+            }
         }
         return missions
+    }
+
+    private static func primaryBattleRecord(in group: [ConversationRecord]) -> ConversationRecord {
+        let wid = group.first { !$0.winningConversationId.isEmpty }?.winningConversationId
+        return wid.flatMap { id in group.first { $0.id == id } } ?? group.max {
+            $0.lastModifiedSec != $1.lastModifiedSec ? $0.lastModifiedSec < $1.lastModifiedSec
+                : ($0.stepCount != $1.stepCount ? $0.stepCount < $1.stepCount : $0.id > $1.id)
+        }!
+    }
+
+    // MARK: - 2b. On-Demand Top 5 Session Drill-Down Query
+
+    private static func parseLocalDayBounds(dayKey: String) -> (start: Double, end: Double)? {
+        guard AppDate.isValidDayKey(dayKey) else { return nil }
+        let parts = dayKey.split(separator: "-")
+        guard parts.count == 3,
+              let y = Int(parts[0]), let m = Int(parts[1]), let d = Int(parts[2]),
+              let startDate = AppDate.gregorian.date(from: DateComponents(year: y, month: m, day: d)),
+              let endDate = AppDate.gregorian.date(byAdding: .day, value: 1, to: startDate) else {
+            return nil
+        }
+        let s = startDate.timeIntervalSince1970, e = endDate.timeIntervalSince1970
+        return (s.isFinite && e.isFinite && e > s) ? (s, e) : nil
+    }
+
+    private static func deduplicateStepsByIndex(_ steps: [ReplayRawStep]) -> [ReplayRawStep] {
+        guard steps.count > 1 else { return steps }
+        var byIdx: [Int: ReplayRawStep] = [:]
+        byIdx.reserveCapacity(steps.count)
+        for s in steps {
+            if let ex = byIdx[s.stepIndex] {
+                let sTok = max(0, s.inputTokens) + max(0, s.cacheReadTokens) + max(0, s.cacheWriteTokens) + max(0, s.outputTokens)
+                let eTok = max(0, ex.inputTokens) + max(0, ex.cacheReadTokens) + max(0, ex.cacheWriteTokens) + max(0, ex.outputTokens)
+                if sTok > eTok || (sTok == eTok && s.timestamp >= ex.timestamp) {
+                    byIdx[s.stepIndex] = s
+                }
+            } else {
+                byIdx[s.stepIndex] = s
+            }
+        }
+        return byIdx.values.sorted { $0.timestamp != $1.timestamp ? $0.timestamp < $1.timestamp : $0.stepIndex < $1.stepIndex }
+    }
+
+    private static func dominantModel(tokensByModel: [ModelClass: Int], countByModel: [ModelClass: Int]) -> ModelClass {
+        guard !countByModel.isEmpty else { return .other }
+        var best: ModelClass = .other
+        var bestTok = -1
+        var bestCnt = -1
+        for mc in ModelClass.allCases {
+            let t = tokensByModel[mc] ?? 0
+            let c = countByModel[mc] ?? 0
+            if t > bestTok || (t == bestTok && c > bestCnt) {
+                best = mc
+                bestTok = t
+                bestCnt = c
+            }
+        }
+        return best
+    }
+
+    private static func usageCacheStamp(txStat: AppFS.Stat?, dbStamp: AppFS.DBWalStamp?) -> String {
+        func ms(_ s: Double) -> Int64 { (s * 1000).isFinite ? Int64(min(max(s * 1000, -Double(Int64.max / 2)), Double(Int64.max / 2))) : 0 }
+        var parts: [String] = []
+        if let st = txStat { parts.append("t:\(ms(st.mtime)):\(st.size)") }
+        if let db = dbStamp { parts.append("d:\(ms(db.dbMtime)):\(db.dbSize):\(ms(db.walMtime)):\(db.walSize)") }
+        return parts.joined(separator: "|")
+    }
+
+    private func loadConversationUsage(
+        cid: String,
+        record: ConversationRecord,
+        windowStart: Double,
+        windowEnd: Double,
+        isLive: Bool,
+        isCurrent: (@Sendable () -> Bool)?
+    ) -> CachedConversationUsage? {
+        guard isCurrent?() ?? true else { return nil }
+        let buf = Self.coarseTimeFilterBufferSec
+        if record.lastModifiedSec > 0 && record.lastModifiedSec < windowStart - buf && !isLive {
+            return nil
+        }
+
+        let brain = locateBrainDir(for: cid, preferredSurface: record.appDataDir)
+        let txPath = brain.map { AGYLocator.transcriptPath(brainDir: $0, conversationId: cid) }
+        let txStat = txPath.flatMap(AppFS.stat)
+        let hasTx = (txStat?.size ?? 0) > 0
+        let dbLoc = locateConversationDB(for: cid, preferredSurface: record.appDataDir)
+        guard hasTx || dbLoc != nil else { return nil }
+
+        let latestMtime = max(record.lastModifiedSec, txStat?.mtime ?? 0, dbLoc?.stamp.activityMtime ?? 0)
+        if latestMtime > 0 && latestMtime < windowStart - buf && !isLive {
+            return nil
+        }
+
+        let stamp = Self.usageCacheStamp(txStat: hasTx ? txStat : nil, dbStamp: dbLoc?.stamp)
+        if !stamp.isEmpty, let cached = usageCache.get(cid), cached.stamp == stamp {
+            return cached
+        }
+
+        // Coarse creation-time guard before reading file contents.
+        var earliestBirth: Double?
+        if hasTx, let bt = txStat?.birthtime, bt > AITitleReader.minValidEpochSec {
+            earliestBirth = bt
+        }
+        if let dbPath = dbLoc?.path, let dst = AppFS.stat(dbPath), dst.birthtime > AITitleReader.minValidEpochSec {
+            earliestBirth = earliestBirth.map { min($0, dst.birthtime) } ?? dst.birthtime
+        }
+        if let birth = earliestBirth, birth > windowEnd + buf {
+            return nil
+        }
+
+        guard isCurrent?() ?? true else { return nil }
+        let rawJSONL: [ReplayRawStep] = (hasTx && txPath != nil)
+            ? (AppFS.readTailText(at: txPath!, maxBytes: Self.maxTranscriptBytes).map {
+                (isCurrent?() ?? true) ? Self.parseUsageStepsFast(jsonlText: $0) : []
+            } ?? [])
+            : []
+        guard isCurrent?() ?? true else { return nil }
+        let dedupJSONL = Self.deduplicateStepsByIndex(rawJSONL)
+        let sqData = dbLoc.flatMap { Self.readSQLiteUsageTrackData(at: $0.path, billableStepsOnly: !dedupJSONL.isEmpty, isCurrent: isCurrent) }
+        guard isCurrent?() ?? true else { return nil }
+
+        let steps: [ReplayRawStep] = {
+            if !dedupJSONL.isEmpty {
+                return sqData.map { ReplayLogic.mergeRawSteps(dedupJSONL, sqliteData: $0) } ?? dedupJSONL
+            }
+            if let sq = sqData { return ReplayLogic.buildRawSteps(fromSQLite: sq) }
+            return []
+        }()
+
+        // Compute fallback dominant model class across steps that carry a model string.
+        var convModelTok: [ModelClass: Int] = [:]
+        var convModelCnt: [ModelClass: Int] = [:]
+        for s in steps {
+            guard let m = s.model, !m.isEmpty else { continue }
+            let mc = ModelClass.classify(m)
+            convModelTok[mc, default: 0] += max(0, s.inputTokens) + max(0, s.cacheReadTokens) + max(0, s.cacheWriteTokens) + max(0, s.outputTokens)
+            convModelCnt[mc, default: 0] += 1
+        }
+        let fallbackModel = Self.dominantModel(tokensByModel: convModelTok, countByModel: convModelCnt)
+
+        var dayBuckets: [String: DayUsageBucket] = [:]
+        var turns: [TurnUsageEntry] = []
+        var firstTs: Double?
+        var lastTs: Double?
+        var hasWF = false
+        var hasSub = false
+
+        for s in steps {
+            guard s.timestamp.isFinite, s.timestamp > 0 else { continue }
+            firstTs = firstTs.map { min($0, s.timestamp) } ?? s.timestamp
+            lastTs = lastTs.map { max($0, s.timestamp) } ?? s.timestamp
+            if !hasWF && s.toolNames.contains("run_workflow") { hasWF = true }
+            if !hasSub && (s.toolNames.contains("invoke_subagent") || s.toolNames.contains("define_subagent")) { hasSub = true }
+
+            let dk = AppDate.dayKey(Date(timeIntervalSince1970: s.timestamp))
+            var bucket = dayBuckets[dk] ?? DayUsageBucket()
+            if s.timestamp < bucket.firstTs { bucket.firstTs = s.timestamp }
+            if s.timestamp > bucket.lastTs { bucket.lastTs = s.timestamp }
+
+            let inp = max(0, s.inputTokens)
+            let cr = max(0, s.cacheReadTokens)
+            let cw = max(0, s.cacheWriteTokens)
+            let out = max(0, s.outputTokens)
+            let tok = TranscriptParse.saturatingTotal(inp, out, cr, cw)
+            if tok > 0 {
+                let mc = s.model.map(ModelClass.classify) ?? fallbackModel
+                let cost = ReplayLogic.estimateStepCostUSD(
+                    modelClass: mc, inputTokens: inp, cacheReadTokens: cr, cacheWriteTokens: cw, outputTokens: out, model: s.model
+                )
+                bucket.costUSD += cost
+                bucket.totalTokens = bucket.totalTokens.addingReportingOverflow(tok).overflow ? Int.max : (bucket.totalTokens + tok)
+                if s.model != nil || mc != .other {
+                    bucket.tokensByModel[mc, default: 0] += tok
+                    bucket.countByModel[mc, default: 0] += 1
+                }
+                turns.append(TurnUsageEntry(timestamp: s.timestamp, modelClass: mc, tokens: tok, costUSD: cost))
+            }
+            dayBuckets[dk] = bucket
+        }
+
+        let cached = CachedConversationUsage(
+            stamp: stamp,
+            dayBuckets: dayBuckets,
+            turns: turns,
+            firstTs: firstTs,
+            lastTs: lastTs,
+            isPlayable: !steps.isEmpty,
+            hasWorkflowTool: hasWF,
+            hasSubagentTool: hasSub
+        )
+        if !stamp.isEmpty {
+            usageCache.set(cached, for: cid)
+        }
+        return cached
+    }
+
+    private func queryTopSessions(
+        filter: SessionDrillDownFilter,
+        liveSessionIds: Set<String>,
+        limit: Int,
+        isCurrent: (@Sendable () -> Bool)?
+    ) -> [SessionSummaryDigest] {
+        let alive = { isCurrent?() ?? true }
+        guard alive() else { return [] }
+
+        let windowStart: Double
+        let windowEnd: Double
+        let targetDayKey: String?
+        let targetWorkspaceName: String?
+
+        switch filter {
+        case .day(let dayKey):
+            guard let bounds = Self.parseLocalDayBounds(dayKey: dayKey) else { return [] }
+            windowStart = bounds.start
+            windowEnd = bounds.end
+            targetDayKey = dayKey
+            targetWorkspaceName = nil
+        case .workspace(let name, let startEpoch, let endEpoch):
+            let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty, startEpoch.isFinite, endEpoch.isFinite, endEpoch > startEpoch else { return [] }
+            windowStart = startEpoch
+            windowEnd = endEpoch
+            targetDayKey = nil
+            targetWorkspaceName = trimmed
+        }
+
+        let records = loadAllConversationRecords(isCurrent: isCurrent)
+        guard alive(), !records.isEmpty else { return [] }
+
+        let queryCacheKey: String = {
+            switch filter {
+            case .day(let dk): return "d:\(dk):\(limit)"
+            case .workspace(let n, let s, let e): return "w:\(n):\(Int64(s)):\(Int64(e)):\(limit)"
+            }
+        }()
+        if !cachedRecordsStamp.isEmpty,
+           let hit = drillDownResultCache.get(queryCacheKey),
+           hit.recordsStamp == cachedRecordsStamp,
+           hit.liveSessionIds == liveSessionIds {
+            let filesFresh = hit.watchedFiles.allSatisfy { w in
+                guard let st = AppFS.stat(w.path) else { return w.size < 0 }
+                return st.mtime == w.mtime && st.size == w.size
+            }
+            if filesFresh { return hit.results }
+        }
+
+        let (childrenByParent, battleGroups) = indexRelations(records)
+
+        var battlePrimaryById: [String: String] = [:]
+        for (bid, group) in battleGroups where group.count > 1 {
+            battlePrimaryById[bid] = Self.primaryBattleRecord(in: group).id
+        }
+
+        var parentById: [String: String] = [:]
+        parentById.reserveCapacity(records.count)
+        for r in records.values where !r.parentConversationId.isEmpty && r.parentConversationId != r.id {
+            if records[r.parentConversationId] != nil {
+                parentById[r.id] = r.parentConversationId
+            }
+        }
+
+        // Also link unindexed swarm/subagent children for candidate roots overlapping the coarse window (mtime-cached).
+        let buf = Self.coarseTimeFilterBufferSec
+        for r in records.values where parentById[r.id] == nil {
+            if r.lastModifiedSec > 0 && r.lastModifiedSec < windowStart - buf && !liveSessionIds.contains(r.id) { continue }
+            let isLiveRoot = liveSessionIds.contains(r.id)
+            let childIds: [String]
+            if !isLiveRoot, r.lastModifiedSec > 0, let hit = unindexedChildrenCache.get(r.id), hit.mtime == r.lastModifiedSec {
+                childIds = hit.childIds
+            } else {
+                var found: [String] = []
+                if let brain = locateBrainDir(for: r.id, preferredSurface: r.appDataDir) {
+                    let membersPath = AGYLocator.swarmMembersPath(brainDir: brain, conversationId: r.id)
+                    if AppFS.stat(membersPath) != nil,
+                       let members = inspectSwarmDir(brainDir: brain, conversationId: r.id)?.members {
+                        for m in members where m.role.lowercased() != "coordinator" && !m.conversationId.isEmpty && m.conversationId != r.id {
+                            found.append(m.conversationId)
+                        }
+                    }
+                    let subDir = AGYLocator.subagentsDir(brainDir: brain, conversationId: r.id)
+                    if AppFS.isDir(subDir), let files = try? FileManager.default.contentsOfDirectory(atPath: subDir) {
+                        for f in files where f.hasSuffix(".json") {
+                            let cid = String(f.dropLast(5))
+                            if AGYLocator.isSafeConversationId(cid) && cid != r.id {
+                                found.append(cid)
+                            }
+                        }
+                    }
+                }
+                childIds = found
+                if !isLiveRoot && r.lastModifiedSec > 0 {
+                    unindexedChildrenCache.set((mtime: r.lastModifiedSec, childIds: found), for: r.id)
+                }
+            }
+            for cid in childIds where parentById[cid] == nil && records[cid] != nil {
+                parentById[cid] = r.id
+            }
+        }
+
+        var rootCache: [String: String] = [:]
+        rootCache.reserveCapacity(records.count)
+        func rootMissionId(for cid: String) -> String {
+            if let hit = rootCache[cid] { return hit }
+            var cur = cid
+            var visited = Set([cid])
+            var steps = 0
+            while steps < 8, let p = parentById[cur], !p.isEmpty, visited.insert(p).inserted {
+                cur = p
+                steps += 1
+            }
+            if let bid = records[cur]?.battleId, !bid.isEmpty, let primary = battlePrimaryById[bid] {
+                cur = primary
+            }
+            rootCache[cid] = cur
+            return cur
+        }
+
+        // Effective workspace per root mission (root's workspacePath, falling back to first non-empty child workspacePath).
+        var workspaceByRoot: [String: String] = [:]
+        for r in records.values {
+            let rootId = rootMissionId(for: r.id)
+            if r.id == rootId && !r.workspacePath.isEmpty {
+                workspaceByRoot[rootId] = r.workspacePath
+            } else if (workspaceByRoot[rootId]?.isEmpty ?? true) && !r.workspacePath.isEmpty {
+                workspaceByRoot[rootId] = r.workspacePath
+            }
+        }
+
+        struct MissionAccum {
+            var costUSD: Double = 0
+            var totalTokens: Int = 0
+            var tokensByModel: [ModelClass: Int] = [:]
+            var countByModel: [ModelClass: Int] = [:]
+            var matchedFirstTs: Double = .greatestFiniteMagnitude
+            var matchedLastTs: Double = 0
+            var overallFirstTs: Double = .greatestFiniteMagnitude
+            var overallLastTs: Double = 0
+            var isPlayable = false
+            var isLive = false
+            var hasChild = false
+            var hasWorkflowTool = false
+            var hasSubagentTool = false
+        }
+
+        var accumByRoot: [String: MissionAccum] = [:]
+        var allowedDayKeysForRange: Set<String>? = nil
+        if targetDayKey == nil && (windowEnd - windowStart) <= 400 * 86_400.0 {
+            var keys = Set<String>()
+            var t = windowStart
+            while t < windowEnd {
+                keys.insert(AppDate.dayKey(Date(timeIntervalSince1970: t)))
+                t += 86_400.0
+            }
+            keys.insert(AppDate.dayKey(Date(timeIntervalSince1970: max(windowStart, windowEnd - 1.0))))
+            allowedDayKeysForRange = keys
+        }
+
+        for r in records.values {
+            guard alive() else { return [] }
+            let rootId = rootMissionId(for: r.id)
+            if let targetWs = targetWorkspaceName {
+                let wsName = ReplayLogic.resolveWorkspaceDisplayName(workspaceByRoot[rootId] ?? "", homeDir: homeDir)
+                if wsName != targetWs { continue }
+            }
+            let convLive = liveSessionIds.contains(r.id)
+            guard let usage = loadConversationUsage(
+                cid: r.id, record: r, windowStart: windowStart, windowEnd: windowEnd, isLive: convLive, isCurrent: isCurrent
+            ) else { continue }
+
+            var matchedCost = 0.0
+            var matchedTokens = 0
+            var mTok: [ModelClass: Int] = [:]
+            var mCnt: [ModelClass: Int] = [:]
+            var mFirst = Double.greatestFiniteMagnitude
+            var mLast = 0.0
+
+            if let dk = targetDayKey {
+                guard let bucket = usage.dayBuckets[dk], bucket.costUSD > 0 || bucket.totalTokens > 0 else { continue }
+                matchedCost = bucket.costUSD
+                matchedTokens = bucket.totalTokens
+                mTok = bucket.tokensByModel
+                mCnt = bucket.countByModel
+                mFirst = bucket.firstTs
+                mLast = bucket.lastTs
+            } else {
+                for turn in usage.turns where turn.timestamp >= windowStart && turn.timestamp < windowEnd {
+                    matchedCost += turn.costUSD
+                    matchedTokens = matchedTokens.addingReportingOverflow(turn.tokens).overflow ? Int.max : (matchedTokens + turn.tokens)
+                    if turn.modelClass != .other {
+                        mTok[turn.modelClass, default: 0] += turn.tokens
+                        mCnt[turn.modelClass, default: 0] += 1
+                    }
+                    if turn.timestamp < mFirst { mFirst = turn.timestamp }
+                    if turn.timestamp > mLast { mLast = turn.timestamp }
+                }
+                guard matchedCost > 0 || matchedTokens > 0 else { continue }
+                // Refine span using step bounds within the window days.
+                if let dks = allowedDayKeysForRange {
+                    for dk in dks {
+                        guard let b = usage.dayBuckets[dk] else { continue }
+                        if b.firstTs >= windowStart && b.firstTs < windowEnd && b.firstTs < mFirst { mFirst = b.firstTs }
+                        if b.lastTs >= windowStart && b.lastTs < windowEnd && b.lastTs > mLast { mLast = b.lastTs }
+                    }
+                }
+            }
+
+            var acc = accumByRoot[rootId] ?? MissionAccum()
+            acc.costUSD += matchedCost
+            acc.totalTokens = acc.totalTokens.addingReportingOverflow(matchedTokens).overflow ? Int.max : (acc.totalTokens + matchedTokens)
+            for (k, v) in mTok { acc.tokensByModel[k, default: 0] += v }
+            for (k, v) in mCnt { acc.countByModel[k, default: 0] += v }
+            if mFirst < acc.matchedFirstTs { acc.matchedFirstTs = mFirst }
+            if mLast > acc.matchedLastTs { acc.matchedLastTs = mLast }
+            if let f = usage.firstTs, f < acc.overallFirstTs { acc.overallFirstTs = f }
+            if let l = usage.lastTs, l > acc.overallLastTs { acc.overallLastTs = l }
+            if usage.isPlayable { acc.isPlayable = true }
+            if convLive || liveSessionIds.contains(rootId) { acc.isLive = true }
+            if r.id != rootId { acc.hasChild = true }
+            if usage.hasWorkflowTool { acc.hasWorkflowTool = true }
+            if usage.hasSubagentTool { acc.hasSubagentTool = true }
+            accumByRoot[rootId] = acc
+        }
+
+        guard alive(), !accumByRoot.isEmpty else { return [] }
+
+        let rankedRoots = accumByRoot.compactMap { (rootId, acc) -> (id: String, acc: MissionAccum, startedAt: Double)? in
+            guard acc.costUSD > 0 || acc.totalTokens > 0 else { return nil }
+            let started: Double = {
+                if acc.matchedFirstTs.isFinite && acc.matchedFirstTs < .greatestFiniteMagnitude { return acc.matchedFirstTs }
+                if acc.overallFirstTs.isFinite && acc.overallFirstTs < .greatestFiniteMagnitude { return acc.overallFirstTs }
+                return records[rootId]?.lastModifiedSec ?? 0
+            }()
+            return (rootId, acc, started)
+        }.sorted { a, b in
+            if a.acc.costUSD != b.acc.costUSD { return a.acc.costUSD > b.acc.costUSD }
+            if a.acc.totalTokens != b.acc.totalTokens { return a.acc.totalTokens > b.acc.totalTokens }
+            if a.startedAt != b.startedAt { return a.startedAt > b.startedAt }
+            return a.id < b.id
+        }.prefix(limit)
+
+        var results: [SessionSummaryDigest] = []
+        results.reserveCapacity(rankedRoots.count)
+        for item in rankedRoots {
+            guard alive() else { return [] }
+            let rootId = item.id
+            let acc = item.acc
+            let rootRec = records[rootId]
+            let rootBrain = locateBrainDir(for: rootId, preferredSurface: rootRec?.appDataDir)
+            let swarm = rootBrain.flatMap { inspectSwarmDir(brainDir: $0, conversationId: rootId) }
+            let (children, wsHint) = discoverChildren(
+                rootId: rootId, rootBrainDir: rootBrain, rootRecord: rootRec,
+                records: records, childrenByParent: childrenByParent, battleGroups: battleGroups, preloadedSwarm: swarm?.members
+            )
+            let rootTxPath = rootBrain.map { AGYLocator.transcriptPath(brainDir: $0, conversationId: rootId) }
+            let needPrompt = (rootRec?.title.isEmpty ?? true) && (swarm?.title?.isEmpty ?? true)
+            let prompt = needPrompt ? rootTxPath.flatMap { Self.peekTranscript(at: $0, needHints: false).prompt } : nil
+            let rawTitle = resolveTitle(
+                id: rootId,
+                dbTitle: rootRec?.title ?? "",
+                dbPreview: rootRec?.preview ?? "",
+                swarmTitle: swarm?.title,
+                prompt: prompt
+            )
+            let safeTitle = ReplayLogic.sanitizeSessionTitle(rawTitle, homeDir: homeDir)
+            let wsPath = !(workspaceByRoot[rootId]?.isEmpty ?? true) ? workspaceByRoot[rootId]! : wsHint
+            let wsLabel = wsPath.isEmpty ? "" : ReplayLogic.resolveWorkspaceDisplayName(wsPath, homeDir: homeDir)
+
+            let topology: SessionTopologyKind = (!(rootRec?.battleId.isEmpty ?? true) || children.contains { $0.kind == .battleBranch }) ? .battle
+                : ((swarm != nil || children.contains { $0.kind == .swarmWorker }) ? .swarm
+                    : ((children.contains { $0.kind == .workflowStage } || acc.hasWorkflowTool) ? .dynamicWorkflow
+                        : ((!children.isEmpty || acc.hasChild || acc.hasSubagentTool) ? .subagentTree : .solo)))
+
+            let matchedSpan = (acc.matchedLastTs > acc.matchedFirstTs && acc.matchedFirstTs < .greatestFiniteMagnitude) ? (acc.matchedLastTs - acc.matchedFirstTs) : 0
+            let overallSpan = (acc.overallLastTs > acc.overallFirstTs && acc.overallFirstTs < .greatestFiniteMagnitude) ? (acc.overallLastTs - acc.overallFirstTs) : 0
+            let durationSec = matchedSpan > 0 ? matchedSpan : overallSpan
+            let playable = acc.isPlayable || (swarm != nil && rootBrain.flatMap { AppFS.stat(Self.swarmBoardPath(brainDir: $0, conversationId: rootId)) } != nil)
+
+            results.append(SessionSummaryDigest(
+                id: rootId,
+                title: safeTitle.isEmpty ? "Session \(rootId.prefix(8))" : safeTitle,
+                workspaceLabel: wsLabel,
+                topology: topology,
+                dominantModel: Self.dominantModel(tokensByModel: acc.tokensByModel, countByModel: acc.countByModel),
+                durationSec: durationSec,
+                costUSD: acc.costUSD,
+                totalTokens: acc.totalTokens,
+                startedAt: item.startedAt,
+                isPlayable: playable,
+                isLive: acc.isLive
+            ))
+        }
+        if !cachedRecordsStamp.isEmpty {
+            var watched: [(path: String, mtime: Double, size: Int64)] = []
+            watched.reserveCapacity(results.count * 2)
+            for item in results {
+                let surf = records[item.id]?.appDataDir
+                if let b = locateBrainDir(for: item.id, preferredSurface: surf) {
+                    let tp = AGYLocator.transcriptPath(brainDir: b, conversationId: item.id)
+                    if let st = AppFS.stat(tp) { watched.append((tp, st.mtime, st.size)) }
+                }
+                if let db = locateConversationDB(for: item.id, preferredSurface: surf) {
+                    watched.append((db.path, db.stamp.dbMtime, db.stamp.dbSize))
+                    let walPath = db.path + "-wal"
+                    if let wst = AppFS.stat(walPath) {
+                        watched.append((walPath, wst.mtime, wst.size))
+                    } else {
+                        watched.append((walPath, 0, -1))
+                    }
+                }
+            }
+            drillDownResultCache.set(
+                CachedDrillDownResult(recordsStamp: cachedRecordsStamp, liveSessionIds: liveSessionIds, watchedFiles: watched, results: results),
+                for: queryCacheKey
+            )
+        }
+        return results
+    }
+
+    /// Fast SWAR zero-copy line parser reusing `TranscriptParse.parseStep` for usage rollup (skips large tool_call argument strings).
+    private static func parseUsageStepsFast(jsonlText: String) -> [ReplayRawStep] {
+        var out: [ReplayRawStep] = []
+        for rawLine in jsonlText.split(separator: "\n", omittingEmptySubsequences: true) {
+            guard let tsStep = TranscriptParse.parseStep(String(rawLine)),
+                  let ts = tsStep.createdAt?.timeIntervalSince1970, ts.isFinite, ts > 0 else { continue }
+            let normTools = tsStep.toolNames.map { raw -> String in
+                raw.hasPrefix("default_api:") ? String(raw.dropFirst(12)) : raw
+            }
+            out.append(ReplayRawStep(
+                stepIndex: tsStep.stepIndex,
+                timestamp: ts,
+                type: tsStep.type.rawValue,
+                status: tsStep.status.rawValue,
+                model: tsStep.model,
+                inputTokens: tsStep.inputTokens,
+                cacheReadTokens: tsStep.cacheReadTokens,
+                cacheWriteTokens: tsStep.cacheWriteTokens,
+                outputTokens: tsStep.outputTokens,
+                toolNames: normTools
+            ))
+        }
+        return out
+    }
+
+    /// Lightweight read-only SQLite usage reader: when JSONL already provides steps, restricts `steps` scan to billable rows (`step_type IN (15, 23)`).
+    private static func readSQLiteUsageTrackData(at dbPath: String, billableStepsOnly: Bool, isCurrent: (@Sendable () -> Bool)?) -> ReplaySQLiteTrackData? {
+        guard billableStepsOnly else { return readSQLiteTrackData(at: dbPath, isCurrent: isCurrent) }
+        let alive = { isCurrent?() ?? true }
+        guard alive() else { return nil }
+        return AppSQLite.withReadOnly(at: dbPath) { db in
+            guard alive(), let stepCols = AppSQLite.tableColumns(in: db, table: "steps"),
+                  stepCols.contains("idx"), stepCols.contains("step_type"), stepCols.contains("status"), stepCols.contains("metadata") else {
+                return nil
+            }
+            var decodedSteps: [ReplaySQLiteDecodedStep] = []
+            var cancelled = false, seen = 0
+            _ = AppSQLite.stepEach(db, sql: "SELECT idx, step_type, status, metadata FROM steps WHERE step_type IN (15, 23) ORDER BY idx ASC") { s in
+                if cancelled { return }
+                seen += 1
+                if (seen & 63) == 0 && !alive() { cancelled = true; return }
+                let metaBytes = Int(sqlite3_column_bytes(s, 3))
+                let meta: Data = (metaBytes > 0 && metaBytes <= maxSQLiteBlobBytes) ? (AppSQLite.bytes(s, 3) ?? Data()) : Data()
+                decodedSteps.append(ReplayLogic.decodeSQLiteStepRow(ReplaySQLiteStepRow(
+                    index: Int(sqlite3_column_int(s, 0)),
+                    stepType: Int(sqlite3_column_int(s, 1)),
+                    status: Int(sqlite3_column_int(s, 2)),
+                    metadata: meta
+                )))
+            }
+            guard !cancelled, alive() else { return nil }
+
+            var decodedGen: [ReplaySQLiteDecodedGenMeta] = []
+            if let genCols = AppSQLite.tableColumns(in: db, table: "gen_metadata"),
+               genCols.contains("idx"), genCols.contains("data") {
+                var genSeen = 0
+                _ = AppSQLite.stepEach(db, sql: "SELECT idx, data FROM gen_metadata ORDER BY idx ASC") { s in
+                    if cancelled { return }
+                    genSeen += 1
+                    if (genSeen & 63) == 0 && !alive() { cancelled = true; return }
+                    let dataBytes = Int(sqlite3_column_bytes(s, 1))
+                    guard dataBytes > 0 && dataBytes <= maxSQLiteBlobBytes, let data = AppSQLite.bytes(s, 1) else { return }
+                    decodedGen.append(ReplayLogic.decodeSQLiteGenMetaRow(ReplaySQLiteGenMetaRow(
+                        index: Int(sqlite3_column_int(s, 0)),
+                        data: data
+                    )))
+                }
+            }
+            guard !cancelled, alive(), !decodedSteps.isEmpty || !decodedGen.isEmpty else { return nil }
+            return ReplayLogic.assembleSQLiteTrackData(steps: decodedSteps, genMetadata: decodedGen)
+        }
     }
 
     private func buildAndCacheTimeline(missionId: String, isCurrent: (@Sendable () -> Bool)? = nil) -> ReplayTimeline? {
@@ -311,7 +986,11 @@ final class SessionReplayService {
         )
         if let cached = timelineCache.get(cacheKey) { return alive() ? cached : nil }
 
-        let rootJSONLSteps = rootTxPath.flatMap { AppFS.readTailText(at: $0, maxBytes: Self.maxTranscriptBytes) }.map { alive() ? ReplayLogic.parseTranscriptSteps(jsonlText: $0) : [] } ?? []
+        let wsPath = !(rootRec?.workspacePath.isEmpty ?? true) ? rootRec!.workspacePath : wsHint
+        let rootWsArg = wsPath.isEmpty ? nil : wsPath
+        let rootJSONLSteps = rootTxPath.flatMap { AppFS.readTailText(at: $0, maxBytes: Self.maxTranscriptBytes) }.map {
+            alive() ? ReplayLogic.parseTranscriptSteps(jsonlText: $0, workspacePath: rootWsArg, homeDir: homeDir) : []
+        } ?? []
         guard alive() else { return nil }
         let rootSQLiteData = rootDBLoc.flatMap { Self.readSQLiteTrackData(at: $0.path, isCurrent: isCurrent) }
         guard alive() else { return nil }
@@ -326,7 +1005,11 @@ final class SessionReplayService {
         var childSQLiteData: [String: ReplaySQLiteTrackData] = [:]
         for item in selected {
             guard alive() else { return nil }
-            let jsonlSteps: [ReplayRawStep] = item.txPath.flatMap { AppFS.readTailText(at: $0, maxBytes: Self.maxTranscriptBytes) }.map { alive() ? ReplayLogic.parseTranscriptSteps(jsonlText: $0) : [] } ?? []
+            let childWsRaw = records[item.child.conversationId]?.workspacePath ?? ""
+            let childWsArg = !childWsRaw.isEmpty ? childWsRaw : rootWsArg
+            let jsonlSteps: [ReplayRawStep] = item.txPath.flatMap { AppFS.readTailText(at: $0, maxBytes: Self.maxTranscriptBytes) }.map {
+                alive() ? ReplayLogic.parseTranscriptSteps(jsonlText: $0, workspacePath: childWsArg, homeDir: homeDir) : []
+            } ?? []
             guard alive() else { return nil }
             let sqData = item.dbPath.flatMap { Self.readSQLiteTrackData(at: $0, isCurrent: isCurrent) }
             guard alive() else { return nil }
@@ -342,13 +1025,12 @@ final class SessionReplayService {
         }
         guard alive(), !rootSteps.isEmpty || !childInputs.isEmpty || !boardEvents.isEmpty else { return nil }
 
-        let wsPath = !(rootRec?.workspacePath.isEmpty ?? true) ? rootRec!.workspacePath : wsHint
         let prompt = rootTxPath.flatMap { Self.peekTranscript(at: $0, needHints: false).prompt }
         let bid = rootRec?.battleId.trimmingCharacters(in: .whitespacesAndNewlines)
         let meta = ReplayMissionMeta(
             conversationId: missionId,
             title: resolveTitle(id: missionId, dbTitle: rootRec?.title ?? "", dbPreview: rootRec?.preview ?? "", swarmTitle: swarm?.title, prompt: prompt),
-            workspaceLabel: wsPath.isEmpty ? "" : SessionLogic.basename(wsPath), battleId: (bid?.isEmpty == false) ? bid : nil, hasSwarmDir: swarm != nil
+            workspaceLabel: wsPath.isEmpty ? "" : ReplayLogic.resolveWorkspaceDisplayName(wsPath, homeDir: homeDir), battleId: (bid?.isEmpty == false) ? bid : nil, hasSwarmDir: swarm != nil
         )
         let timeline = ReplayLogic.buildTimeline(
             meta: meta, rootSteps: rootSteps, children: childInputs, boardEvents: boardEvents,
@@ -493,11 +1175,16 @@ final class SessionReplayService {
     }
 
     private func resolveTitle(id: String, dbTitle: String, dbPreview: String, swarmTitle: String?, prompt: String?) -> String {
-        AITitleReader.resolveTitle(
+        let raw = AITitleReader.resolveTitle(
             annotation: AITitleReader.annotationTitle(sessionId: id, home: homeDir, envDataDir: envDataDir),
             dbTitle: TranscriptParse.cleaned(dbTitle), swarmTitle: TranscriptParse.cleaned(swarmTitle),
             fallbacks: [TranscriptParse.cleaned(prompt), TranscriptParse.cleaned(dbPreview)]
-        ) ?? "Session \(id.prefix(8))"
+        )
+        if let raw {
+            let safe = ReplayLogic.sanitizeSessionTitle(raw, homeDir: homeDir)
+            if !safe.isEmpty { return safe }
+        }
+        return "Session \(id.prefix(8))"
     }
 
     private static func peekTranscript(at path: String, needHints: Bool) -> Peek {
