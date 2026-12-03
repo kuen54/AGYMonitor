@@ -51,6 +51,7 @@ class UsageStore: ObservableObject {
     @Published var craftPreferences: CraftPreferences = .default
     @Published var isPanelVisible = false {
         didSet {
+            panelVisibleBox.set(isPanelVisible ? 1 : 0)
             if isPanelVisible && !oldValue && selectedTab == .cost {
                 refreshGitOutcomesIfNeeded(force: true)
             }
@@ -77,6 +78,7 @@ class UsageStore: ObservableObject {
     private lazy var gitOutcomeService = GitOutcomeService()
     private let drillDownGenBox = AtomicIntBox()
     private let gitOutcomeGenBox = AtomicIntBox()
+    private let panelVisibleBox = AtomicIntBox()
     private var lastGitOutcomeRequestKey: String?
     private var lastGitOutcomeRangeKey: String?
     private var currentWeekStartKey: String?
@@ -720,7 +722,7 @@ class UsageStore: ObservableObject {
                 let d = report.map { $0.dailyBreakdown.isEmpty ? nil : $0.dailyBreakdown } ?? nil
                 return (d, report?.time, report != nil)
             }
-            if !self.isPanelVisible {
+            if !self.panelVisibleBox.matches(1) {
                 self.usageScanner.trimIdleMemory()
             }
             DispatchQueue.main.async { [weak self] in
@@ -862,7 +864,7 @@ class UsageStore: ObservableObject {
             guard let res = resOpt else {
                 self.lastScanFingerprint = nil
                 self.lastScanResults = nil
-                if !self.isPanelVisible { self.usageScanner.trimIdleMemory() }
+                if !self.panelVisibleBox.matches(1) { self.usageScanner.trimIdleMemory() }
                 DispatchQueue.main.async {
                     let c = self.currentMonthLoadPhase.value
                     let failed = UsageStateLogic.classifyCurrentMonth(today: c?.today, week: c?.week, month: nil, dailyBreakdown: c?.dailyBreakdown, time: c?.time, scriptSucceeded: false, cached: c)
@@ -873,7 +875,7 @@ class UsageStore: ObservableObject {
             }
             self.lastScanFingerprint = fp
             self.lastScanResults = res
-            if !self.isPanelVisible { self.usageScanner.trimIdleMemory() }
+            if !self.panelVisibleBox.matches(1) { self.usageScanner.trimIdleMemory() }
             DispatchQueue.main.async { self.applyCurrentMonthResults(res, fetchedYear: y, fetchedMonth: m, weekStart: weekStart, persist: true) }
         }
     }
