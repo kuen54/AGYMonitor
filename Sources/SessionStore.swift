@@ -73,6 +73,7 @@ final class SessionStore: ObservableObject {
     }
 
     func startMonitoring() { monitor.start() }
+    func setEnabledSources(_ sources: Set<AgentSource>) {}
     func markSeen(_ sessionId: String) { monitor.markSeen(sessionId: sessionId) }
     func trimIdleMemory() { monitor.trimIdleCaches() }
 
@@ -97,6 +98,7 @@ final class SessionStore: ObservableObject {
 
     func queryTopSessions(
         filter: SessionDrillDownFilter,
+        sources: Set<AgentSource> = [.antigravity],
         limit: Int = CostDrillDownMachine.maxSessions,
         isCurrent: (@Sendable () -> Bool)? = nil,
         completion: @escaping ([SessionSummaryDigest]) -> Void

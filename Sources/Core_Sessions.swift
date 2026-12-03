@@ -22,13 +22,14 @@ public struct SessionInfo: Codable, Equatable, Identifiable, Sendable {
     public let hasError: Bool
     public let faultReason: String?
     public let swarmWorkerCount: Int
+    public let source: AgentSource
     public var id: String { sessionId }
     public var shortId: String { String(sessionId.prefix(8)) }
     public var waitReason: SessionWaitReason? {
         guard status == .waiting else { return nil }
         if let tool = waitingToolName, !tool.isEmpty {
             let low = tool.lowercased()
-            if low == "ask_question" || low == "ask_user" || low == "ask_followup_question" { return .needsInput }
+            if low == "ask_question" || low == "ask_user" || low == "ask_followup_question" || low == "request_user_input" { return .needsInput }
             return .needsConfirmation
         }
         switch waitingFor {
@@ -40,14 +41,15 @@ public struct SessionInfo: Codable, Equatable, Identifiable, Sendable {
     enum CodingKeys: String, CodingKey {
         case pid, sessionId, cwd, status, waitingFor, startedAt, updatedAt, statusUpdatedAt
         case version, kind, entrypoint, surface, title, isInternal, parentSessionId
-        case waitingToolName, hasError, faultReason, swarmWorkerCount
+        case waitingToolName, hasError, faultReason, swarmWorkerCount, source
     }
     public init(
         pid: Int, sessionId: String, cwd: String, status: SessionStatus, waitingFor: String? = nil,
         startedAt: Double? = nil, updatedAt: Double? = nil, statusUpdatedAt: Double? = nil,
         version: String? = nil, kind: String? = nil, entrypoint: String? = nil,
         surface: String? = nil, title: String? = nil, isInternal: Bool = false, parentSessionId: String? = nil,
-        waitingToolName: String? = nil, hasError: Bool = false, faultReason: String? = nil, swarmWorkerCount: Int = 0
+        waitingToolName: String? = nil, hasError: Bool = false, faultReason: String? = nil, swarmWorkerCount: Int = 0,
+        source: AgentSource = .antigravity
     ) {
         (self.pid, self.sessionId, self.cwd, self.status, self.waitingFor) = (pid, sessionId, cwd, status, waitingFor)
         (self.startedAt, self.updatedAt, self.statusUpdatedAt, self.version, self.kind) = (startedAt, updatedAt, statusUpdatedAt, version, kind)
@@ -55,6 +57,7 @@ public struct SessionInfo: Codable, Equatable, Identifiable, Sendable {
         let wt = waitingToolName.flatMap(CoreKit.nonEmpty)
         let fr = faultReason.flatMap(CoreKit.nonEmpty)
         (self.waitingToolName, self.hasError, self.faultReason, self.swarmWorkerCount) = (wt, hasError, fr, max(0, swarmWorkerCount))
+        self.source = source
     }
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -72,6 +75,7 @@ public struct SessionInfo: Codable, Equatable, Identifiable, Sendable {
         self.hasError = opt(.hasError) ?? false
         self.faultReason = (opt(.faultReason) as String?).flatMap(CoreKit.nonEmpty)
         self.swarmWorkerCount = max(0, opt(.swarmWorkerCount) ?? 0)
+        self.source = opt(.source) ?? .antigravity
     }
 }
 

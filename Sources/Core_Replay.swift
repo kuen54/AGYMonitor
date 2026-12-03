@@ -131,6 +131,62 @@ public struct ReplayTrack: Equatable, Identifiable, Sendable {
         (self.segments, self.totalTokens, self.outputTokens, self.estimatedCostUSD, self.retryCount, self.retryWasteUSD, self.anatomy) =
             (segments, totalTokens, outputTokens, estimatedCostUSD, retryCount, retryWasteUSD, anatomy)
     }
+    public var totalStepCount: Int { segments.reduce(0) { $0 + max(0, $1.stepCount) } }
+    public var shouldSuggestEpisodeFolding: Bool { segments.count >= 10 || totalStepCount >= 28 }
+}
+
+public enum ReplayEpisodeKind: String, Codable, CaseIterable, Equatable, Sendable {
+    case explore
+    case implement
+    case verifyFix
+    case gateWait
+
+    public var badgeLabel: String {
+        switch self {
+        case .explore:   "EXPLORE"
+        case .implement: "IMPLEMENT"
+        case .verifyFix: "VERIFY & FIX"
+        case .gateWait:  "WAIT"
+        }
+    }
+}
+
+public struct ReplayEpisode: Equatable, Identifiable, Sendable {
+    public let id: String
+    public let kind: ReplayEpisodeKind
+    public let startSec: Double
+    public let endSec: Double
+    public let segmentCount: Int
+    public let stepCount: Int
+    public let errorCount: Int
+    public let estimatedCostUSD: Double
+    public let summaryLabel: String
+    public let digest: ReplayStepDigest?
+    public var durationSec: Double { max(0, endSec - startSec) }
+
+    public init(
+        id: String,
+        kind: ReplayEpisodeKind,
+        startSec: Double,
+        endSec: Double,
+        segmentCount: Int,
+        stepCount: Int,
+        errorCount: Int = 0,
+        estimatedCostUSD: Double = 0,
+        summaryLabel: String = "",
+        digest: ReplayStepDigest? = nil
+    ) {
+        self.id = id
+        self.kind = kind
+        self.startSec = startSec
+        self.endSec = endSec
+        self.segmentCount = max(0, segmentCount)
+        self.stepCount = max(0, stepCount)
+        self.errorCount = max(0, errorCount)
+        self.estimatedCostUSD = CoreKit.nonNeg(estimatedCostUSD)
+        self.summaryLabel = summaryLabel
+        self.digest = digest
+    }
 }
 
 public struct ReplayMissionSummary: Equatable, Identifiable, Sendable {
@@ -139,9 +195,15 @@ public struct ReplayMissionSummary: Equatable, Identifiable, Sendable {
     public let startedAt, lastActiveAt, durationSec: Double
     public let trackCount, stepCount: Int
     public let isLive: Bool
-    public init(id: String, title: String, workspaceLabel: String, topology: SessionTopologyKind, startedAt: Double, lastActiveAt: Double, durationSec: Double, trackCount: Int, stepCount: Int, isLive: Bool) {
+    public let source: AgentSource
+    public init(
+        id: String, title: String, workspaceLabel: String, topology: SessionTopologyKind,
+        startedAt: Double, lastActiveAt: Double, durationSec: Double,
+        trackCount: Int, stepCount: Int, isLive: Bool, source: AgentSource = .antigravity
+    ) {
         (self.id, self.title, self.workspaceLabel, self.topology, self.startedAt, self.lastActiveAt, self.durationSec, self.trackCount, self.stepCount, self.isLive) =
             (id, title, workspaceLabel, topology, startedAt, lastActiveAt, durationSec, trackCount, stepCount, isLive)
+        self.source = source
     }
 }
 
@@ -159,16 +221,18 @@ public struct ReplayTimeline: Equatable, Identifiable, Sendable {
     public let humanWaitSec: Double
     public let humanWaitPercent, totalRetryLoops: Int
     public let anatomy: ReplayPhaseAnatomy?
+    public let source: AgentSource
     public init(
         id: String, title: String, workspaceLabel: String, topology: SessionTopologyKind, dateLabel: String,
         totalDurationSec: Double, tracks: [ReplayTrack], beams: [ReplayBeamEvent], totalCostUSD: Double,
         totalTokens: Int, retryWasteUSD: Double, retryWastePercent: Int, humanWaitSec: Double, humanWaitPercent: Int, totalRetryLoops: Int,
-        anatomy: ReplayPhaseAnatomy? = nil
+        anatomy: ReplayPhaseAnatomy? = nil, source: AgentSource = .antigravity
     ) {
         (self.id, self.title, self.workspaceLabel, self.topology, self.dateLabel, self.totalDurationSec, self.tracks, self.beams) =
             (id, title, workspaceLabel, topology, dateLabel, totalDurationSec, tracks, beams)
         (self.totalCostUSD, self.totalTokens, self.retryWasteUSD, self.retryWastePercent, self.humanWaitSec, self.humanWaitPercent, self.totalRetryLoops, self.anatomy) =
             (totalCostUSD, totalTokens, retryWasteUSD, retryWastePercent, humanWaitSec, humanWaitPercent, totalRetryLoops, anatomy)
+        self.source = source
     }
 }
 
@@ -421,6 +485,28 @@ public enum ReplayLogic {
     private static let radarMinCoord = 0.14
     private static let radarMaxCoord = 0.86
     public static let targetBasePlaybackSec = 20.0
+
+    public static func foldEpisodes(segments: [ReplaySegment]) -> [ReplayEpisode] {
+        segments.map { seg in
+            let kind: ReplayEpisodeKind = switch seg.kind {
+            case .humanWait: .gateWait
+            case .retryLoop, .verify: .verifyFix
+            case .work: !(seg.digest?.editedFiles.isEmpty ?? true) ? .implement : .explore
+            }
+            return ReplayEpisode(
+                id: "ep-\(seg.id)",
+                kind: kind,
+                startSec: seg.startSec,
+                endSec: seg.endSec,
+                segmentCount: 1,
+                stepCount: seg.stepCount,
+                errorCount: seg.errorCount,
+                estimatedCostUSD: seg.estimatedCostUSD,
+                summaryLabel: seg.label ?? kind.badgeLabel,
+                digest: seg.digest
+            )
+        }
+    }
 
     private static func forEachJSONLLine(_ text: String, _ body: ([String: Any]) -> Void) {
         guard !text.isEmpty else { return }

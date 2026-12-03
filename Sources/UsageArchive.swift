@@ -30,20 +30,27 @@ final class UsageArchive {
         data = loaded
     }
 
-    var dayCount: Int { lock.withLock { data.days.count } }
-    func yearSeconds(year: Int) -> [String: Int] { lock.withLock { UsageArchiveLogic.yearSeconds(data, year: year) } }
-    func mergeYearSeconds(_ days: [String: Int]) { lock.withLock { persistLocked(UsageArchiveLogic.mergeYearSeconds(days, into: &data)) } }
+    var dayCount: Int { dayCount(for: [.antigravity]) }
+    func dayCount(for sources: Set<AgentSource> = [.antigravity]) -> Int { lock.withLock { data.days.count } }
+    func yearSeconds(year: Int, sources: Set<AgentSource> = [.antigravity]) -> [String: Int] { lock.withLock { UsageArchiveLogic.yearSeconds(data, year: year) } }
+    func mergeYearSeconds(_ days: [String: Int], for source: AgentSource = .antigravity) { lock.withLock { persistLocked(UsageArchiveLogic.mergeYearSeconds(days, into: &data)) } }
 
-    func merge(daily: [DailyUsage]?, time: TimeData?) {
+    func merge(daily: [DailyUsage]?, time: TimeData?, for source: AgentSource = .antigravity) {
         lock.withLock {
             persistLocked(UsageArchiveLogic.mergeDaily(daily, into: &data).union(UsageArchiveLogic.mergeTime(time, into: &data)))
         }
     }
 
-    func overlay(mergingDaily daily: [DailyUsage]?, time: TimeData?, yearMonth: String) -> (daily: [DailyUsage], timeDays: [String: DayTimeUsage]) {
+    func overlay(mergingDaily daily: [DailyUsage]?, time: TimeData?, for source: AgentSource = .antigravity, yearMonth: String, sources: Set<AgentSource> = [.antigravity]) -> (daily: [DailyUsage], timeDays: [String: DayTimeUsage]) {
         lock.withLock {
             persistLocked(UsageArchiveLogic.mergeDaily(daily, into: &data).union(UsageArchiveLogic.mergeTime(time, into: &data)))
             return (UsageArchiveLogic.dailyBreakdown(data, yearMonth: yearMonth), UsageArchiveLogic.timeDays(data, yearMonth: yearMonth))
+        }
+    }
+
+    func readOverlay(sources: Set<AgentSource>, yearMonth: String) -> (daily: [DailyUsage], timeDays: [String: DayTimeUsage]) {
+        lock.withLock {
+            (UsageArchiveLogic.dailyBreakdown(data, yearMonth: yearMonth), UsageArchiveLogic.timeDays(data, yearMonth: yearMonth))
         }
     }
 

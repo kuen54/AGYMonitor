@@ -2,7 +2,7 @@ import Foundation
 import SQLite3
 
 /// App version, single-sourced from Info.plist (CFBundleShortVersionString).
-let appVersion = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "3.0.0"
+let appVersion = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "3.1.0"
 
 typealias QuotaError = CoreQuotaError
 
@@ -214,6 +214,31 @@ final class SubscriptionQuotaService {
 
     var lastSuccessAt: Date? { lock.withLock { cached?.at } }
     var rateLimitCooldownUntil: Date? { lock.withLock { cooldown.activeDeadline() } }
+
+    func hasQuotaCredential(for source: AgentSource) -> Bool {
+        source == .antigravity ? hasOAuthToken : false
+    }
+
+    @discardableResult
+    func probeQuotaCredentialNow(for source: AgentSource) -> Bool {
+        source == .antigravity ? probeTokenPresenceNow() : false
+    }
+
+    func lastSuccessAt(for source: AgentSource) -> Date? {
+        source == .antigravity ? lastSuccessAt : nil
+    }
+
+    func rateLimitCooldownUntil(for source: AgentSource) -> Date? {
+        source == .antigravity ? rateLimitCooldownUntil : nil
+    }
+
+    func fetch(source: AgentSource, forceRefresh: Bool = false, completion: @escaping (QuotaFetchResult) -> Void) {
+        if source == .antigravity {
+            fetch(forceRefresh: forceRefresh, completion: completion)
+        } else {
+            DispatchQueue.main.async { completion(.noToken) }
+        }
+    }
 
     private func startFetch(force: Bool) {
         probeQueue.async { [weak self] in self?.performAGYFetch(forceRefresh: force) { self?.finishFetch($0) } }
