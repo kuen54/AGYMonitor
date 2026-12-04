@@ -131,6 +131,62 @@ public struct ReplayTrack: Equatable, Identifiable, Sendable {
         (self.segments, self.totalTokens, self.outputTokens, self.estimatedCostUSD, self.retryCount, self.retryWasteUSD, self.anatomy) =
             (segments, totalTokens, outputTokens, estimatedCostUSD, retryCount, retryWasteUSD, anatomy)
     }
+    public var totalStepCount: Int { segments.reduce(0) { $0 + max(0, $1.stepCount) } }
+    public var shouldSuggestEpisodeFolding: Bool { segments.count >= 10 || totalStepCount >= 28 }
+}
+
+public enum ReplayEpisodeKind: String, Codable, CaseIterable, Equatable, Sendable {
+    case explore
+    case implement
+    case verifyFix
+    case gateWait
+
+    public var badgeLabel: String {
+        switch self {
+        case .explore:   "EXPLORE"
+        case .implement: "IMPLEMENT"
+        case .verifyFix: "VERIFY & FIX"
+        case .gateWait:  "WAIT"
+        }
+    }
+}
+
+public struct ReplayEpisode: Equatable, Identifiable, Sendable {
+    public let id: String
+    public let kind: ReplayEpisodeKind
+    public let startSec: Double
+    public let endSec: Double
+    public let segmentCount: Int
+    public let stepCount: Int
+    public let errorCount: Int
+    public let estimatedCostUSD: Double
+    public let summaryLabel: String
+    public let digest: ReplayStepDigest?
+    public var durationSec: Double { max(0, endSec - startSec) }
+
+    public init(
+        id: String,
+        kind: ReplayEpisodeKind,
+        startSec: Double,
+        endSec: Double,
+        segmentCount: Int,
+        stepCount: Int,
+        errorCount: Int = 0,
+        estimatedCostUSD: Double = 0,
+        summaryLabel: String = "",
+        digest: ReplayStepDigest? = nil
+    ) {
+        self.id = id
+        self.kind = kind
+        self.startSec = startSec
+        self.endSec = endSec
+        self.segmentCount = max(0, segmentCount)
+        self.stepCount = max(0, stepCount)
+        self.errorCount = max(0, errorCount)
+        self.estimatedCostUSD = CoreKit.nonNeg(estimatedCostUSD)
+        self.summaryLabel = summaryLabel
+        self.digest = digest
+    }
 }
 
 public struct ReplayMissionSummary: Equatable, Identifiable, Sendable {
@@ -139,9 +195,15 @@ public struct ReplayMissionSummary: Equatable, Identifiable, Sendable {
     public let startedAt, lastActiveAt, durationSec: Double
     public let trackCount, stepCount: Int
     public let isLive: Bool
-    public init(id: String, title: String, workspaceLabel: String, topology: SessionTopologyKind, startedAt: Double, lastActiveAt: Double, durationSec: Double, trackCount: Int, stepCount: Int, isLive: Bool) {
+    public let source: AgentSource
+    public init(
+        id: String, title: String, workspaceLabel: String, topology: SessionTopologyKind,
+        startedAt: Double, lastActiveAt: Double, durationSec: Double,
+        trackCount: Int, stepCount: Int, isLive: Bool, source: AgentSource = .antigravity
+    ) {
         (self.id, self.title, self.workspaceLabel, self.topology, self.startedAt, self.lastActiveAt, self.durationSec, self.trackCount, self.stepCount, self.isLive) =
             (id, title, workspaceLabel, topology, startedAt, lastActiveAt, durationSec, trackCount, stepCount, isLive)
+        self.source = source
     }
 }
 
@@ -159,16 +221,18 @@ public struct ReplayTimeline: Equatable, Identifiable, Sendable {
     public let humanWaitSec: Double
     public let humanWaitPercent, totalRetryLoops: Int
     public let anatomy: ReplayPhaseAnatomy?
+    public let source: AgentSource
     public init(
         id: String, title: String, workspaceLabel: String, topology: SessionTopologyKind, dateLabel: String,
         totalDurationSec: Double, tracks: [ReplayTrack], beams: [ReplayBeamEvent], totalCostUSD: Double,
         totalTokens: Int, retryWasteUSD: Double, retryWastePercent: Int, humanWaitSec: Double, humanWaitPercent: Int, totalRetryLoops: Int,
-        anatomy: ReplayPhaseAnatomy? = nil
+        anatomy: ReplayPhaseAnatomy? = nil, source: AgentSource = .antigravity
     ) {
         (self.id, self.title, self.workspaceLabel, self.topology, self.dateLabel, self.totalDurationSec, self.tracks, self.beams) =
             (id, title, workspaceLabel, topology, dateLabel, totalDurationSec, tracks, beams)
         (self.totalCostUSD, self.totalTokens, self.retryWasteUSD, self.retryWastePercent, self.humanWaitSec, self.humanWaitPercent, self.totalRetryLoops, self.anatomy) =
             (totalCostUSD, totalTokens, retryWasteUSD, retryWastePercent, humanWaitSec, humanWaitPercent, totalRetryLoops, anatomy)
+        self.source = source
     }
 }
 
@@ -421,6 +485,191 @@ public enum ReplayLogic {
     private static let radarMinCoord = 0.14
     private static let radarMaxCoord = 0.86
     public static let targetBasePlaybackSec = 20.0
+
+    private static let episodeMergeGapSec = 90.0
+    private static let verifyCommandTokens: Set<String> = [
+        "test", "tests", "check", "build", "pytest", "xctest", "unittest",
+        "vitest", "jest", "mocha", "rspec", "lint", "typecheck", "swiftc",
+        "tsc", "verify", "xcodebuild", "mypy", "ruff", "eslint", "clippy",
+    ]
+
+    private static func isVerifyCommand(_ cmd: String) -> Bool {
+        let low = CoreKit.trim(cmd).lowercased()
+        guard !low.isEmpty else { return false }
+        let tokens = low.split { ch in
+            !(ch.isLetter || ch.isNumber || ch == "_" || ch == "-" || ch == ".")
+        }.map(String.init)
+        for tok in tokens {
+            if verifyCommandTokens.contains(tok) { return true }
+            if tok.hasSuffix("check.sh") || tok.hasSuffix("build.sh") || tok.hasSuffix("test.sh") { return true }
+            if tok.hasSuffix("pytest") || tok.hasSuffix("xctest") || tok.hasSuffix("unittest") { return true }
+        }
+        return false
+    }
+
+    private static func classifyEpisodeKind(_ seg: ReplaySegment) -> ReplayEpisodeKind {
+        switch seg.kind {
+        case .humanWait:
+            return .gateWait
+        case .retryLoop, .verify:
+            return .verifyFix
+        case .work:
+            if seg.isError || seg.errorCount > 0 { return .verifyFix }
+            if let cmds = seg.digest?.commands, cmds.contains(where: isVerifyCommand) { return .verifyFix }
+            if !(seg.digest?.editedFiles.isEmpty ?? true) { return .implement }
+            if let tool = seg.toolName?.lowercased(), editToolNames.contains(tool) { return .implement }
+            return .explore
+        }
+    }
+
+    public static func foldEpisodes(segments: [ReplaySegment]) -> [ReplayEpisode] {
+        guard !segments.isEmpty else { return [] }
+
+        struct EpisodeAccum {
+            var kind: ReplayEpisodeKind
+            var startSec: Double
+            var endSec: Double
+            var segmentCount: Int = 0
+            var stepCount: Int = 0
+            var errorCount: Int = 0
+            var estimatedCostUSD: Double = 0
+            var editedFiles: [String] = []
+            var seenEdited = Set<String>()
+            var readFiles: [String] = []
+            var seenRead = Set<String>()
+            var commands: [String] = []
+            var seenCmds = Set<String>()
+            var toolCounts: [String: Int] = [:]
+            var errorCategory: String? = nil
+            var gateToolName: String? = nil
+            var firstLabel: String? = nil
+            var firstVerifyCmd: String? = nil
+
+            mutating func absorb(_ seg: ReplaySegment) {
+                startSec = min(startSec, seg.startSec)
+                endSec = max(endSec, seg.endSec)
+                segmentCount += 1
+                stepCount += max(0, seg.stepCount)
+                errorCount += max(0, seg.errorCount)
+                estimatedCostUSD += CoreKit.nonNeg(seg.estimatedCostUSD)
+                if firstLabel == nil, let lbl = CoreKit.nonEmpty(seg.label) { firstLabel = lbl }
+                if let d = seg.digest {
+                    for f in d.editedFiles {
+                        if seenEdited.insert(f).inserted && editedFiles.count < ReplayLogic.maxDigestEditedFiles {
+                            editedFiles.append(f)
+                        }
+                    }
+                    for f in d.readFiles {
+                        if seenRead.insert(f).inserted && readFiles.count < ReplayLogic.maxDigestReadFiles {
+                            readFiles.append(f)
+                        }
+                    }
+                    for c in d.commands {
+                        if firstVerifyCmd == nil && ReplayLogic.isVerifyCommand(c) { firstVerifyCmd = c }
+                        if seenCmds.insert(c).inserted && commands.count < ReplayLogic.maxDigestCommands {
+                            commands.append(c)
+                        }
+                    }
+                    for tc in d.toolCounts {
+                        toolCounts[tc.name, default: 0] += tc.count
+                    }
+                    errorCategory = ReplayLogic.preferErrorCategory(errorCategory, d.errorCategory)
+                    if gateToolName == nil, let g = d.gateToolName { gateToolName = g }
+                }
+            }
+
+            func finalize(index: Int) -> ReplayEpisode {
+                let sortedCounts = ReplayLogic.sortedToolCallCounts(toolCounts)
+                let candidateDigest = ReplayStepDigest(
+                    editedFiles: editedFiles,
+                    readFiles: readFiles,
+                    commands: commands,
+                    toolCounts: sortedCounts,
+                    errorCategory: errorCategory,
+                    gateToolName: gateToolName
+                )
+                let digest: ReplayStepDigest? = candidateDigest.isEmpty ? nil : candidateDigest
+
+                let summaryLabel: String
+                switch kind {
+                case .implement:
+                    let totalEdited = seenEdited.count
+                    if totalEdited >= 2 {
+                        summaryLabel = "IMPLEMENT · \(totalEdited) files"
+                    } else if totalEdited == 1, let first = editedFiles.first {
+                        summaryLabel = "IMPLEMENT · \(ReplayLogic.shortLabel(first, maxLen: 22))"
+                    } else {
+                        summaryLabel = "IMPLEMENT · \(stepCount) \(stepCount == 1 ? "step" : "steps")"
+                    }
+                case .verifyFix:
+                    if let cmd = firstVerifyCmd ?? commands.first {
+                        summaryLabel = "VERIFY & FIX · \(ReplayLogic.shortLabel(cmd, maxLen: 22))"
+                    } else if errorCount > 0 {
+                        summaryLabel = "VERIFY & FIX · \(errorCount) \(errorCount == 1 ? "error" : "errors")"
+                    } else {
+                        summaryLabel = "VERIFY & FIX · \(stepCount) \(stepCount == 1 ? "step" : "steps")"
+                    }
+                case .explore:
+                    let readToolCalls = toolCounts.reduce(0) { acc, kv in
+                        ReplayLogic.readToolNames.contains(kv.key.lowercased()) ? (acc + kv.value) : acc
+                    }
+                    let readCount = max(seenRead.count, readToolCalls)
+                    if readCount > 0 {
+                        summaryLabel = "EXPLORE · \(readCount) \(readCount == 1 ? "read" : "reads")"
+                    } else if let cmd = commands.first {
+                        summaryLabel = "EXPLORE · \(ReplayLogic.shortLabel(cmd, maxLen: 22))"
+                    } else {
+                        summaryLabel = "EXPLORE · \(stepCount) \(stepCount == 1 ? "step" : "steps")"
+                    }
+                case .gateWait:
+                    if let gate = gateToolName {
+                        summaryLabel = "WAIT · \(ReplayLogic.shortLabel(gate, maxLen: 20))"
+                    } else if let lbl = firstLabel {
+                        summaryLabel = "WAIT · \(ReplayLogic.shortLabel(lbl, maxLen: 20))"
+                    } else {
+                        let dur = max(0, endSec - startSec)
+                        summaryLabel = dur > 0 ? "WAIT · \(ReplayLogic.formatClock(dur))" : "WAIT"
+                    }
+                }
+
+                return ReplayEpisode(
+                    id: "ep-\(index)-\(kind.rawValue)",
+                    kind: kind,
+                    startSec: startSec,
+                    endSec: max(startSec, endSec),
+                    segmentCount: segmentCount,
+                    stepCount: stepCount,
+                    errorCount: errorCount,
+                    estimatedCostUSD: estimatedCostUSD,
+                    summaryLabel: summaryLabel,
+                    digest: digest
+                )
+            }
+        }
+
+        var episodes: [ReplayEpisode] = []
+        episodes.reserveCapacity(max(1, segments.count / 2))
+        var current: EpisodeAccum?
+
+        for seg in segments {
+            let kind = classifyEpisodeKind(seg)
+            if var acc = current, acc.kind == kind, (seg.startSec - acc.endSec) <= episodeMergeGapSec {
+                acc.absorb(seg)
+                current = acc
+            } else {
+                if let finished = current {
+                    episodes.append(finished.finalize(index: episodes.count))
+                }
+                var next = EpisodeAccum(kind: kind, startSec: seg.startSec, endSec: max(seg.startSec, seg.endSec))
+                next.absorb(seg)
+                current = next
+            }
+        }
+        if let finished = current {
+            episodes.append(finished.finalize(index: episodes.count))
+        }
+        return episodes
+    }
 
     private static func forEachJSONLLine(_ text: String, _ body: ([String: Any]) -> Void) {
         guard !text.isEmpty else { return }
@@ -2881,6 +3130,7 @@ public enum ReplayStoreEvent: Equatable, Sendable {
     case indexLoaded(generation: Int, missions: [ReplayMissionSummary], now: Date)
     case selectMission(id: String, force: Bool = false)
     case timelineLoaded(generation: Int, missionId: String, timeline: ReplayTimeline?)
+    case pruneDisabledSources(Set<AgentSource>, loadFallbackTimeline: Bool = true)
     case clearSelection
 }
 public enum ReplayStoreEffect: Equatable, Sendable { case scanIndex(generation: Int), loadTimeline(missionId: String, generation: Int) }
@@ -2925,6 +3175,45 @@ public enum ReplayStoreMachine {
                 state.timelinePhase = .loaded(tl)
             } else {
                 state.timelinePhase = .unavailable(missionId: missionId)
+            }
+            return []
+        case .pruneDisabledSources(let enabled, let loadFallback):
+            var allowed = enabled
+            allowed.insert(.antigravity)
+            func idSource(_ id: String) -> AgentSource {
+                if id.hasPrefix("cdx:") { return .codex }
+                if id.hasPrefix("cc:") { return .claudeCode }
+                return .antigravity
+            }
+            switch state.indexPhase {
+            case .idle:
+                break
+            case .loading(let cached, _):
+                state.indexGeneration += 1
+                let filtered = cached.filter { allowed.contains($0.source) && allowed.contains(idSource($0.id)) }
+                state.indexPhase = filtered.isEmpty ? .idle : .loaded(filtered, loadedAt: .distantPast)
+            case .loaded(let list, let at):
+                let filtered = list.filter { allowed.contains($0.source) && allowed.contains(idSource($0.id)) }
+                if filtered.count != list.count {
+                    state.indexPhase = .loaded(filtered, loadedAt: at)
+                }
+            }
+            if let pref = state.pendingPreferredMissionId, !allowed.contains(idSource(pref)) {
+                state.pendingPreferredMissionId = nil
+            }
+            let selDisallowed = state.selectedMissionId.map { !allowed.contains(idSource($0)) } ?? false
+            let tlDisallowed: Bool = {
+                switch state.timelinePhase {
+                case .idle: return false
+                case .loaded(let tl): return !allowed.contains(tl.source) || !allowed.contains(idSource(tl.id))
+                case .loading(let id, _), .unavailable(let id): return !allowed.contains(idSource(id))
+                }
+            }()
+            if selDisallowed || tlDisallowed {
+                if loadFallback, let first = state.missions.first {
+                    return startTimelineLoad(&state, missionId: first.id, force: false).map { [$0] } ?? []
+                }
+                clearTimelineSelection(&state)
             }
             return []
         case .clearSelection:

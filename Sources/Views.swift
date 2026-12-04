@@ -42,6 +42,9 @@ struct PanelHeightKey: Hashable, Sendable {
     let tab: DisplayTab, visualMode: TelemetryVisualMode, timeRange: TimeRange?, isCurrentMonth: Bool, periodScope: UsagePeriodScope?
     let contentPhase: Int, sessionDeckMode: SessionDeckMode, sessionFilter: SessionStatusFilter, sessionBucket: Int, replayBucket: Int, monthWeekRows: Int
     let hasDrillDown: Bool
+    let enabledSourcesMask: Int
+    let usageFilterRaw: String
+    let planSourceRaw: String
 
     static func isReplayTransientLoading(_ s: ReplayStoreState) -> Bool {
         s.timelinePhase.isLoading || (s.indexPhase.isLoading && s.missions.isEmpty && s.timelinePhase.timeline == nil)
@@ -69,7 +72,9 @@ struct PanelHeightKey: Hashable, Sendable {
         let phase: Int = {
             switch tab {
             case .cost, .tokens:
-                return (store.isCurrentMonth ? store.effectiveCurrentMonthPhase.value != nil : store.effectiveHistoricalMonthPhase.value != nil) ? 0 : 1
+                let hasValue = store.isCurrentMonth ? store.effectiveCurrentMonthPhase.value != nil : store.effectiveHistoricalMonthPhase.value != nil
+                guard hasValue else { return 1 }
+                return store.isSelectedExternalSourceEmpty ? 2 : 0
             case .time:
                 if range == .year {
                     switch store.effectiveYearPhase {
@@ -78,7 +83,7 @@ struct PanelHeightKey: Hashable, Sendable {
                     }
                 }
                 return (store.isCurrentMonth ? store.effectiveCurrentMonthPhase.value?.time != nil : store.effectiveHistoricalMonthPhase.value?.time != nil) ? 0 : 1
-            case .subscription: return store.effectiveQuotaPhase.snapshot != nil ? 0 : 1
+            case .subscription: return store.activePlanQuotaPhase.snapshot != nil ? 0 : 1
             case .session:      return isBB ? (replayContentPhaseOverride ?? replayContentPhase(for: store.sessionStore.replayState)) : 0
             }
         }()
@@ -91,7 +96,10 @@ struct PanelHeightKey: Hashable, Sendable {
             sessionBucket: isLive ? (liveSessionBucketOverride ?? min(store.sessionStore.sessions.count, 6)) : 0,
             replayBucket: isBB ? (replayBucketOverride ?? replayBucket(for: store.sessionStore.replayState)) : 0,
             monthWeekRows: (tab == .time && range == .month) ? TimeLogic.weeksOfMonth(year: store.viewingYear, month: store.viewingMonth).count : 0,
-            hasDrillDown: (tab == .cost || tab == .tokens) && store.costDrillDown.isExpanded
+            hasDrillDown: (tab == .cost || tab == .tokens) && store.costDrillDown.isExpanded,
+            enabledSourcesMask: store.dataSources.enabledSourcesMask,
+            usageFilterRaw: (store.dataSources.hasMultipleSources && (tab == .cost || tab == .tokens)) ? store.dataSources.usageFilter.rawValue : "",
+            planSourceRaw: (store.dataSources.hasMultipleSources && tab == .subscription) ? store.dataSources.selectedPlanSource.rawValue : ""
         )
     }
 }
@@ -193,7 +201,7 @@ struct PopoverView: View {
     private var allowsPanelHeightAnimation: Bool { isNotch && !isStaticRender }
     private var instrumentHapticsEnabled: Bool { !isStaticRender && store.visualMode == .instrument && store.craftPreferences.hapticsEnabled }
     private var theme: AGYTheme { AGYTheme(preset: store.themePreset, colorScheme: colorScheme, isNotch: isNotch) }
-    private var visibleTabs: [DisplayTab] { store.hasOAuthToken ? Self.canonicalTabOrder : [.cost, .tokens, .time, .session] }
+    private var visibleTabs: [DisplayTab] { store.hasPlanTabSurface ? Self.canonicalTabOrder : [.cost, .tokens, .time, .session] }
     private var tabContentAnimation: Animation? {
         isStaticRender ? nil : (reduceMotion ? TelemetryMotion.reduced : (isNotch ? TelemetryMotion.tabContent : TelemetryMotion.popoverTabContent))
     }
@@ -335,7 +343,13 @@ struct PopoverView: View {
             Group {
                 switch tab {
                 case .session:
-                    SessionTabView(sessionStore: store.sessionStore, visualMode: store.visualMode, isActiveTab: store.selectedTab == .session, onClose: onClose) { f in
+                    SessionTabView(
+                        sessionStore: store.sessionStore,
+                        visualMode: store.visualMode,
+                        isActiveTab: store.selectedTab == .session,
+                        showSourceBadges: store.dataSources.hasMultipleSources,
+                        onClose: onClose
+                    ) { f in
                         guard activeLiveFilter != f else { return }
                         activeLiveFilter = f
                         if tabTransition.activeId == .session && sessionDeckMode == .live { applyPanelHeightSwitch(to: heightKey(sessionFilter: f)) }
@@ -391,10 +405,15 @@ struct PopoverView: View {
             } else { monthStepper }
         case .session: LiveHeaderCountView(sessionStore: store.sessionStore)
         case .subscription:
-            if let badge = formatPlanTierBadge(store.subscriptionQuota?.planTier) {
+            let activePlanSrc: AgentSource = store.dataSources.hasMultipleSources ? store.dataSources.selectedPlanSource : .antigravity
+            let tier = store.activePlanQuotaPhase.snapshot?.planTier
+                ?? (activePlanSrc == .antigravity ? store.subscriptionQuota?.planTier : nil)
+            if let badge = formatPlanTierBadge(tier) {
                 let c = theme.isMultiColorSpectrum ? theme.accent : theme.accentSecondary
                 HStack(spacing: 4) {
-                    LogoShape().fill(c).frame(width: 8, height: 8)
+                    if activePlanSrc == .antigravity {
+                        LogoShape().fill(c).frame(width: 8, height: 8)
+                    }
                     monoText(badge, 9.5, weight: .bold, color: c).lineLimit(1)
                 }
             }
@@ -429,8 +448,9 @@ struct PopoverView: View {
                 Circle().fill(theme.accent).frame(width: 4.5, height: 4.5)
                 monoText(loc("syncing"), 9.5, weight: .semibold, color: theme.accent)
             } else {
-                let label: String? = (store.selectedTab == .subscription && store.quotaUpdatedAt != nil)
-                    ? String(format: loc("updated"), timeAgo(store.quotaUpdatedAt!, loc)).uppercased()
+                let subUpdatedAt = store.activePlanUpdatedAt
+                let label: String? = (store.selectedTab == .subscription && subUpdatedAt != nil)
+                    ? String(format: loc("updated"), timeAgo(subUpdatedAt!, loc)).uppercased()
                     : ((!store.isCurrentMonth && [.cost, .tokens, .time].contains(store.selectedTab))
                        ? loc("cachedData").uppercased()
                        : store.lastUpdate.map { String(format: loc("updated"), timeAgo($0, loc)).uppercased() })

@@ -40,7 +40,13 @@ final class SessionMonitor {
     private var lifecycle = SessionMonitorLifecycleState(), activeRunGeneration = 0, pendingStopCount = 0, isMonitorRunning = false
 
     private var lastScan: SessionScan?
+    private var enabledSources: Set<AgentSource> = [.antigravity]
     private var labelCache: [String: String] = [:], transcriptCache: [String: TranscriptCacheEntry] = [:]
+    private var codexSessionCache: [String: CodexSessionCacheEntry] = [:]
+    private var claudeTranscriptCache: [String: ClaudeTranscriptCacheEntry] = [:]
+    private var claudeTranscriptGlobMiss: [String: Double] = [:]
+    private static let claudeTranscriptGlobRetry: TimeInterval = 20.0
+    private static let pidReuseMarginSeconds: TimeInterval = 120.0
     private var conversationDBCache: [String: (path: String, stamp: AppFS.DBWalStamp, hint: String?, tel: ConversationDBTelemetry?)] = [:]
     private var annotationCache: [String: (path: String, mtime: Double, title: String?)] = [:]
     private var swarmCache: [String: SwarmCacheEntry] = [:], subagentDirCache: [String: SubagentDirCacheEntry] = [:]
@@ -57,8 +63,24 @@ final class SessionMonitor {
         let path: String
         let size: Int64
         let mtime: Double
+        let fetchedInstruction: Bool
         let title, instruction: String?
         let tailSummary: TranscriptSummary
+    }
+
+    private struct CodexSessionCacheEntry {
+        let path: String
+        let size: Int64
+        let mtime: Double
+        let summary: SessionLogic.CodexLiveSessionSummary
+    }
+
+    private struct ClaudeTranscriptCacheEntry {
+        let path: String
+        let size: Int64
+        let mtime: Double
+        let title, instruction: String?
+        let summary: TranscriptSummary
     }
 
     private struct SwarmCacheEntry {
@@ -79,7 +101,10 @@ final class SessionMonitor {
 
     private struct RunningSurfaceApps {
         var agyPids: [Int] = []
+        var codexPids: [Int] = []
+        var claudePids: [Int] = []
         var desktopApp, ideApp: (pid: Int, bundlePath: String)?
+        var chatGPTApp, codexApp: (pid: Int, bundlePath: String)?
     }
 
     init(sessionsDir: String? = nil, projectsDir: URL? = nil, onChange: @escaping (SessionScan) -> Void) {
@@ -109,6 +134,25 @@ final class SessionMonitor {
     func start() { queue.async { [weak self] in self?.dispatchLifecycle(.start(now: Date())) } }
     func setActive(_ active: Bool) { queue.async { [weak self] in self?.dispatchLifecycle(.setActive(active, now: Date())) } }
 
+    func setEnabledSources(_ sources: Set<AgentSource>) {
+        var normalized = sources
+        normalized.insert(.antigravity)
+        queue.async { [weak self] in
+            guard let self = self, self.enabledSources != normalized else { return }
+            self.enabledSources = normalized
+            if !normalized.contains(.codex) {
+                self.codexSessionCache.removeAll(keepingCapacity: false)
+            }
+            if !normalized.contains(.claudeCode) {
+                self.claudeTranscriptCache.removeAll(keepingCapacity: false)
+                self.claudeTranscriptGlobMiss.removeAll(keepingCapacity: false)
+            }
+            guard self.lifecycle.isStarted else { return }
+            self.dispatchLifecycle(.reconcileWatchedDirs(self.existingWatchCandidateDirs()))
+            self.performScan()
+        }
+    }
+
     func stop() {
         runGenLock.withLock {
             activeRunGeneration += 1
@@ -127,6 +171,20 @@ final class SessionMonitor {
             self.annotationCache = self.annotationCache.filter { liveIds.contains($0.key) }
             self.swarmCache = self.swarmCache.filter { liveIds.contains($0.key) }
             self.subagentDirCache = self.subagentDirCache.filter { liveIds.contains($0.key) }
+            if !self.enabledSources.contains(.codex) {
+                self.codexSessionCache.removeAll(keepingCapacity: false)
+            } else {
+                self.codexSessionCache = self.codexSessionCache.filter { entry in
+                    entry.value.summary.sessionId.map(liveIds.contains) ?? false
+                }
+            }
+            if !self.enabledSources.contains(.claudeCode) {
+                self.claudeTranscriptCache.removeAll(keepingCapacity: false)
+                self.claudeTranscriptGlobMiss.removeAll(keepingCapacity: false)
+            } else {
+                self.claudeTranscriptCache = self.claudeTranscriptCache.filter { liveIds.contains($0.key) }
+                self.claudeTranscriptGlobMiss = self.claudeTranscriptGlobMiss.filter { liveIds.contains($0.key) }
+            }
             _ = sqlite3_release_memory(Int32.max)
             malloc_zone_pressure_relief(nil, 0)
         }
@@ -174,7 +232,16 @@ final class SessionMonitor {
 
     private func existingWatchCandidateDirs() -> [String] {
         let convs = [AGYSurface.desktop, .ide].map { (AGYLocator.surfaceRoot(home: homeDir, surface: $0) as NSString).appendingPathComponent("conversations") }
-        return Array(Set([AGYLocator.surfaceRoot(home: homeDir, surface: .cli)] + AGYLocator.brainDirs(home: homeDir, envDataDir: envDataDir) + convs)).sorted().filter(AppFS.isDir)
+        var dirs = [AGYLocator.surfaceRoot(home: homeDir, surface: .cli)] + AGYLocator.brainDirs(home: homeDir, envDataDir: envDataDir) + convs
+        if enabledSources.contains(.codex) {
+            dirs.append(AGYLocator.codexSessionsDir(home: homeDir, envCodexHome: ProcessInfo.processInfo.environment["CODEX_HOME"]))
+        }
+        if enabledSources.contains(.claudeCode) {
+            let envClaude = ProcessInfo.processInfo.environment["CLAUDE_CONFIG_DIR"]
+            dirs.append(AGYLocator.claudeSessionsDir(home: homeDir, envConfigDir: envClaude))
+            dirs.append(AGYLocator.claudeProjectsDir(home: homeDir, envConfigDir: envClaude))
+        }
+        return Array(Set(dirs)).sorted().filter(AppFS.isDir)
     }
 
     private func startFSWatcher(dirs explicitDirs: [String]? = nil) {
@@ -224,8 +291,9 @@ final class SessionMonitor {
     }
 
     private func computeScan(now: Double) -> SessionScan {
-        let nowMs = now * 1000.0, nativeProc = snapshotProcTableNative()
-        let procTable = !nativeProc.isEmpty ? nativeProc : SessionLogic.parseProcTable(ProcessRunner.run("/bin/ps", ["-Ao", "pid=,ppid=,tty=,comm="])?.output ?? "")
+        let nowMs = now * 1000.0, nativeSnap = snapshotProcTableNative()
+        let procTable = !nativeSnap.table.isEmpty ? nativeSnap.table : SessionLogic.parseProcTable(ProcessRunner.run("/bin/ps", ["-Ao", "pid=,ppid=,tty=,comm="])?.output ?? "")
+        let procStartTimes = nativeSnap.startTimes
         let running = discoverRunningProcesses(procTable: procTable), cliFacts = inspectCLIProcesses(pids: running.agyPids)
         var cliLockOwners: [String: (pid: Int, cwd: String)] = [:], locklessCLIs: [(pid: Int, cwd: String)] = []
         for pid in running.agyPids.sorted() {
@@ -299,7 +367,7 @@ final class SessionMonitor {
 
         var allActiveSubs = Set<String>(), childTx: [String: TranscriptCacheEntry] = [:], childDB: [String: ConversationDBTelemetry] = [:]
         func childState(_ cid: String) -> (TranscriptCacheEntry?, ConversationDBTelemetry?) {
-            let tx = childTx[cid] ?? readCachedTranscript(sessionId: cid)
+            let tx = childTx[cid] ?? readCachedTranscript(sessionId: cid, needInstruction: false)
             if let tx = tx { childTx[cid] = tx }
             let db = childDB[cid] ?? readCachedConversationDBTelemetry(sessionId: cid, modelHint: tx?.tailSummary.latestModel)
             if let db = db { childDB[cid] = db }
@@ -443,6 +511,43 @@ final class SessionMonitor {
             recordTelemetry(cid, ctx, cdb)
         }
 
+        // Optional read-only external harness discovery (ONLY when enabled!)
+        if enabledSources.contains(.codex) {
+            collectCodexSessions(
+                pids: running.codexPids,
+                procTable: procTable,
+                now: now,
+                built: &built,
+                titles: &titles,
+                instructions: &instructions,
+                contextSnaps: &contextSnaps,
+                busyForTPS: &busyForTPS,
+                samplesBySession: &samplesBySession,
+                hintBySession: &hintBySession
+            )
+        } else if !codexSessionCache.isEmpty {
+            codexSessionCache.removeAll(keepingCapacity: false)
+        }
+
+        if enabledSources.contains(.claudeCode) {
+            collectClaudeSessions(
+                claudePids: running.claudePids,
+                procTable: procTable,
+                procStartTimes: procStartTimes,
+                now: now,
+                built: &built,
+                titles: &titles,
+                instructions: &instructions,
+                contextSnaps: &contextSnaps,
+                busyForTPS: &busyForTPS,
+                samplesBySession: &samplesBySession,
+                hintBySession: &hintBySession
+            )
+        } else if !claudeTranscriptCache.isEmpty || !claudeTranscriptGlobMiss.isEmpty {
+            claudeTranscriptCache.removeAll(keepingCapacity: false)
+            claudeTranscriptGlobMiss.removeAll(keepingCapacity: false)
+        }
+
         let retained = liveIds.union(activeBusyWorkers).union(candChildren).union(probedLockless)
         transcriptCache = transcriptCache.filter { retained.contains($0.key) }
         conversationDBCache = conversationDBCache.filter { retained.contains($0.key) }
@@ -457,17 +562,19 @@ final class SessionMonitor {
 
     // MARK: - Native Darwin libproc Discovery (+ lsof fallback)
 
-    private func snapshotProcTableNative() -> [Int: SessionLogic.ProcRow] {
+    private func snapshotProcTableNative() -> (table: [Int: SessionLogic.ProcRow], startTimes: [Int: Double]) {
         let est = proc_listallpids(nil, 0)
-        guard est > 0 else { return [:] }
+        guard est > 0 else { return ([:], [:]) }
         var pids = [pid_t](repeating: 0, count: max(256, Int(est) + Int(est) / 2))
         let count = proc_listallpids(&pids, Int32(pids.count * MemoryLayout<pid_t>.stride))
-        guard count > 0 else { return [:] }
+        guard count > 0 else { return ([:], [:]) }
 
         let limit = min(Int(count), pids.count), bsdSz = Int32(MemoryLayout<proc_bsdinfo>.stride), shortSz = Int32(MemoryLayout<proc_bsdshortinfo>.stride)
         var pathBuf = [CChar](repeating: 0, count: 4 * Int(MAXPATHLEN)), ttyBuf = [CChar](repeating: 0, count: 64)
         var table: [Int: SessionLogic.ProcRow] = [:]
+        var startTimes: [Int: Double] = [:]
         table.reserveCapacity(limit)
+        startTimes.reserveCapacity(limit)
 
         for i in 0..<limit where pids[i] > 0 {
             let pid = pids[i], pathLen = Int(proc_pidpath(pid, &pathBuf, UInt32(pathBuf.count)))
@@ -476,13 +583,16 @@ final class SessionMonitor {
             if proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &bsd, bsdSz) == bsdSz {
                 let name = Self.cString(fromTuple: &bsd.pbi_name)
                 table[Int(pid)] = SessionLogic.ProcRow(ppid: Int(bsd.pbi_ppid), tty: resolveTTYName(bsd.e_tdev, &ttyBuf), comm: execPath ?? (!name.isEmpty ? name : Self.cString(fromTuple: &bsd.pbi_comm)))
+                if bsd.pbi_start_tvsec > 0 {
+                    startTimes[Int(pid)] = Double(bsd.pbi_start_tvsec) + Double(bsd.pbi_start_tvusec) * 1e-6
+                }
             } else {
                 var short = proc_bsdshortinfo()
                 guard proc_pidinfo(pid, PROC_PIDT_SHORTBSDINFO, 0, &short, shortSz) == shortSz else { continue }
                 table[Int(pid)] = SessionLogic.ProcRow(ppid: Int(short.pbsi_ppid), tty: "??", comm: execPath ?? Self.cString(fromTuple: &short.pbsi_comm))
             }
         }
-        return table
+        return (table, startTimes)
     }
 
     private func resolveTTYName(_ rawDev: UInt32, _ buf: inout [CChar]) -> String {
@@ -500,17 +610,308 @@ final class SessionMonitor {
 
     private func discoverRunningProcesses(procTable: [Int: SessionLogic.ProcRow]) -> RunningSurfaceApps {
         var out = RunningSurfaceApps()
+        let wantCodex = enabledSources.contains(.codex)
+        let wantClaude = enabledSources.contains(.claudeCode)
         for (pid, row) in procTable {
             let comm = row.comm
             if (comm as NSString).lastPathComponent == "agy" || comm.hasSuffix("/agy") {
                 if processExists(pid) { out.agyPids.append(pid) }
+            } else if wantCodex && SessionLogic.isCodexProcess(comm: comm) {
+                if processExists(pid) { out.codexPids.append(pid) }
+            } else if wantClaude && SessionLogic.isClaudeProcess(comm: comm) {
+                if processExists(pid) { out.claudePids.append(pid) }
             } else if !comm.contains(".app/Contents/Frameworks/"), let bundle = SessionLogic.appBundlePath(fromExecPath: comm) {
                 let lower = bundle.lowercased()
                 if lower.hasSuffix("/antigravity ide.app") { out.ideApp = (pid, bundle) }
                 else if lower.hasSuffix("/antigravity.app") { out.desktopApp = (pid, bundle) }
+                else if wantCodex && lower.hasSuffix("/chatgpt.app") { out.chatGPTApp = (pid, bundle) }
+                else if wantCodex && lower.hasSuffix("/codex.app") { out.codexApp = (pid, bundle) }
             }
         }
         return out
+    }
+
+    // MARK: - Optional Live Codex & Claude Code Discovery (Strictly Read-Only, Zero Subprocesses)
+
+    private func procCwdNative(_ pid: Int) -> String? {
+        var vnode = proc_vnodepathinfo()
+        let vnodeSz = Int32(MemoryLayout<proc_vnodepathinfo>.stride)
+        guard proc_pidinfo(pid_t(pid), PROC_PIDVNODEPATHINFO, 0, &vnode, vnodeSz) == vnodeSz else { return nil }
+        let cwd = Self.cString(fromTuple: &vnode.pvi_cdir.vip_path)
+        return cwd.isEmpty ? nil : cwd
+    }
+
+    private func inspectCodexProcesses(pids: [Int], codexSessionsDir: String) -> [Int: (cwd: String, jsonlPaths: [String])] {
+        guard !pids.isEmpty else { return [:] }
+        let vnodeSz = Int32(MemoryLayout<proc_vnodepathinfo>.stride)
+        let fdStride = MemoryLayout<proc_fdinfo>.stride
+        let vfdSz = Int32(MemoryLayout<vnode_fdinfowithpath>.stride)
+        var facts: [Int: (cwd: String, jsonlPaths: [String])] = [:]
+
+        for pid in pids {
+            let cPid = pid_t(pid)
+            var vnode = proc_vnodepathinfo()
+            let cwd: String = (proc_pidinfo(cPid, PROC_PIDVNODEPATHINFO, 0, &vnode, vnodeSz) == vnodeSz)
+                ? Self.cString(fromTuple: &vnode.pvi_cdir.vip_path) : ""
+            let fdBytes = proc_pidinfo(cPid, PROC_PIDLISTFDS, 0, nil, 0)
+            guard fdBytes > 0 else {
+                facts[pid] = (cwd, [])
+                continue
+            }
+            let cap = max(64, Int(fdBytes) / fdStride + max(32, Int(fdBytes) / fdStride / 2))
+            var fds = [proc_fdinfo](repeating: proc_fdinfo(), count: cap)
+            let got = proc_pidinfo(cPid, PROC_PIDLISTFDS, 0, &fds, Int32(cap * fdStride))
+            guard got > 0 else {
+                facts[pid] = (cwd, [])
+                continue
+            }
+            var paths: [String] = []
+            var seen = Set<String>()
+            for i in 0..<min(Int(got) / fdStride, fds.count) where fds[i].proc_fdtype == UInt32(PROX_FDTYPE_VNODE) {
+                var vfd = vnode_fdinfowithpath()
+                if proc_pidfdinfo(cPid, fds[i].proc_fd, PROC_PIDFDVNODEPATHINFO, &vfd, vfdSz) == vfdSz {
+                    let p = Self.cString(fromTuple: &vfd.pvip.vip_path)
+                    if SessionLogic.isCodexSessionJSONLPath(p, codexSessionsDir: codexSessionsDir), seen.insert(p).inserted {
+                        paths.append(p)
+                    }
+                }
+            }
+            facts[pid] = (cwd, paths)
+        }
+        return facts
+    }
+
+    private func readCachedCodexSession(at path: String) -> CodexSessionCacheEntry? {
+        guard let st = AppFS.stat(path), !st.isDir, st.size > 0 else { return nil }
+        if let hit = codexSessionCache[path], hit.size == st.size, hit.mtime == st.mtime { return hit }
+        guard let ht = AppFS.readHeadTailData(at: path, headBytes: 32 * 1024, tailBytes: 256 * 1024) else { return nil }
+        let summary = SessionLogic.parseCodexLiveSession(headData: ht.head, tailData: ht.tail, fileMtime: st.mtime, homeDir: homeDir)
+        let entry = CodexSessionCacheEntry(path: path, size: st.size, mtime: st.mtime, summary: summary)
+        codexSessionCache[path] = entry
+        return entry
+    }
+
+    private func collectCodexSessions(
+        pids: [Int],
+        procTable: [Int: SessionLogic.ProcRow],
+        now: Double,
+        built: inout [SessionInfo],
+        titles: inout [String: String],
+        instructions: inout [String: String],
+        contextSnaps: inout [String: SessionContextSnapshot],
+        busyForTPS: inout Set<String>,
+        samplesBySession: inout [String: [OutputTokenSample]],
+        hintBySession: inout [String: String]
+    ) {
+        let envCodexHome = ProcessInfo.processInfo.environment["CODEX_HOME"]
+        let sessionsDir = AGYLocator.codexSessionsDir(home: homeDir, envCodexHome: envCodexHome)
+        let facts = inspectCodexProcesses(pids: pids.sorted(), codexSessionsDir: sessionsDir)
+        var livePaths = Set<String>()
+        var seenIds = Set<String>()
+
+        for pid in pids.sorted() {
+            guard let fact = facts[pid] else { continue }
+            let resolvedTarget = SessionLogic.resolveCodexTarget(table: procTable, pid: pid)
+            let surface = resolvedTarget.isDesktopApp ? "codex-app" : "codex"
+            let entrypoint = resolvedTarget.isDesktopApp ? "codex-app" : "cli"
+
+            if !fact.jsonlPaths.isEmpty {
+                for path in fact.jsonlPaths {
+                    livePaths.insert(path)
+                    guard let entry = readCachedCodexSession(at: path) else { continue }
+                    let sum = entry.summary
+                    let stem = ((path as NSString).lastPathComponent as NSString).deletingPathExtension
+                    let sid = sum.sessionId ?? (stem.isEmpty ? "codex-\(pid)" : stem)
+                    guard seenIds.insert(sid).inserted else { continue }
+
+                    let resolved = sum.resolvedStatus(fileMtime: entry.mtime, now: now)
+                    let cwd = sum.cwd ?? (!fact.cwd.isEmpty ? fact.cwd : homeDir)
+                    let actSec = sum.lastActivityAt ?? entry.mtime
+                    let validMs: Double? = actSec > AITitleReader.minValidEpochSec ? (actSec * 1000.0) : nil
+
+                    if let used = sum.contextUsedTokens {
+                        contextSnaps[sid] = SessionContextSnapshot.make(
+                            model: sum.model ?? "gpt-codex",
+                            usedTokens: used,
+                            cacheHitRatio: sum.cacheHitRatio,
+                            runtimeContextLimit: sum.contextWindowTokens,
+                            lastPlannerTurnAt: actSec > AITitleReader.minValidEpochSec ? Date(timeIntervalSince1970: actSec) : nil,
+                            now: Date(timeIntervalSince1970: now),
+                            isLive: true
+                        )
+                    }
+                    if resolved.status == .busy {
+                        busyForTPS.insert(sid)
+                        if !sum.recentOutputSamples.isEmpty { samplesBySession[sid] = sum.recentOutputSamples }
+                        if let m = sum.model, !m.isEmpty { hintBySession[sid] = m }
+                    }
+                    if let t = sum.title, !t.isEmpty { titles[sid] = t }
+                    if let inst = sum.instruction, !inst.isEmpty { instructions[sid] = inst }
+
+                    built.append(SessionInfo(
+                        pid: pid, sessionId: sid, cwd: cwd, status: resolved.status, waitingFor: resolved.waitingFor,
+                        startedAt: validMs, updatedAt: validMs, statusUpdatedAt: validMs,
+                        kind: "interactive", entrypoint: entrypoint, surface: surface,
+                        waitingToolName: resolved.waitingToolName, source: .codex
+                    ))
+                }
+            } else if (resolvedTarget.isDesktopApp || SessionLogic.devTTY(procTable[pid]?.tty) != nil), !fact.cwd.isEmpty {
+                let sid = "codex-proc-\(pid)"
+                guard seenIds.insert(sid).inserted else { continue }
+                built.append(SessionInfo(
+                    pid: pid, sessionId: sid, cwd: fact.cwd, status: .idle,
+                    kind: "interactive", entrypoint: entrypoint, surface: surface, source: .codex
+                ))
+            }
+        }
+        if !codexSessionCache.isEmpty {
+            codexSessionCache = codexSessionCache.filter { livePaths.contains($0.key) }
+        }
+    }
+
+    private func locateClaudeTranscript(sessionId: String, projectsDir: String) -> String? {
+        guard AGYLocator.isSafeConversationId(sessionId), AppFS.isDir(projectsDir) else { return nil }
+        let fm = FileManager.default
+        let targetName = "\(sessionId).jsonl"
+        let direct = (projectsDir as NSString).appendingPathComponent(targetName)
+        if let st = AppFS.stat(direct), !st.isDir { return direct }
+        guard let subdirs = try? fm.contentsOfDirectory(atPath: projectsDir) else { return nil }
+        var best: (path: String, mtime: Double)?
+        for dir in subdirs where !dir.hasPrefix(".") {
+            let cand = ((projectsDir as NSString).appendingPathComponent(dir) as NSString).appendingPathComponent(targetName)
+            if let st = AppFS.stat(cand), !st.isDir {
+                if best == nil || st.mtime > best!.mtime { best = (cand, st.mtime) }
+            }
+        }
+        return best?.path
+    }
+
+    private func collectClaudeSessions(
+        claudePids: [Int],
+        procTable: [Int: SessionLogic.ProcRow],
+        procStartTimes: [Int: Double],
+        now: Double,
+        built: inout [SessionInfo],
+        titles: inout [String: String],
+        instructions: inout [String: String],
+        contextSnaps: inout [String: SessionContextSnapshot],
+        busyForTPS: inout Set<String>,
+        samplesBySession: inout [String: [OutputTokenSample]],
+        hintBySession: inout [String: String]
+    ) {
+        let envCfg = ProcessInfo.processInfo.environment["CLAUDE_CONFIG_DIR"]
+        let sessionsDir = AGYLocator.claudeSessionsDir(home: homeDir, envConfigDir: envCfg)
+        let projectsDir = AGYLocator.claudeProjectsDir(home: homeDir, envConfigDir: envCfg)
+        let fm = FileManager.default
+
+        var parsed: [SessionInfo] = []
+        var hadRegistryFiles = false
+        if let names = try? fm.contentsOfDirectory(atPath: sessionsDir) {
+            let jsonNames = names.filter { $0.hasSuffix(".json") }
+            hadRegistryFiles = !jsonNames.isEmpty
+            for name in jsonNames {
+                let path = (sessionsDir as NSString).appendingPathComponent(name)
+                guard let data = fm.contents(atPath: path),
+                      let info = SessionLogic.parse(jsonData: data),
+                      SessionLogic.listable(info) else { continue }
+                parsed.append(info)
+            }
+        }
+
+        var liveClaude: [SessionInfo] = []
+        if !parsed.isEmpty {
+            for s in parsed {
+                guard processExists(s.pid) else { continue }
+                if let row = procTable[s.pid], !SessionLogic.isClaudeProcess(comm: row.comm) { continue }
+                if let startEpoch = procStartTimes[s.pid], let recordedMs = s.startedAt {
+                    if startEpoch - (recordedMs / 1000.0) > Self.pidReuseMarginSeconds { continue }
+                }
+                liveClaude.append(SessionInfo(
+                    pid: s.pid, sessionId: s.sessionId, cwd: s.cwd, status: s.status, waitingFor: s.waitingFor,
+                    startedAt: s.startedAt, updatedAt: s.updatedAt, statusUpdatedAt: s.statusUpdatedAt,
+                    version: s.version, kind: s.kind, entrypoint: s.entrypoint ?? "cli",
+                    surface: "claude", title: s.title, isInternal: s.isInternal, parentSessionId: s.parentSessionId,
+                    waitingToolName: s.waitingToolName, hasError: s.hasError, faultReason: s.faultReason,
+                    swarmWorkerCount: s.swarmWorkerCount, source: .claudeCode
+                ))
+            }
+        } else if !hadRegistryFiles {
+            for pid in claudePids.sorted() {
+                let cwd = procCwdNative(pid) ?? ""
+                let startedMs = procStartTimes[pid].map { $0 * 1000.0 }
+                liveClaude.append(SessionInfo(
+                    pid: pid, sessionId: "cc-proc-\(pid)", cwd: cwd, status: .unknown,
+                    startedAt: startedMs, updatedAt: startedMs,
+                    kind: "interactive", entrypoint: "cli", surface: "claude", source: .claudeCode
+                ))
+            }
+        }
+
+        let unique = SessionLogic.dedupBySessionId(liveClaude)
+        var liveClaudeIds = Set<String>()
+
+        for s in unique {
+            liveClaudeIds.insert(s.sessionId)
+            built.append(s)
+            if s.sessionId.hasPrefix("cc-proc-") { continue }
+
+            var path = claudeTranscriptCache[s.sessionId]?.path
+            if path == nil || AppFS.stat(path!) == nil {
+                if let lastMiss = claudeTranscriptGlobMiss[s.sessionId],
+                   now - lastMiss < Self.claudeTranscriptGlobRetry {
+                    continue
+                }
+                path = locateClaudeTranscript(sessionId: s.sessionId, projectsDir: projectsDir)
+                if path == nil {
+                    claudeTranscriptGlobMiss[s.sessionId] = now
+                    continue
+                }
+                claudeTranscriptGlobMiss.removeValue(forKey: s.sessionId)
+            }
+            guard let p = path, let st = AppFS.stat(p), !st.isDir else { continue }
+            let entry: ClaudeTranscriptCacheEntry
+            if let hit = claudeTranscriptCache[s.sessionId], hit.path == p, hit.size == st.size, hit.mtime == st.mtime {
+                entry = hit
+            } else {
+                let sum = AITitleReader.summary(inFileAt: p, needInstruction: true, fileMtime: st.mtime)
+                let cleanTitle = sum.title.flatMap { raw -> String? in
+                    let t = ReplayLogic.sanitizeSessionTitle(raw, homeDir: homeDir)
+                    return t.isEmpty ? nil : t
+                }
+                let cleanInst = sum.instruction.flatMap { raw -> String? in
+                    let t = ReplayLogic.sanitizeSessionTitle(raw, homeDir: homeDir)
+                    return t.isEmpty ? nil : t
+                }
+                entry = ClaudeTranscriptCacheEntry(path: p, size: st.size, mtime: st.mtime, title: cleanTitle, instruction: cleanInst, summary: sum)
+                claudeTranscriptCache[s.sessionId] = entry
+            }
+            if let t = entry.title { titles[s.sessionId] = t }
+            if let i = entry.instruction { instructions[s.sessionId] = i }
+            if let used = entry.summary.latestContextUsedTokens {
+                contextSnaps[s.sessionId] = SessionContextSnapshot.make(
+                    model: entry.summary.latestModel ?? "claude",
+                    usedTokens: used,
+                    cacheHitRatio: entry.summary.latestCacheHitRatio,
+                    lastPlannerTurnAt: entry.summary.lastPlannerTimestamp,
+                    now: Date(timeIntervalSince1970: now),
+                    isLive: true
+                )
+            }
+            if s.status == .busy {
+                busyForTPS.insert(s.sessionId)
+                if !entry.summary.recentOutputSamples.isEmpty {
+                    samplesBySession[s.sessionId] = entry.summary.recentOutputSamples
+                }
+                if let m = entry.summary.latestModel, !m.isEmpty { hintBySession[s.sessionId] = m }
+            }
+        }
+
+        if !claudeTranscriptCache.isEmpty {
+            claudeTranscriptCache = claudeTranscriptCache.filter { liveClaudeIds.contains($0.key) }
+        }
+        if !claudeTranscriptGlobMiss.isEmpty {
+            claudeTranscriptGlobMiss = claudeTranscriptGlobMiss.filter { liveClaudeIds.contains($0.key) }
+        }
     }
 
     private func processExists(_ pid: Int) -> Bool {
@@ -597,21 +998,26 @@ final class SessionMonitor {
             return [:]
         }
         if st.mtime == cachedJSONStamp.mtime && st.size == cachedJSONStamp.size { return cachedJSONRows }
-        guard let data = try? Data(contentsOf: URL(fileURLWithPath: path)),
-              (try? JSONSerialization.jsonObject(with: data) as? [String: Any]) != nil else { return cachedJSONRows }
-        var out: [String: ConvMeta] = [:]
-        for (cid, agy) in SessionLogic.parseConversationMetadataJSON(data) {
-            out[cid] = ConvMeta(
-                id: agy.conversationId, title: agy.title ?? "", preview: TranscriptParse.cleaned(agy.preview) ?? "", stepCount: agy.stepCount,
-                updatedAtMs: agy.effectiveUpdatedAtMs, cwd: agy.primaryWorkspace ?? "", rawStatus: agy.status ?? "",
-                notFullyIdle: agy.notFullyIdle, killed: agy.isKilled, isInternal: SessionLogic.isSubagentOrInternal(agy),
-                parentConversationId: agy.parentConversationId ?? "", appDataDir: agy.appDataDir ?? AGYSurface.cli.rawValue, source: "", dbSurface: AGYSurface.cli.rawValue
-            )
+        return autoreleasepool {
+            guard let data = try? Data(contentsOf: URL(fileURLWithPath: path), options: .alwaysMapped),
+                  !data.isEmpty else { return cachedJSONRows }
+            let parsed = SessionLogic.parseConversationMetadataJSON(data)
+            guard !parsed.isEmpty || data.count <= 64 else { return cachedJSONRows }
+            var out: [String: ConvMeta] = [:]
+            out.reserveCapacity(parsed.count)
+            for (cid, agy) in parsed {
+                out[cid] = ConvMeta(
+                    id: agy.conversationId, title: agy.title ?? "", preview: TranscriptParse.cleaned(agy.preview) ?? "", stepCount: agy.stepCount,
+                    updatedAtMs: agy.effectiveUpdatedAtMs, cwd: agy.primaryWorkspace ?? "", rawStatus: agy.status ?? "",
+                    notFullyIdle: agy.notFullyIdle, killed: agy.isKilled, isInternal: SessionLogic.isSubagentOrInternal(agy),
+                    parentConversationId: agy.parentConversationId ?? "", appDataDir: agy.appDataDir ?? AGYSurface.cli.rawValue, source: "", dbSurface: AGYSurface.cli.rawValue
+                )
+            }
+            cachedJSONStamp = (st.mtime, st.size)
+            cachedJSONRows = out
+            mergedMetaDirty = true
+            return out
         }
-        cachedJSONStamp = (st.mtime, st.size)
-        cachedJSONRows = out
-        mergedMetaDirty = true
-        return out
     }
 
     private func loadSQLiteSummariesCached() -> [String: ConvMeta] {
@@ -666,14 +1072,14 @@ final class SessionMonitor {
 
     // MARK: - Stat-Gated Per-Session Caches
 
-    private func readCachedTranscript(sessionId: String) -> TranscriptCacheEntry? {
+    private func readCachedTranscript(sessionId: String, needInstruction: Bool = true) -> TranscriptCacheEntry? {
         let path = transcriptCache[sessionId]?.path ?? AITitleReader.transcriptPath(sessionId: sessionId, home: homeDir, envDataDir: envDataDir)
         guard let p = path, let st = AppFS.stat(p), !st.isDir else { return nil }
-        if let hit = transcriptCache[sessionId], hit.path == p, hit.size == st.size, hit.mtime == st.mtime { return hit }
+        if let hit = transcriptCache[sessionId], hit.path == p, hit.size == st.size, hit.mtime == st.mtime, (!needInstruction || hit.fetchedInstruction || hit.instruction != nil) { return hit }
         let prev = transcriptCache[sessionId]
-        let fastTail = prev != nil && prev?.path == p && st.size > prev!.size && (st.size - prev!.size) <= 128 * 1024 && prev?.instruction != nil
-        let sum = AITitleReader.summary(inFileAt: p, needInstruction: true, fileMtime: st.mtime, maxWindowBytes: fastTail ? 256 * 1024 : 4 * 1024 * 1024)
-        let entry = TranscriptCacheEntry(path: p, size: st.size, mtime: st.mtime, title: sum.title ?? (fastTail ? prev?.title : nil), instruction: sum.instruction ?? (fastTail ? prev?.instruction : nil), tailSummary: sum)
+        let fastTail = !needInstruction || (prev != nil && prev?.path == p && st.size > prev!.size && (st.size - prev!.size) <= 128 * 1024 && prev?.instruction != nil)
+        let sum = AITitleReader.summary(inFileAt: p, needInstruction: needInstruction, fileMtime: st.mtime, maxWindowBytes: fastTail ? 256 * 1024 : 4 * 1024 * 1024)
+        let entry = TranscriptCacheEntry(path: p, size: st.size, mtime: st.mtime, fetchedInstruction: needInstruction, title: sum.title ?? prev?.title, instruction: sum.instruction ?? prev?.instruction, tailSummary: sum)
         transcriptCache[sessionId] = entry
         return entry
     }
@@ -967,16 +1373,47 @@ final class SessionMonitor {
         let live = Set(sessions.map(\.sessionId))
         var result: [String: SessionTarget] = [:]
         for s in sessions {
-            let surface = s.entrypoint ?? "cli"
+            let surface = s.surface ?? s.entrypoint ?? "cli"
             if surface == "antigravity" || surface == "antigravity-ide" {
                 let isIDE = surface == "antigravity-ide", app = isIDE ? running.ideApp : running.desktopApp
                 let info = terminalAppInfo(bundlePath: app?.bundlePath ?? (isIDE ? "/Applications/Antigravity IDE.app" : "/Applications/Antigravity.app"))
                 result[s.sessionId] = SessionTarget(tty: nil, terminal: .unknown, appName: info.name ?? (isIDE ? "Antigravity IDE" : "Antigravity"), bundleId: info.bundleId, appPid: app?.pid, multiplexed: false, cwd: s.cwd, surface: surface)
+            } else if s.source == .codex {
+                if let hit = targetCache[s.sessionId], hit.pid == s.pid {
+                    result[s.sessionId] = hit.target
+                } else {
+                    let resolved = SessionLogic.resolveCodexTarget(table: procTable, pid: s.pid)
+                    let pt = resolved.procTarget
+                    if resolved.isDesktopApp || surface == "codex-app" {
+                        let fallbackApp = running.codexApp ?? running.chatGPTApp
+                        let bundlePath = pt.appBundlePath ?? fallbackApp?.bundlePath ?? "/Applications/ChatGPT.app"
+                        let info = terminalAppInfo(bundlePath: bundlePath)
+                        let target = SessionTarget(
+                            tty: nil, terminal: .unknown,
+                            appName: info.name ?? "ChatGPT", bundleId: info.bundleId,
+                            appPid: pt.appPid ?? fallbackApp?.pid, multiplexed: false,
+                            cwd: s.cwd, surface: "codex-app"
+                        )
+                        result[s.sessionId] = target
+                        if pt.pidPresent { targetCache[s.sessionId] = (s.pid, target) }
+                    } else {
+                        let info = pt.appBundlePath.map(terminalAppInfo)
+                        let target = SessionTarget(
+                            tty: pt.tty, terminal: pt.terminal,
+                            appName: info?.name, bundleId: info?.bundleId,
+                            appPid: pt.appPid, multiplexed: pt.multiplexed,
+                            cwd: s.cwd, surface: "codex"
+                        )
+                        result[s.sessionId] = target
+                        if pt.pidPresent { targetCache[s.sessionId] = (s.pid, target) }
+                    }
+                }
             } else if let hit = targetCache[s.sessionId], hit.pid == s.pid {
                 result[s.sessionId] = hit.target
             } else {
                 let pt = SessionLogic.resolveTarget(table: procTable, pid: s.pid), info = pt.appBundlePath.map(terminalAppInfo)
-                let target = SessionTarget(tty: pt.tty, terminal: pt.terminal, appName: info?.name, bundleId: info?.bundleId, appPid: pt.appPid, multiplexed: pt.multiplexed, cwd: s.cwd, surface: "antigravity-cli")
+                let resolvedSurface = (s.source == .claudeCode) ? "claude" : "antigravity-cli"
+                let target = SessionTarget(tty: pt.tty, terminal: pt.terminal, appName: info?.name, bundleId: info?.bundleId, appPid: pt.appPid, multiplexed: pt.multiplexed, cwd: s.cwd, surface: resolvedSurface)
                 result[s.sessionId] = target
                 if pt.pidPresent { targetCache[s.sessionId] = (s.pid, target) }
             }

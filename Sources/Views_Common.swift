@@ -19,8 +19,15 @@ func monoText(_ string: String, _ size: CGFloat, weight: Font.Weight = .regular,
 }
 
 extension ModelUsage {
-    var modelClass: ModelClass { ModelClass(rawValue: id.lowercased()) ?? ModelClass.classify(id) }
-    var shortCode: String { modelClass.shortCode }
+    var externalBucket: ExternalModelBucket? { ExternalModelBucket(rawValue: id.lowercased()) }
+    var modelClass: ModelClass {
+        if let bucket = externalBucket { return bucket.fallbackModelClass }
+        return ModelClass(rawValue: id.lowercased()) ?? ModelClass.classify(id)
+    }
+    var shortCode: String {
+        if let bucket = externalBucket { return bucket.shortCode }
+        return modelClass.shortCode
+    }
 }
 
 func formatPlanTierBadge(_ raw: String?) -> String? {
@@ -1164,6 +1171,30 @@ struct DiamondTagBadge: View {
         }
         .padding(.horizontal, 5).padding(.vertical, 1.5).background(color.opacity(theme.isDark ? 0.11 : 0.08))
         .overlay(Rectangle().strokeBorder(color.opacity(0.52), lineWidth: 0.75))
+    }
+}
+
+struct AgentSourceMicroBadge: View {
+    let source: AgentSource
+    var fontSize: CGFloat = 7.5
+    @Environment(\.agyTheme) private var theme
+
+    private var badgeColor: Color {
+        switch source {
+        case .antigravity: return theme.accent
+        case .codex:       return theme.isMultiColorSpectrum ? theme.accentQuaternary : theme.signalGreen
+        case .claudeCode:  return theme.isMultiColorSpectrum ? theme.accentSecondary : theme.signalAmber
+        }
+    }
+
+    var body: some View {
+        let tint = badgeColor
+        monoText(source.badgeCode, fontSize, weight: .semibold, color: tint, tracking: 0.4)
+            .padding(.horizontal, 3.5)
+            .padding(.vertical, 1)
+            .background(tint.opacity(theme.isDark ? 0.14 : 0.09))
+            .overlay(Rectangle().strokeBorder(tint.opacity(0.52), lineWidth: 0.65))
+            .fixedSize()
     }
 }
 

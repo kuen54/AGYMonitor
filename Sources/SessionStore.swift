@@ -73,6 +73,16 @@ final class SessionStore: ObservableObject {
     }
 
     func startMonitoring() { monitor.start() }
+    func setEnabledSources(_ sources: Set<AgentSource>) {
+        var normalized = sources
+        normalized.insert(.antigravity)
+        monitor.setEnabledSources(normalized)
+        replayService.setEnabledSources(normalized)
+        dispatchReplay(.pruneDisabledSources(normalized, loadFallbackTimeline: deckMode == .blackBox))
+        if deckMode == .blackBox && replayState.indexPhase == .idle {
+            openBlackBox(force: true)
+        }
+    }
     func markSeen(_ sessionId: String) { monitor.markSeen(sessionId: sessionId) }
     func trimIdleMemory() { monitor.trimIdleCaches() }
 
@@ -95,15 +105,31 @@ final class SessionStore: ObservableObject {
         if !id.isEmpty { dispatchReplay(.selectMission(id: id, force: force)) }
     }
 
+    private func expandedLiveSessionIds() -> Set<String> {
+        var ids = Set<String>()
+        ids.reserveCapacity(sessions.count * 2)
+        for s in sessions {
+            ids.insert(s.sessionId)
+            switch s.source {
+            case .codex:       ids.insert("cdx:\(s.sessionId)")
+            case .claudeCode:  ids.insert("cc:\(s.sessionId)")
+            case .antigravity: break
+            }
+        }
+        return ids
+    }
+
     func queryTopSessions(
         filter: SessionDrillDownFilter,
+        sources: Set<AgentSource> = [.antigravity],
         limit: Int = CostDrillDownMachine.maxSessions,
         isCurrent: (@Sendable () -> Bool)? = nil,
         completion: @escaping ([SessionSummaryDigest]) -> Void
     ) {
         replayService.queryTopSessionsAsync(
             filter: filter,
-            liveSessionIds: Set(sessions.map(\.sessionId)),
+            sources: sources,
+            liveSessionIds: expandedLiveSessionIds(),
             limit: limit,
             isCurrent: isCurrent,
             completion: completion
@@ -118,7 +144,7 @@ final class SessionStore: ObservableObject {
             case .scanIndex(let gen):
                 let ensuredId = replayState.pendingPreferredMissionId ?? replayState.selectedMissionId
                 replayService.listRecentMissionsAsync(
-                    liveSessionIds: Set(sessions.map(\.sessionId)),
+                    liveSessionIds: expandedLiveSessionIds(),
                     ensuringMissionId: ensuredId
                 ) { [weak self] m in
                     self?.dispatchReplay(.indexLoaded(generation: gen, missions: m, now: Date()))
@@ -136,7 +162,7 @@ final class SessionStore: ObservableObject {
         markSeen(session.sessionId)
         let target = targets[session.sessionId] ?? SessionTarget(
             tty: nil, terminal: .unknown, appName: nil, bundleId: nil,
-            appPid: nil, multiplexed: false, cwd: session.cwd, surface: session.entrypoint
+            appPid: nil, multiplexed: false, cwd: session.cwd, surface: session.surface ?? session.entrypoint
         )
         jumper.jump(session: session, target: target, knownTitle: titles[session.sessionId]) { [weak self] outcome in
             switch outcome {

@@ -167,13 +167,24 @@ def _is_native_scanner_stub_source() -> bool:
 def _compile_native_cli_binary() -> Path:
     """Compile (or reuse SHA-256 cached) `-O` native CLI harness binary."""
     sources_dir = REPO_ROOT / "Sources"
-    core_files = sorted(sources_dir.glob("Core_*.swift"))
+    scanner_core_names = (
+        "Core_AGYLocator.swift",
+        "Core_DateLogic.swift",
+        "Core_ModelClass.swift",
+        "Core_Models.swift",
+        "Core_NativeScanner.swift",
+        "Core_Replay.swift",
+        "Core_TimeLogic.swift",
+        "Core_UsageParser.swift",
+    )
+    core_files = [sources_dir / name for name in scanner_core_names]
     swift_inputs = [NATIVE_SCANNER_SWIFT, *core_files]
 
     swiftc_ver = subprocess.check_output(
         ["swiftc", "--version"], text=True, stderr=subprocess.STDOUT
     ).strip()
     h = hashlib.sha256()
+    h.update(b"dead_strip_v1\0")
     h.update(swiftc_ver.encode("utf-8"))
     h.update(DRIVER_SWIFT.encode("utf-8"))
     for p in swift_inputs:
@@ -206,6 +217,8 @@ def _compile_native_cli_binary() -> Path:
             "-num-threads",
             str(max(2, os.cpu_count() or 4)),
             "-lsqlite3",
+            "-Xlinker",
+            "-dead_strip",
             "-o",
             str(tmp_bin),
             str(main_swift),
@@ -213,6 +226,8 @@ def _compile_native_cli_binary() -> Path:
         ]
         try:
             subprocess.run(cmd, check=True, env=env, capture_output=True, text=True)
+            subprocess.run(["strip", "-x", str(tmp_bin)], check=False, capture_output=True)
+            subprocess.run(["codesign", "--force", "--sign", "-", str(tmp_bin)], check=False, capture_output=True)
             os.replace(tmp_bin, bin_path)
         except subprocess.CalledProcessError as exc:
             tmp_bin.unlink(missing_ok=True)
@@ -626,7 +641,7 @@ class TestNativeOracleParity(unittest.TestCase):
                 ],
                 tz="UTC",
             )
-            self.assertEqual(out["script_version"], "3.0.0")
+            self.assertEqual(out["script_version"], "3.1.0")
             self.assertEqual(out["totals_by_model"]["carbon"]["input_tokens"], 1000)
 
     # ------------------------------------------------------------------

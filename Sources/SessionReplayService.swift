@@ -14,6 +14,8 @@ final class SessionReplayService {
 
     private let homeDir: String, envDataDir: String?
     private let queue = DispatchQueue(label: "com.kuen54.AGYMonitor.replay", qos: .userInitiated)
+    private let sourcesLock = NSLock()
+    private var _enabledSources: Set<AgentSource> = [.antigravity]
     private var timelineCache = BoundedLRUState<String, ReplayTimeline>(maxEntries: timelineCacheCapacity)
     private var usageCache = BoundedLRUState<String, CachedConversationUsage>(maxEntries: usageCacheCapacity)
     private var unindexedChildrenCache = BoundedLRUState<String, (mtime: Double, childIds: [String])>(maxEntries: usageCacheCapacity)
@@ -23,6 +25,36 @@ final class SessionReplayService {
     init(homeDir: String = NSHomeDirectory(), envDataDir: String? = ProcessInfo.processInfo.environment["ANTIGRAVITY_DATA_DIR"]) {
         self.homeDir = homeDir
         self.envDataDir = envDataDir
+    }
+
+    func setEnabledSources(_ sources: Set<AgentSource>) {
+        var normalized = sources
+        normalized.insert(.antigravity)
+        let changed = sourcesLock.withLock { () -> Bool in
+            guard _enabledSources != normalized else { return false }
+            _enabledSources = normalized
+            return true
+        }
+        if changed {
+            queue.async { [weak self] in
+                self?.drillDownResultCache.removeAll()
+            }
+        }
+    }
+
+    private func currentEnabledSources() -> Set<AgentSource> {
+        sourcesLock.withLock { _enabledSources }
+    }
+
+    private static func isExternalMissionId(_ id: String) -> Bool {
+        (id.hasPrefix("cdx:") && id.count > 4) || (id.hasPrefix("cc:") && id.count > 3)
+    }
+
+    private static func isSafeMissionId(_ id: String) -> Bool {
+        guard AGYLocator.isSafeConversationId(id) else { return false }
+        if id.hasPrefix("cdx:") { return AGYLocator.isSafeConversationId(String(id.dropFirst(4))) }
+        if id.hasPrefix("cc:") { return AGYLocator.isSafeConversationId(String(id.dropFirst(3))) }
+        return true
     }
 
     func listRecentMissionsAsync(
@@ -40,6 +72,7 @@ final class SessionReplayService {
 
     func queryTopSessionsAsync(
         filter: SessionDrillDownFilter,
+        sources: Set<AgentSource>? = nil,
         liveSessionIds: Set<String> = [],
         limit: Int = 5,
         isCurrent: (@Sendable () -> Bool)? = nil,
@@ -50,21 +83,33 @@ final class SessionReplayService {
             DispatchQueue.main.async { completion([]) }
             return
         }
+        let targetSources = sources ?? currentEnabledSources()
         queue.async { [weak self] in
             let alive = isCurrent?() ?? true
-            let result = alive ? (self?.queryTopSessions(filter: filter, liveSessionIds: liveSessionIds, limit: cap, isCurrent: isCurrent) ?? []) : []
+            let result = alive ? (self?.queryTopSessions(filter: filter, sources: targetSources, liveSessionIds: liveSessionIds, limit: cap, isCurrent: isCurrent) ?? []) : []
             DispatchQueue.main.async { completion((isCurrent?() ?? true) ? result : []) }
         }
     }
 
     func loadTimelineAsync(missionId: String, isCurrent: (@Sendable () -> Bool)? = nil, completion: @escaping (ReplayTimeline?) -> Void) {
-        guard AGYLocator.isSafeConversationId(missionId), isCurrent?() ?? true else {
+        guard Self.isSafeMissionId(missionId), isCurrent?() ?? true else {
             DispatchQueue.main.async { completion(nil) }
             return
         }
         queue.async { [weak self] in
-            let tl = (isCurrent?() ?? true) ? self?.buildAndCacheTimeline(missionId: missionId, isCurrent: isCurrent) : nil
-            DispatchQueue.main.async { completion(tl) }
+            guard let self = self, isCurrent?() ?? true else {
+                DispatchQueue.main.async { completion(nil) }
+                return
+            }
+            let tl: ReplayTimeline?
+            if let (extSrc, _) = ExternalParsersLogic.parseNamespacedMissionId(missionId) {
+                tl = self.currentEnabledSources().contains(extSrc)
+                    ? ExternalUsageScanner.shared.loadTimeline(missionId: missionId)
+                    : nil
+            } else {
+                tl = self.buildAndCacheTimeline(missionId: missionId, isCurrent: isCurrent)
+            }
+            DispatchQueue.main.async { completion((isCurrent?() ?? true) ? tl : nil) }
         }
     }
 
@@ -343,8 +388,10 @@ final class SessionReplayService {
             }
         }
 
-        if let rawEnsure = ensuringMissionId?.trimmingCharacters(in: .whitespacesAndNewlines),
+        let ensureTrimmed = ensuringMissionId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let rawEnsure = ensureTrimmed,
            !rawEnsure.isEmpty,
+           !Self.isExternalMissionId(rawEnsure),
            AGYLocator.isSafeConversationId(rawEnsure),
            !missions.contains(where: { $0.id == rawEnsure }) {
             let targetRec = records[rawEnsure] ?? ConversationRecord(id: rawEnsure)
@@ -352,6 +399,51 @@ final class SessionReplayService {
             if let ensured = buildMissionSummary(for: targetRec, records: records, childrenByParent: childrenByParent, battleGroups: battleGroups, liveSessionIds: liveSessionIds, claimed: &noClaim) {
                 missions.append(ensured)
             }
+        }
+
+        let externalSources = currentEnabledSources().subtracting([.antigravity])
+        if !externalSources.isEmpty {
+            let externalMissions = ExternalUsageScanner.shared.listRecentMissions(
+                sources: externalSources,
+                liveSessionIds: liveSessionIds,
+                limit: limit
+            )
+            if !externalMissions.isEmpty {
+                var byId: [String: ReplayMissionSummary] = [:]
+                byId.reserveCapacity(missions.count + externalMissions.count)
+                for m in missions { byId[m.id] = m }
+                for m in externalMissions where byId[m.id] == nil { byId[m.id] = m }
+                var combined = Array(byId.values).sorted { a, b in
+                    a.lastActiveAt != b.lastActiveAt ? a.lastActiveAt > b.lastActiveAt : a.id < b.id
+                }
+                if combined.count > limit {
+                    var trimmed = Array(combined.prefix(limit))
+                    if let rawEnsure = ensureTrimmed, !rawEnsure.isEmpty,
+                       !trimmed.contains(where: { $0.id == rawEnsure }),
+                       let found = byId[rawEnsure] {
+                        trimmed.append(found)
+                    }
+                    combined = trimmed
+                }
+                missions = combined
+            }
+        }
+
+        if let rawEnsure = ensureTrimmed, !rawEnsure.isEmpty,
+           let (ensureSrc, _) = ExternalParsersLogic.parseNamespacedMissionId(rawEnsure),
+           currentEnabledSources().contains(ensureSrc),
+           Self.isSafeMissionId(rawEnsure),
+           !missions.contains(where: { $0.id == rawEnsure }),
+           let tl = ExternalUsageScanner.shared.loadTimeline(missionId: rawEnsure) {
+            let steps = tl.tracks.reduce(0) { $0 + $1.totalStepCount }
+            let nowEpoch = Date().timeIntervalSince1970
+            missions.append(ReplayMissionSummary(
+                id: tl.id, title: tl.title, workspaceLabel: tl.workspaceLabel,
+                topology: tl.topology, startedAt: nowEpoch - tl.totalDurationSec,
+                lastActiveAt: nowEpoch, durationSec: tl.totalDurationSec,
+                trackCount: max(1, tl.tracks.count), stepCount: max(1, steps),
+                isLive: liveSessionIds.contains(rawEnsure), source: tl.source
+            ))
         }
         return missions
     }
@@ -552,6 +644,47 @@ final class SessionReplayService {
     }
 
     private func queryTopSessions(
+        filter: SessionDrillDownFilter,
+        sources: Set<AgentSource>,
+        liveSessionIds: Set<String>,
+        limit: Int,
+        isCurrent: (@Sendable () -> Bool)?
+    ) -> [SessionSummaryDigest] {
+        let alive = { isCurrent?() ?? true }
+        guard alive() else { return [] }
+
+        let wantAGY = sources.contains(.antigravity)
+        let externalSources = sources.subtracting([.antigravity]).intersection(currentEnabledSources())
+
+        let agyResults: [SessionSummaryDigest] = wantAGY
+            ? queryTopSessionsAGY(filter: filter, liveSessionIds: liveSessionIds, limit: limit, isCurrent: isCurrent)
+            : []
+        guard alive() else { return [] }
+
+        let extResults: [SessionSummaryDigest] = !externalSources.isEmpty
+            ? ExternalUsageScanner.shared.queryTopSessions(
+                sources: externalSources,
+                filter: filter,
+                liveSessionIds: liveSessionIds,
+                limit: limit
+            )
+            : []
+        guard alive() else { return [] }
+
+        if extResults.isEmpty { return agyResults }
+        if agyResults.isEmpty { return Array(extResults.prefix(limit)) }
+
+        var combined = agyResults + extResults
+        combined.sort { a, b in
+            if a.costUSD != b.costUSD { return a.costUSD > b.costUSD }
+            if a.totalTokens != b.totalTokens { return a.totalTokens > b.totalTokens }
+            if a.startedAt != b.startedAt { return a.startedAt > b.startedAt }
+            return a.id < b.id
+        }
+        return Array(combined.prefix(limit))
+    }
+
+    private func queryTopSessionsAGY(
         filter: SessionDrillDownFilter,
         liveSessionIds: Set<String>,
         limit: Int,

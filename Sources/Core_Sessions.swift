@@ -22,13 +22,14 @@ public struct SessionInfo: Codable, Equatable, Identifiable, Sendable {
     public let hasError: Bool
     public let faultReason: String?
     public let swarmWorkerCount: Int
+    public let source: AgentSource
     public var id: String { sessionId }
     public var shortId: String { String(sessionId.prefix(8)) }
     public var waitReason: SessionWaitReason? {
         guard status == .waiting else { return nil }
         if let tool = waitingToolName, !tool.isEmpty {
             let low = tool.lowercased()
-            if low == "ask_question" || low == "ask_user" || low == "ask_followup_question" { return .needsInput }
+            if low == "ask_question" || low == "ask_user" || low == "ask_followup_question" || low == "request_user_input" { return .needsInput }
             return .needsConfirmation
         }
         switch waitingFor {
@@ -40,14 +41,15 @@ public struct SessionInfo: Codable, Equatable, Identifiable, Sendable {
     enum CodingKeys: String, CodingKey {
         case pid, sessionId, cwd, status, waitingFor, startedAt, updatedAt, statusUpdatedAt
         case version, kind, entrypoint, surface, title, isInternal, parentSessionId
-        case waitingToolName, hasError, faultReason, swarmWorkerCount
+        case waitingToolName, hasError, faultReason, swarmWorkerCount, source
     }
     public init(
         pid: Int, sessionId: String, cwd: String, status: SessionStatus, waitingFor: String? = nil,
         startedAt: Double? = nil, updatedAt: Double? = nil, statusUpdatedAt: Double? = nil,
         version: String? = nil, kind: String? = nil, entrypoint: String? = nil,
         surface: String? = nil, title: String? = nil, isInternal: Bool = false, parentSessionId: String? = nil,
-        waitingToolName: String? = nil, hasError: Bool = false, faultReason: String? = nil, swarmWorkerCount: Int = 0
+        waitingToolName: String? = nil, hasError: Bool = false, faultReason: String? = nil, swarmWorkerCount: Int = 0,
+        source: AgentSource = .antigravity
     ) {
         (self.pid, self.sessionId, self.cwd, self.status, self.waitingFor) = (pid, sessionId, cwd, status, waitingFor)
         (self.startedAt, self.updatedAt, self.statusUpdatedAt, self.version, self.kind) = (startedAt, updatedAt, statusUpdatedAt, version, kind)
@@ -55,6 +57,7 @@ public struct SessionInfo: Codable, Equatable, Identifiable, Sendable {
         let wt = waitingToolName.flatMap(CoreKit.nonEmpty)
         let fr = faultReason.flatMap(CoreKit.nonEmpty)
         (self.waitingToolName, self.hasError, self.faultReason, self.swarmWorkerCount) = (wt, hasError, fr, max(0, swarmWorkerCount))
+        self.source = source
     }
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -72,6 +75,7 @@ public struct SessionInfo: Codable, Equatable, Identifiable, Sendable {
         self.hasError = opt(.hasError) ?? false
         self.faultReason = (opt(.faultReason) as String?).flatMap(CoreKit.nonEmpty)
         self.swarmWorkerCount = max(0, opt(.swarmWorkerCount) ?? 0)
+        self.source = opt(.source) ?? .antigravity
     }
 }
 
@@ -239,6 +243,39 @@ public enum SessionLogic {
         let low = trimmed.lowercased()
         return low.contains("/antigravity.app/") || low.contains("/antigravity ide.app/")
     }
+    public static func isCodexProcess(comm: String) -> Bool {
+        let trimmed = CoreKit.trim(comm)
+        guard !trimmed.isEmpty else { return false }
+        let low = trimmed.lowercased()
+        if low.hasSuffix("/codex.app/contents/macos/codex") { return false }
+        let base = (trimmed as NSString).lastPathComponent.lowercased()
+        if base == "codex" || base == "codex-cli" { return true }
+        if base.hasPrefix("codex-") && (base.contains("darwin") || base.contains("apple") || base.contains("aarch64") || base.contains("x86_64")) {
+            return true
+        }
+        return low.contains("/codexcli.app/contents/macos/codex")
+    }
+    public static func isClaudeProcess(comm: String) -> Bool {
+        let trimmed = CoreKit.trim(comm)
+        guard !trimmed.isEmpty else { return false }
+        let low = trimmed.lowercased()
+        if low.contains("/claude.app/") { return false }
+        let base = (trimmed as NSString).lastPathComponent.lowercased()
+        if base == "claude" || base == "claude-code" { return true }
+        return low.contains("/claude/versions/") || low.contains("/claude-code/")
+    }
+    public static func isCodexDesktopApp(pathOrBundleId: String) -> Bool {
+        let low = CoreKit.trim(pathOrBundleId).lowercased()
+        return low.contains("chatgpt.app") || low.contains("codex.app")
+            || low.hasPrefix("com.openai.chat") || low.hasPrefix("com.openai.codex")
+    }
+    public static func isCodexSessionJSONLPath(_ path: String, codexSessionsDir: String) -> Bool {
+        let normPath = (CoreKit.trim(path) as NSString).standardizingPath
+        let normDir = (CoreKit.trim(codexSessionsDir) as NSString).standardizingPath
+        guard normPath.hasSuffix(".jsonl"), !normDir.isEmpty else { return false }
+        let prefix = normDir.hasSuffix("/") ? normDir : (normDir + "/")
+        return normPath.hasPrefix(prefix)
+    }
     public static func isAntigravityDesktopApp(pathOrBundleId: String) -> Bool {
         let low = pathOrBundleId.lowercased()
         return ["antigravity.app", "antigravity ide.app", "google.antigravity", "antigravity-ide"].contains(where: low.contains)
@@ -335,7 +372,16 @@ public enum SessionLogic {
     }
 
     public static func parseWorkspaceURIsJSON(_ jsonString: String?) -> [String] {
-        guard let s = CoreKit.nonEmpty(jsonString), let data = s.data(using: .utf8),
+        guard let s = CoreKit.nonEmpty(jsonString) else { return [] }
+        if s == "[]" { return [] }
+        // Zero-ObjC fast path for standard single-element `["file:///..."]` without escapes
+        if s.hasPrefix("[\""), s.hasSuffix("\"]"), s.count >= 4 {
+            let inner = s.dropFirst(2).dropLast(2)
+            if !inner.contains("\"") && !inner.contains("\\") {
+                return workspacePath(fromURI: String(inner)).map { [$0] } ?? []
+            }
+        }
+        guard let data = s.data(using: .utf8),
               let arr = try? JSONSerialization.jsonObject(with: data) as? [String] else { return [] }
         return arr.compactMap(workspacePath(fromURI:))
     }
@@ -645,6 +691,355 @@ public enum SessionLogic {
             cursor = row.ppid
         }
         return ProcTarget(tty: own?.tty, terminal: terminal, appBundlePath: appBundle, appPid: appPid, multiplexed: multiplexed, pidPresent: own != nil)
+    }
+
+    public static func resolveCodexTarget(table: [Int: ProcRow], pid: Int) -> (procTarget: ProcTarget, isDesktopApp: Bool) {
+        let pt = resolveTarget(table: table, pid: pid)
+        if let bundle = pt.appBundlePath, isCodexDesktopApp(pathOrBundleId: bundle) {
+            return (ProcTarget(tty: nil, terminal: .unknown, appBundlePath: bundle, appPid: pt.appPid, multiplexed: false, pidPresent: pt.pidPresent), true)
+        }
+        if pt.terminal == .unknown, let own = table[pid],
+           let ownBundle = appBundlePath(fromExecPath: own.comm),
+           isCodexDesktopApp(pathOrBundleId: ownBundle) {
+            var guiPid: Int?
+            var cursor = own.ppid
+            for _ in 0..<12 {
+                guard let row = table[cursor] else { break }
+                if !row.comm.contains(".app/Contents/Frameworks/"),
+                   let b = appBundlePath(fromExecPath: row.comm),
+                   b.caseInsensitiveCompare(ownBundle) == .orderedSame {
+                    guiPid = cursor
+                    break
+                }
+                if row.ppid <= 1 { break }
+                cursor = row.ppid
+            }
+            return (ProcTarget(tty: nil, terminal: .unknown, appBundlePath: ownBundle, appPid: guiPid, multiplexed: false, pidPresent: true), true)
+        }
+        return (pt, false)
+    }
+
+    // MARK: - Pure Codex Live Session Head/Tail Parser
+
+    public struct CodexLiveSessionSummary: Equatable, Sendable {
+        public let sessionId: String?
+        public let cwd: String?
+        public let model: String?
+        public let rawStatus: SessionStatus
+        public let waitingFor: String?
+        public let waitingToolName: String?
+        public let title: String?
+        public let instruction: String?
+        public let contextUsedTokens: Int?
+        public let contextWindowTokens: Int?
+        public let cacheHitRatio: Double?
+        public let lastActivityAt: Double?
+        public let recentOutputSamples: [OutputTokenSample]
+
+        public init(
+            sessionId: String? = nil, cwd: String? = nil, model: String? = nil,
+            rawStatus: SessionStatus = .idle, waitingFor: String? = nil, waitingToolName: String? = nil,
+            title: String? = nil, instruction: String? = nil,
+            contextUsedTokens: Int? = nil, contextWindowTokens: Int? = nil, cacheHitRatio: Double? = nil,
+            lastActivityAt: Double? = nil, recentOutputSamples: [OutputTokenSample] = []
+        ) {
+            self.sessionId = CoreKit.nonEmpty(sessionId)
+            self.cwd = CoreKit.nonEmpty(cwd)
+            self.model = CoreKit.nonEmpty(model)
+            self.rawStatus = rawStatus
+            self.waitingFor = CoreKit.nonEmpty(waitingFor)
+            self.waitingToolName = CoreKit.nonEmpty(waitingToolName)
+            self.title = CoreKit.nonEmpty(title)
+            self.instruction = CoreKit.nonEmpty(instruction)
+            self.contextUsedTokens = contextUsedTokens.flatMap { $0 > 0 ? $0 : nil }
+            self.contextWindowTokens = contextWindowTokens.flatMap { $0 > 0 ? $0 : nil }
+            self.cacheHitRatio = cacheHitRatio.flatMap { $0.isFinite ? CoreKit.clamp01($0) : nil }
+            self.lastActivityAt = lastActivityAt.flatMap { ($0.isFinite && $0 > 0) ? $0 : nil }
+            self.recentOutputSamples = recentOutputSamples
+        }
+
+        public func resolvedStatus(
+            fileMtime: Double?,
+            now: Double,
+            busyRecencySeconds: Double = 180.0,
+            waitingRecencySeconds: Double = 3600.0
+        ) -> (status: SessionStatus, waitingFor: String?, waitingToolName: String?) {
+            let bestTs: Double? = [fileMtime, lastActivityAt].compactMap { t -> Double? in
+                guard let t, t.isFinite, t > SessionLogic.validEpochFloor else { return nil }
+                return t
+            }.max()
+            let age = bestTs.map { now - $0 }
+            switch rawStatus {
+            case .waiting:
+                if let age, age > waitingRecencySeconds { return (.idle, nil, nil) }
+                return (.waiting, waitingFor ?? "input needed", waitingToolName)
+            case .busy:
+                let fresh = age.map { $0 >= -5.0 && $0 < busyRecencySeconds } ?? true
+                return fresh ? (.busy, nil, nil) : (.idle, nil, nil)
+            case .idle, .shell, .unknown:
+                return (.idle, nil, nil)
+            }
+        }
+    }
+
+    private static let codexPromptJunkPrefixes = [
+        "<environment_context", "<instructions", "<permissions", "<collaboration_mode",
+        "<user_instructions", "# agents.md", "<turn_aborted", "<system_message",
+        "<app-context", "<skill>",
+    ]
+
+    private static func isCodexBoilerplatePrompt(_ trimmed: String) -> Bool {
+        if TranscriptParse.isJunk(trimmed) { return true }
+        let low = trimmed.lowercased()
+        return codexPromptJunkPrefixes.contains(where: low.hasPrefix)
+    }
+
+    private static func extractCodexUserText(fromPayload payload: [String: Any]) -> String? {
+        if let msg = CoreKit.nonEmptyStr(payload, "message", "text") {
+            let trimmed = CoreKit.trim(msg)
+            return (!trimmed.isEmpty && !isCodexBoilerplatePrompt(trimmed)) ? trimmed : nil
+        }
+        if let s = payload["content"] as? String {
+            let trimmed = CoreKit.trim(s)
+            return (!trimmed.isEmpty && !isCodexBoilerplatePrompt(trimmed)) ? trimmed : nil
+        }
+        if let parts = payload["content"] as? [[String: Any]] {
+            for part in parts {
+                let pType = CoreKit.str(part, "type")?.lowercased() ?? ""
+                guard pType.isEmpty || pType == "input_text" || pType == "text" else { continue }
+                guard let raw = CoreKit.nonEmptyStr(part, "text") else { continue }
+                if !isCodexBoilerplatePrompt(raw) { return raw }
+            }
+        }
+        return nil
+    }
+
+    private static func forEachJSONLineData(_ data: Data, _ body: ([String: Any]) -> Void) {
+        guard !data.isEmpty else { return }
+        data.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
+            let n = raw.count
+            var start = 0
+            while start < n {
+                var end = n
+                if let nl = memchr(base.advanced(by: start), 0x0A, n &- start) {
+                    end = UnsafePointer(nl.assumingMemoryBound(to: UInt8.self)) - base
+                }
+                var s = start, e = end
+                start = end &+ 1
+                while s < e && base[s] <= 0x20 { s &+= 1 }
+                while e > s && base[e &- 1] <= 0x20 { e &-= 1 }
+                guard e &- s >= 2, base[s] == 0x7B, base[e &- 1] == 0x7D else { continue }
+                if let obj = CoreKit.jsonDict(Data(bytes: base.advanced(by: s), count: e &- s)) {
+                    body(obj)
+                }
+            }
+        }
+    }
+
+    public static func parseCodexLiveSession(
+        headData: Data,
+        tailData: Data,
+        fileMtime: Double? = nil,
+        homeDir: String? = nil
+    ) -> CodexLiveSessionSummary {
+        var sessionId: String?
+        var cwd: String?
+        var model: String?
+        var contextWindow: Int?
+        var contextUsed: Int?
+        var cacheHitRatio: Double?
+        var firstPrompt: String?
+        var latestPrompt: String?
+        var rawStatus: SessionStatus = .idle
+        var waitingFor: String?
+        var waitingToolName: String?
+        var lastEventTs: Double?
+
+        func parseEventTimestamp(_ obj: [String: Any]) -> Double? {
+            if let s = CoreKit.nonEmptyStr(obj, "timestamp"), let d = AppDate.parseISO8601(s) {
+                return d.timeIntervalSince1970
+            }
+            if let n = CoreKit.number(obj, "timestamp"), n > validEpochFloor {
+                return n > 10_000_000_000 ? n / 1000.0 : n
+            }
+            return nil
+        }
+
+        // Pass 1: Head scan (session_meta + first clean user prompt)
+        forEachJSONLineData(headData) { obj in
+            let type = CoreKit.str(obj, "type") ?? ""
+            let payload = CoreKit.dict(obj, "payload")
+            if let ts = parseEventTimestamp(obj) {
+                lastEventTs = lastEventTs.map { max($0, ts) } ?? ts
+            }
+            if type == "session_meta", let pl = payload {
+                if sessionId == nil { sessionId = CoreKit.nonEmptyStr(pl, "id", "session_id") }
+                if cwd == nil { cwd = CoreKit.nonEmptyStr(pl, "cwd") }
+                if contextWindow == nil, let cw = CoreKit.number(pl, "context_window"), cw > 0 {
+                    contextWindow = Int(cw.rounded())
+                }
+            } else if type == "turn_context", let pl = payload {
+                if cwd == nil { cwd = CoreKit.nonEmptyStr(pl, "cwd") }
+                if model == nil { model = CoreKit.nonEmptyStr(pl, "model") }
+            } else if firstPrompt == nil {
+                if type == "response_item", let pl = payload,
+                   CoreKit.str(pl, "type") == "message", CoreKit.str(pl, "role") == "user",
+                   let txt = extractCodexUserText(fromPayload: pl) {
+                    firstPrompt = txt
+                } else if type == "event_msg", let pl = payload,
+                          CoreKit.str(pl, "type") == "user_message",
+                          let txt = extractCodexUserText(fromPayload: pl) {
+                    firstPrompt = txt
+                }
+            }
+        }
+
+        // Pass 2: Tail scan (live status, latest model/cwd, context window & output token deltas)
+        var prevTotalOut: Int?
+        var prevTokenTs: Double?
+        var outputSamples: [OutputTokenSample] = []
+
+        forEachJSONLineData(tailData) { obj in
+            let type = CoreKit.str(obj, "type") ?? ""
+            let payload = CoreKit.dict(obj, "payload")
+            let ts = parseEventTimestamp(obj)
+            if let ts { lastEventTs = lastEventTs.map { max($0, ts) } ?? ts }
+
+            switch type {
+            case "session_meta":
+                if let pl = payload {
+                    if sessionId == nil { sessionId = CoreKit.nonEmptyStr(pl, "id", "session_id") }
+                    if cwd == nil { cwd = CoreKit.nonEmptyStr(pl, "cwd") }
+                    if contextWindow == nil, let cw = CoreKit.number(pl, "context_window"), cw > 0 {
+                        contextWindow = Int(cw.rounded())
+                    }
+                }
+            case "turn_context":
+                if let pl = payload {
+                    if let c = CoreKit.nonEmptyStr(pl, "cwd") { cwd = c }
+                    if let m = CoreKit.nonEmptyStr(pl, "model") { model = m }
+                }
+            case "token_usage_record":
+                if let pl = payload, let m = CoreKit.nonEmptyStr(pl, "model") { model = m }
+            case "response_item":
+                guard let pl = payload, let pType = CoreKit.str(pl, "type") else { break }
+                if pType == "function_call" || pType == "custom_tool_call" || pType == "reasoning" {
+                    rawStatus = .busy
+                    waitingFor = nil
+                    waitingToolName = nil
+                } else if pType == "message", CoreKit.str(pl, "role") == "user",
+                          let txt = extractCodexUserText(fromPayload: pl) {
+                    if firstPrompt == nil { firstPrompt = txt }
+                    latestPrompt = txt
+                }
+            case "event_msg":
+                guard let pl = payload, let evType = CoreKit.str(pl, "type") else { break }
+                switch evType {
+                case "task_started":
+                    rawStatus = .busy
+                    waitingFor = nil
+                    waitingToolName = nil
+                case "exec_approval_request":
+                    rawStatus = .waiting
+                    waitingFor = "tool confirmation"
+                    waitingToolName = "exec"
+                case "apply_patch_approval_request":
+                    rawStatus = .waiting
+                    waitingFor = "tool confirmation"
+                    waitingToolName = "apply_patch"
+                case "request_user_input":
+                    rawStatus = .waiting
+                    waitingFor = "input needed"
+                    waitingToolName = "request_user_input"
+                case "task_complete", "turn_aborted":
+                    rawStatus = .idle
+                    waitingFor = nil
+                    waitingToolName = nil
+                case "user_message":
+                    if let txt = extractCodexUserText(fromPayload: pl) {
+                        if firstPrompt == nil { firstPrompt = txt }
+                        latestPrompt = txt
+                    }
+                case "token_count":
+                    if let info = CoreKit.dict(pl, "info") {
+                        if let cw = CoreKit.number(info, "model_context_window"), cw > 0 {
+                            contextWindow = Int(cw.rounded())
+                        }
+                        let lastU = CoreKit.dict(info, "last_token_usage")
+                        let totalU = CoreKit.dict(info, "total_token_usage")
+                        let ctxDict = lastU ?? totalU
+                        if let cd = ctxDict {
+                            let inp = max(0, Int((CoreKit.number(cd, "input_tokens") ?? 0).rounded()))
+                            let out = max(0, Int((CoreKit.number(cd, "output_tokens") ?? 0).rounded()))
+                            let cached = max(0, Int((CoreKit.number(cd, "cached_input_tokens") ?? 0).rounded()))
+                            let tot = max(0, Int((CoreKit.number(cd, "total_tokens") ?? 0).rounded()))
+                            let effectiveUsed = tot > 0 ? tot : (inp + out)
+                            if effectiveUsed > 0 { contextUsed = effectiveUsed }
+                            if inp > 0 { cacheHitRatio = CoreKit.clamp01(Double(cached) / Double(inp)) }
+                        }
+                        if let tu = totalU, let curTotalOutRaw = CoreKit.number(tu, "output_tokens") {
+                            let curTotalOut = max(0, Int(curTotalOutRaw.rounded()))
+                            let lastOut = max(0, Int((CoreKit.number(lastU, "output_tokens") ?? 0).rounded()))
+                            let sampleTs = ts ?? fileMtime
+                            if let prev = prevTotalOut {
+                                let delta = curTotalOut - prev
+                                if delta > 0, let sampleTs, sampleTs > validEpochFloor {
+                                    let dur = prevTokenTs.flatMap { p -> Double? in
+                                        let d = sampleTs - p
+                                        return (d >= 1.0 && d <= 300.0) ? d : nil
+                                    }
+                                    outputSamples.append(OutputTokenSample(
+                                        stepIndex: curTotalOut, timestamp: sampleTs,
+                                        outputTokens: delta, durationSeconds: dur
+                                    ))
+                                    if outputSamples.count > 12 { outputSamples.removeFirst(outputSamples.count - 12) }
+                                }
+                            } else if lastOut > 0, curTotalOut > 0, let sampleTs, sampleTs > validEpochFloor {
+                                outputSamples.append(OutputTokenSample(
+                                    stepIndex: curTotalOut, timestamp: sampleTs,
+                                    outputTokens: lastOut, durationSeconds: nil
+                                ))
+                            }
+                            if prevTotalOut == nil || curTotalOut > prevTotalOut! {
+                                prevTotalOut = curTotalOut
+                                if let sampleTs { prevTokenTs = sampleTs }
+                            }
+                        }
+                    }
+                default:
+                    break
+                }
+            default:
+                break
+            }
+        }
+
+        let safeTitle = firstPrompt.flatMap { raw -> String? in
+            let s = ReplayLogic.sanitizeSessionTitle(raw, homeDir: homeDir)
+            return s.isEmpty ? nil : s
+        }
+        let safeInstruction = (latestPrompt ?? firstPrompt).flatMap { raw -> String? in
+            let s = ReplayLogic.sanitizeSessionTitle(raw, homeDir: homeDir)
+            return s.isEmpty ? nil : s
+        }
+        let effectiveActivity = [lastEventTs, fileMtime].compactMap { $0 }.max()
+
+        return CodexLiveSessionSummary(
+            sessionId: sessionId,
+            cwd: cwd,
+            model: model,
+            rawStatus: rawStatus,
+            waitingFor: waitingFor,
+            waitingToolName: waitingToolName,
+            title: safeTitle,
+            instruction: safeInstruction,
+            contextUsedTokens: contextUsed,
+            contextWindowTokens: contextWindow,
+            cacheHitRatio: cacheHitRatio,
+            lastActivityAt: effectiveActivity,
+            recentOutputSamples: outputSamples
+        )
     }
 
     public enum SessionDotKind: Equatable, Sendable { case busy, waiting, doneUnseen, grey }

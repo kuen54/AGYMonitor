@@ -4,6 +4,210 @@ import AppKit
 // Plan Tab Instrument Visualization (FIG. 05):
 // Dual 270° Swiss Drafting Protractor Gauges + paired 48-line 7D Swiss caliper verniers.
 
+struct PlanVernierItem {
+    let title: String
+    let usedPercent: Int
+    let resetAt: Date?
+    let windowDurationSeconds: TimeInterval
+    let useSecondaryAccent: Bool
+    let projection: QuotaBurnProjection?
+    var remainingPercent: Int { max(0, min(100, 100 - usedPercent)) }
+}
+
+struct PlanWeeklyVernierStrip: View {
+    let items: [PlanVernierItem]
+    var topologyDriver: ActiveTopologyDriver = .idle
+
+    @Environment(\.localizer) private var loc
+    @Environment(\.agyTheme) private var theme
+    @Environment(\.telemetryPanelVisible) private var isPanelVisible
+    @Environment(\.craftHapticsEnabled) private var hapticsEnabled
+    @State private var hoveredIndex: Int?
+
+    var body: some View {
+        let now = Date()
+        let rows: [[(offset: Int, item: PlanVernierItem)]] = stride(from: 0, to: items.count, by: 2).map { start in
+            let end = min(items.count, start + 2)
+            return (start..<end).map { ($0, items[$0]) }
+        }
+        VStack(spacing: 0) {
+            ForEach(Array(rows.enumerated()), id: \.offset) { rowIdx, rowItems in
+                if rowIdx > 0 { HairlineRule(showCrosshairs: false) }
+                DividedRow(items: rowItems, dividerOpacity: 0.85) { _, pair in
+                    let idx = pair.offset
+                    let entry = pair.item
+                    let remaining = entry.remainingPercent
+                    let isWeekly = entry.windowDurationSeconds >= QuotaPaceLogic.sevenDayWindowSeconds
+                    let pace = QuotaPaceLogic.compute(
+                        usedPercent: entry.usedPercent,
+                        resetAt: entry.resetAt,
+                        windowDurationSeconds: entry.windowDurationSeconds,
+                        now: now
+                    )
+                    let familyAccent = quotaFamilyAccent(useSecondaryAccent: entry.useSecondaryAccent, theme: theme)
+                    let alertCol: Color? = remaining >= 30 ? nil : (remaining >= 10 ? theme.signalAmber : theme.signalRed)
+                    let etaBadge = entry.projection.flatMap {
+                        formatQuotaBurnETABadge(projection: $0, driver: topologyDriver, includeDays: isWeekly, includeTopology: topologyDriver.isMultiAgent)
+                    }
+                    let etaAlertCol = entry.projection.map {
+                        quotaBurnAlertColor(projection: $0, remaining: remaining, windowSec: entry.windowDurationSeconds, theme: theme)
+                    }
+                    let helpTip = formatQuotaBurnTooltip(projection: entry.projection, driver: topologyDriver, includeDays: isWeekly)
+
+                    VStack(alignment: .leading, spacing: 5) {
+                        HStack(alignment: .firstTextBaseline, spacing: 4) {
+                            monoText(entry.title, 8, color: theme.inkSecondary, tracking: 0.7).lineLimit(1)
+                            Spacer(minLength: 2)
+                            if let r = entry.resetAt {
+                                monoText(String(format: loc("planResetShortFmt"), formatQuotaResetDuration(r).uppercased()), 7.5, color: theme.inkMuted, tabular: true)
+                            }
+                        }
+                        HStack(alignment: .firstTextBaseline, spacing: 3) {
+                            monoText("\(remaining)%", 17, weight: .light, color: alertCol ?? theme.inkPrimary, tabular: true)
+                            monoText("LEFT", 7.5, color: theme.inkMuted, tracking: 0.8)
+                            Spacer(minLength: 4)
+                            if let eta = etaBadge, let col = etaAlertCol {
+                                monoText("▲ \(eta)", 7.5, weight: .medium, color: col, tabular: true).lineLimit(1).minimumScaleFactor(0.85)
+                            } else if let p = pace {
+                                let s = formatSignedPaceDelta(p.paceDeltaPercent)
+                                monoText(p.isOverPaceWarning ? "▲ \(s)" : s, 8, weight: .medium, color: p.isOverPaceWarning ? theme.signalAmber : theme.inkSecondary, tabular: true)
+                            }
+                        }
+                        DraftingVernierCanvas(
+                            fraction: max(0, min(1, CGFloat(remaining) / 100.0)), litColor: alertCol ?? familyAccent.opacity(0.88),
+                            paceMarkerFraction: pace.map { CGFloat($0.expectedRemainingFraction) },
+                            paceMarkerColor: (pace?.isOverPaceWarning == true) ? theme.signalAmber : familyAccent,
+                            isOverPace: pace?.isOverPaceWarning == true, ticks: 48, barSeed: idx + 1, theme: theme
+                        )
+                        .equatable().frame(height: 18)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 14).padding(.vertical, 9)
+                    .background(hoveredIndex == idx ? theme.surfaceRaised.opacity(theme.isDark ? 0.20 : 0.32) : Color.clear)
+                    .contentShape(Rectangle())
+                    .help(helpTip)
+                    .onHover { inside in
+                        if inside, hoveredIndex != idx {
+                            hoveredIndex = idx
+                            let warn = pace?.isOverPaceWarning == true || entry.projection?.willExhaustBeforeReset == true || remaining < 30
+                            CraftEngine.shared.perform(warn ? .orbitalDeficitWarn : .creditsTick, enabled: hapticsEnabled)
+                        } else if !inside, hoveredIndex == idx { hoveredIndex = nil }
+                    }
+                }
+            }
+        }
+        .onChange(of: isPanelVisible) { if !$0 { hoveredIndex = nil } }
+        .onDisappear { hoveredIndex = nil }
+    }
+}
+
+struct MultiSourceQuotaOverviewCellData: Equatable {
+    let source: AgentSource
+    let remainingPercent: Int?
+    let windowTag: String?
+    let etaText: String?
+    let etaUrgent: Bool
+    let isLoading: Bool
+    let hasError: Bool
+}
+
+struct MultiSourceQuotaOverviewStrip: View {
+    let cells: [MultiSourceQuotaOverviewCellData]
+    let selectedSource: AgentSource
+    let onSelect: (AgentSource) -> Void
+
+    @Environment(\.agyTheme) private var theme
+    @Environment(\.telemetryStaticRender) private var isStaticRender
+    @Environment(\.telemetryReduceMotion) private var reduceMotion
+    @Environment(\.craftHapticsEnabled) private var hapticsEnabled
+    @Namespace private var planOverviewNS
+    @State private var hoveredSource: AgentSource?
+
+    var body: some View {
+        let anim: Animation? = isStaticRender ? nil : (reduceMotion ? TelemetryMotion.reduced : TelemetryMotion.popoverTabIndicator)
+        DividedRow(items: cells, dividerOpacity: 0.80) { _, cell in
+            let selected = (cell.source == selectedSource)
+            let hovered = (cell.source == hoveredSource)
+            let barCol: Color = {
+                guard let rem = cell.remainingPercent else {
+                    return cell.hasError ? theme.signalAmber : theme.hairlineStrong
+                }
+                return rem >= 30 ? theme.accent : (rem >= 10 ? theme.signalAmber : theme.signalRed)
+            }()
+            let etaCol = cell.etaUrgent ? theme.signalRed : theme.signalAmber
+
+            VStack(alignment: .leading, spacing: 3.5) {
+                HStack(spacing: 4) {
+                    if selected {
+                        Rectangle().fill(theme.accent).frame(width: 4, height: 4)
+                    } else {
+                        Circle().fill(cell.remainingPercent != nil ? barCol.opacity(0.75) : theme.inkMuted.opacity(0.45))
+                            .frame(width: 3.5, height: 3.5)
+                    }
+                    monoText(cell.source.shortLabel, 8.2, weight: selected ? .semibold : .medium,
+                             color: selected ? theme.inkPrimary : (hovered ? theme.inkPrimary.opacity(0.88) : theme.inkSecondary),
+                             tracking: 0.7).lineLimit(1)
+                    Spacer(minLength: 2)
+                    if let tag = cell.windowTag {
+                        monoText(tag, 7, color: theme.inkMuted, tracking: 0.4).fixedSize()
+                    }
+                }
+                HStack(alignment: .firstTextBaseline, spacing: 4) {
+                    if let rem = cell.remainingPercent {
+                        monoText("\(rem)%", 14, weight: selected ? .medium : .light,
+                                 color: rem < 30 ? barCol : theme.inkPrimary, tabular: true)
+                    } else if cell.isLoading {
+                        monoText("…", 13, weight: .light, color: theme.accent)
+                    } else {
+                        monoText("—", 13, weight: .light, color: theme.inkMuted)
+                    }
+                    Spacer(minLength: 2)
+                    if let eta = cell.etaText {
+                        monoText("▲ \(eta)", 7.2, weight: .semibold, color: etaCol, tabular: true)
+                            .lineLimit(1).minimumScaleFactor(0.8)
+                    }
+                }
+                GeometryReader { geo in
+                    ZStack(alignment: .leading) {
+                        Rectangle().fill(theme.hairline.opacity(theme.isDark ? 0.85 : 0.75))
+                        if let rem = cell.remainingPercent, rem > 0 {
+                            let frac = max(0, min(1, CGFloat(rem) / 100.0))
+                            Rectangle().fill(barCol).frame(width: max(2, geo.size.width * frac))
+                        }
+                    }
+                }
+                .frame(height: 2)
+                .allowsHitTesting(false)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, 11).padding(.top, 7).padding(.bottom, 7)
+            .background(ZStack(alignment: .bottom) {
+                if selected {
+                    Rectangle().fill(theme.surfaceRaised.opacity(theme.isDark ? 0.42 : 0.65))
+                        .matchedGeometryEffect(id: "planSrcPlate", in: planOverviewNS)
+                    Rectangle().fill(theme.accent).frame(height: 1.5)
+                        .matchedGeometryEffect(id: "planSrcRule", in: planOverviewNS)
+                } else if hovered {
+                    Rectangle().fill(theme.surfaceRaised.opacity(0.32))
+                }
+            })
+            .contentShape(Rectangle())
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel("\(cell.source.displayName) \(cell.remainingPercent.map { "\($0)%" } ?? "—")")
+            .accessibilityAddTraits(selected ? [.isButton, .isSelected] : .isButton)
+            .pointingCursor("plan-src-\(cell.source.rawValue)") { inside in
+                hoveredSource = inside ? cell.source : (hoveredSource == cell.source ? nil : hoveredSource)
+            }
+            .onTapGesture {
+                guard selectedSource != cell.source else { return }
+                CraftEngine.shared.perform(.tabDetent, enabled: hapticsEnabled && !isStaticRender)
+                onSelect(cell.source)
+            }
+        }
+        .animation(anim, value: selectedSource)
+        .onDisappear { hoveredSource = nil }
+    }
+}
+
 struct OrbitalPlanDeck: View {
     let quota: OAuthUsage
     let geminiWeeklyLimits: [OAuthUsageLimit]
@@ -18,9 +222,6 @@ struct OrbitalPlanDeck: View {
 
     @Environment(\.localizer) private var loc
     @Environment(\.agyTheme) private var theme
-    @Environment(\.telemetryPanelVisible) private var isPanelVisible
-    @Environment(\.craftHapticsEnabled) private var hapticsEnabled
-    @State private var hoveredWeeklyIndex: Int?
 
     var body: some View {
         let hasWeekly = !geminiWeeklyLimits.isEmpty || !claudeWeeklyLimits.isEmpty
@@ -46,77 +247,25 @@ struct OrbitalPlanDeck: View {
                 .fixedSize(horizontal: false, vertical: true)
                 if hasWeekly { HairlineRule(showCrosshairs: true) }
             }
-            if hasWeekly { weeklyHorizonStrip }
-        }
-    }
-
-    private var weeklyHorizonStrip: some View {
-        let now = Date()
-        let items: [(title: String, lim: OAuthUsageLimit, secondary: Bool, projection: QuotaBurnProjection?)] =
-            geminiWeeklyLimits.map { ("GEMINI · 7D", $0, false, geminiWeeklyProjection) }
-            + claudeWeeklyLimits.map { ("CLAUDE · 7D", $0, true, claudeWeeklyProjection) }
-
-        return DividedRow(items: items, dividerOpacity: 0.85) { idx, entry in
-            let remaining = entry.lim.remainingPercent
-            let pace = QuotaPaceLogic.compute(usedPercent: entry.lim.displayPercent, resetAt: entry.lim.resetDate,
-                                              windowDurationSeconds: QuotaPaceLogic.sevenDayWindowSeconds, now: now)
-            let familyAccent = quotaFamilyAccent(useSecondaryAccent: entry.secondary, theme: theme)
-            let alertCol: Color? = remaining >= 30 ? nil : (remaining >= 10 ? theme.signalAmber : theme.signalRed)
-            let etaBadge = entry.projection.flatMap {
-                formatQuotaBurnETABadge(projection: $0, driver: topologyDriver, includeDays: true, includeTopology: topologyDriver.isMultiAgent)
-            }
-            let etaAlertCol = entry.projection.map {
-                quotaBurnAlertColor(projection: $0, remaining: remaining, windowSec: QuotaPaceLogic.sevenDayWindowSeconds, theme: theme)
-            }
-            let helpTip = formatQuotaBurnTooltip(projection: entry.projection, driver: topologyDriver, includeDays: true)
-
-            VStack(alignment: .leading, spacing: 5) {
-                HStack(alignment: .firstTextBaseline, spacing: 4) {
-                    monoText(entry.title, 8, color: theme.inkSecondary, tracking: 0.7).lineLimit(1)
-                    Spacer(minLength: 2)
-                    if let r = entry.lim.resetDate {
-                        monoText(String(format: loc("planResetShortFmt"), formatQuotaResetDuration(r).uppercased()), 7.5, color: theme.inkMuted, tabular: true)
+            if hasWeekly {
+                let items: [PlanVernierItem] =
+                    geminiWeeklyLimits.map {
+                        PlanVernierItem(title: "GEMINI · 7D", usedPercent: $0.displayPercent, resetAt: $0.resetDate,
+                                        windowDurationSeconds: QuotaPaceLogic.sevenDayWindowSeconds, useSecondaryAccent: false, projection: geminiWeeklyProjection)
                     }
-                }
-                HStack(alignment: .firstTextBaseline, spacing: 3) {
-                    monoText("\(remaining)%", 17, weight: .light, color: alertCol ?? theme.inkPrimary, tabular: true)
-                    monoText("LEFT", 7.5, color: theme.inkMuted, tracking: 0.8)
-                    Spacer(minLength: 4)
-                    if let eta = etaBadge, let col = etaAlertCol {
-                        monoText("▲ \(eta)", 7.5, weight: .medium, color: col, tabular: true).lineLimit(1).minimumScaleFactor(0.85)
-                    } else if let p = pace {
-                        let s = formatSignedPaceDelta(p.paceDeltaPercent)
-                        monoText(p.isOverPaceWarning ? "▲ \(s)" : s, 8, weight: .medium, color: p.isOverPaceWarning ? theme.signalAmber : theme.inkSecondary, tabular: true)
+                    + claudeWeeklyLimits.map {
+                        PlanVernierItem(title: "CLAUDE · 7D", usedPercent: $0.displayPercent, resetAt: $0.resetDate,
+                                        windowDurationSeconds: QuotaPaceLogic.sevenDayWindowSeconds, useSecondaryAccent: true, projection: claudeWeeklyProjection)
                     }
-                }
-                DraftingVernierCanvas(
-                    fraction: max(0, min(1, CGFloat(remaining) / 100.0)), litColor: alertCol ?? familyAccent.opacity(0.88),
-                    paceMarkerFraction: pace.map { CGFloat($0.expectedRemainingFraction) },
-                    paceMarkerColor: (pace?.isOverPaceWarning == true) ? theme.signalAmber : familyAccent,
-                    isOverPace: pace?.isOverPaceWarning == true, ticks: 48, barSeed: idx + 1, theme: theme
-                )
-                .equatable().frame(height: 18)
-            }
-            .frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 14).padding(.vertical, 9)
-            .background(hoveredWeeklyIndex == idx ? theme.surfaceRaised.opacity(theme.isDark ? 0.20 : 0.32) : Color.clear)
-            .contentShape(Rectangle())
-            .help(helpTip)
-            .onHover { inside in
-                if inside, hoveredWeeklyIndex != idx {
-                    hoveredWeeklyIndex = idx
-                    let warn = pace?.isOverPaceWarning == true || entry.projection?.willExhaustBeforeReset == true || remaining < 30
-                    CraftEngine.shared.perform(warn ? .orbitalDeficitWarn : .creditsTick, enabled: hapticsEnabled)
-                } else if !inside, hoveredWeeklyIndex == idx { hoveredWeeklyIndex = nil }
+                PlanWeeklyVernierStrip(items: items, topologyDriver: topologyDriver)
             }
         }
-        .onChange(of: isPanelVisible) { if !$0 { hoveredWeeklyIndex = nil } }
-        .onDisappear { hoveredWeeklyIndex = nil }
     }
 }
 
 // MARK: - Single Swiss Drafting Protractor Gauge
 
-private struct OrbitalQuotaDial: View {
+struct OrbitalQuotaDial: View {
     let indexTag: String, title: String, codes: String, usedPercent: Int, resetAt: Date?, windowDurationSeconds: TimeInterval, dialSeed: Int
     var useSecondaryAccent: Bool = false
     var projection: QuotaBurnProjection? = nil

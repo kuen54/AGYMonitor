@@ -1,6 +1,10 @@
 import Foundation
 
-// Durable, monotonic per-day usage archive (never lowers tokens, messages, cost, or non-empty intervals).
+// Durable, monotonic per-source per-day usage archive (Schema v4).
+// Never lowers tokens, messages, cost, cache cliffs, or non-empty intervals;
+// isolates Antigravity, Codex, and Claude Code into independent source buckets so toggling external
+// sources on/off produces zero drift and losslessly migrates Schema v2/v3 flat archives.
+
 public struct ArchivedModel: Codable, Equatable, Sendable {
     public var inputTokens, outputTokens, cacheRead, cacheWrite, messages: Int
     public var cost: Double
@@ -44,23 +48,123 @@ public struct ArchivedDay: Codable, Equatable, Sendable {
 }
 
 public struct UsageArchiveData: Codable, Equatable, Sendable {
-    public static let currentSchema = 3
+    public static let currentSchema = 4
     public var schemaVersion: Int
-    public var days: [String: ArchivedDay]
+    public var sources: [AgentSource: [String: ArchivedDay]]
+
+    /// Backward-compatible projection & mutator for the primary `.antigravity` source bucket.
+    public var days: [String: ArchivedDay] {
+        get { sources[.antigravity] ?? [:] }
+        set {
+            if newValue.isEmpty {
+                sources.removeValue(forKey: .antigravity)
+            } else {
+                sources[.antigravity] = newValue
+            }
+        }
+    }
+
+    public var isEmpty: Bool {
+        sources.values.allSatisfy(\.isEmpty)
+    }
+
+    public func days(for source: AgentSource) -> [String: ArchivedDay] {
+        sources[source] ?? [:]
+    }
+
+    public init(schemaVersion: Int = UsageArchiveData.currentSchema, sources: [AgentSource: [String: ArchivedDay]]) {
+        self.schemaVersion = schemaVersion
+        self.sources = sources.filter { !$0.value.isEmpty }
+    }
 
     public init(schemaVersion: Int = UsageArchiveData.currentSchema, days: [String: ArchivedDay] = [:]) {
-        (self.schemaVersion, self.days) = (schemaVersion, days)
+        self.schemaVersion = schemaVersion
+        self.sources = days.isEmpty ? [:] : [.antigravity: days]
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case schemaVersion, sources, days
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let rawVersion = try c.decodeIfPresent(Int.self, forKey: .schemaVersion) ?? 0
+
+        if rawVersion == 2 || rawVersion == 3 {
+            // Lossless migration from flat v2/v3 shard (`days`) into Schema v4 `sources[.antigravity]`.
+            let legacyDays = try c.decodeIfPresent([String: ArchivedDay].self, forKey: .days) ?? [:]
+            self.schemaVersion = Self.currentSchema
+            self.sources = legacyDays.isEmpty ? [:] : [.antigravity: legacyDays]
+            return
+        }
+
+        if rawVersion == Self.currentSchema {
+            self.schemaVersion = rawVersion
+            if let rawSources = try c.decodeIfPresent([String: [String: ArchivedDay]].self, forKey: .sources) {
+                var parsed: [AgentSource: [String: ArchivedDay]] = [:]
+                for (rawKey, dayMap) in rawSources where !dayMap.isEmpty {
+                    if let src = AgentSource(rawValue: rawKey) {
+                        parsed[src] = dayMap
+                    }
+                }
+                self.sources = parsed
+            } else if let fallbackDays = try c.decodeIfPresent([String: ArchivedDay].self, forKey: .days), !fallbackDays.isEmpty {
+                self.sources = [.antigravity: fallbackDays]
+            } else {
+                self.sources = [:]
+            }
+            return
+        }
+
+        // Older (<2) or future (>currentSchema) versions preserve their schemaVersion verbatim.
+        self.schemaVersion = rawVersion
+        if let rawSources = try c.decodeIfPresent([String: [String: ArchivedDay]].self, forKey: .sources) {
+            var parsed: [AgentSource: [String: ArchivedDay]] = [:]
+            for (rawKey, dayMap) in rawSources where !dayMap.isEmpty {
+                if let src = AgentSource(rawValue: rawKey) { parsed[src] = dayMap }
+            }
+            self.sources = parsed
+        } else if let legacyDays = try c.decodeIfPresent([String: ArchivedDay].self, forKey: .days), !legacyDays.isEmpty {
+            self.sources = [.antigravity: legacyDays]
+        } else {
+            self.sources = [:]
+        }
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(schemaVersion, forKey: .schemaVersion)
+        var rawSources: [String: [String: ArchivedDay]] = [:]
+        rawSources.reserveCapacity(sources.count)
+        for src in AgentSource.allCases {
+            if let dayMap = sources[src], !dayMap.isEmpty {
+                rawSources[src.rawValue] = dayMap
+            }
+        }
+        try c.encode(rawSources, forKey: .sources)
     }
 }
 
 public enum UsageArchiveLogic {
+    private static func canonicalModelKey(_ rawId: String, for source: AgentSource) -> String {
+        switch source {
+        case .antigravity:
+            return (ModelClass.parse(rawId) ?? ModelClass.classify(rawId)).rawValue
+        case .codex, .claudeCode:
+            if let bucket = ExternalModelBucket(rawValue: CoreKit.trim(rawId).lowercased()) {
+                return bucket.rawValue
+            }
+            return ExternalModelBucket.classify(rawId, source: source).rawValue
+        }
+    }
+
     @discardableResult
-    public static func mergeDay(_ day: DailyUsage, into data: inout UsageArchiveData) -> Bool {
+    public static func mergeDay(_ day: DailyUsage, into data: inout UsageArchiveData, for source: AgentSource = .antigravity) -> Bool {
         guard AppDate.isValidDayKey(day.dateString) else { return false }
-        var stored = data.days[day.dateString] ?? ArchivedDay()
+        var stored = data.sources[source]?[day.dateString] ?? ArchivedDay()
         var changed = false
         for m in day.models {
-            let key = (ModelClass.parse(m.id) ?? ModelClass.classify(m.id)).rawValue
+            let key = canonicalModelKey(m.id, for: source)
             let inc = ArchivedModel(
                 inputTokens: max(0, m.inputTokens), outputTokens: max(0, m.outputTokens),
                 cacheRead: max(0, m.cacheRead), cacheWrite: max(0, m.cacheWrite),
@@ -88,57 +192,79 @@ public enum UsageArchiveLogic {
             stored.cacheCliffCost = nextCliffCost
             changed = true
         }
-        if changed { data.days[day.dateString] = stored }
+        if changed {
+            var bucket = data.sources[source] ?? [:]
+            bucket[day.dateString] = stored
+            data.sources[source] = bucket
+        }
         return changed
     }
 
     @discardableResult
-    public static func mergeDaily(_ daily: [DailyUsage]?, into data: inout UsageArchiveData) -> Set<String> {
+    public static func mergeDaily(_ daily: [DailyUsage]?, into data: inout UsageArchiveData, for source: AgentSource = .antigravity) -> Set<String> {
         guard let daily else { return [] }
-        return Set(daily.filter { mergeDay($0, into: &data) }.map(\.dateString))
+        return Set(daily.filter { mergeDay($0, into: &data, for: source) }.map(\.dateString))
     }
 
     @discardableResult
-    public static func mergeTime(_ time: TimeData?, into data: inout UsageArchiveData) -> Set<String> {
+    public static func mergeTime(_ time: TimeData?, into data: inout UsageArchiveData, for source: AgentSource = .antigravity) -> Set<String> {
         guard let time else { return [] }
         var changed: Set<String> = []
+        var bucket = data.sources[source] ?? [:]
         for (key, dtu) in time.days where AppDate.isValidDayKey(key) && dtu.totalSeconds >= 0 && (dtu.totalSeconds > 0 || !dtu.intervals.isEmpty) {
-            var stored = data.days[key] ?? ArchivedDay()
+            var stored = bucket[key] ?? ArchivedDay()
             if dtu.totalSeconds >= stored.timeSeconds {
                 let nextIntervals = (!dtu.intervals.isEmpty || stored.timeIntervals?.isEmpty != false) ? dtu.intervals : stored.timeIntervals
                 if stored.timeSeconds != dtu.totalSeconds || stored.timeIntervals != nextIntervals {
                     (stored.timeSeconds, stored.timeIntervals) = (dtu.totalSeconds, nextIntervals)
-                    data.days[key] = stored
+                    bucket[key] = stored
                     changed.insert(key)
                 }
             }
         }
+        if !changed.isEmpty { data.sources[source] = bucket }
         return changed
     }
 
     @discardableResult
-    public static func mergeYearSeconds(_ days: [String: Int], into data: inout UsageArchiveData) -> Set<String> {
+    public static func mergeYearSeconds(_ days: [String: Int], into data: inout UsageArchiveData, for source: AgentSource = .antigravity) -> Set<String> {
         var changed: Set<String> = []
+        var bucket = data.sources[source] ?? [:]
         for (key, seconds) in days where seconds > 0 && AppDate.isValidDayKey(key) {
-            var stored = data.days[key] ?? ArchivedDay()
+            var stored = bucket[key] ?? ArchivedDay()
             if seconds > stored.timeSeconds {
                 stored.timeSeconds = seconds
-                data.days[key] = stored
+                bucket[key] = stored
                 changed.insert(key)
             }
         }
+        if !changed.isEmpty { data.sources[source] = bucket }
         return changed
     }
 
-    public static func dailyBreakdown(_ data: UsageArchiveData, yearMonth: String) -> [DailyUsage] {
-        guard AppDate.isValidMonthKey(yearMonth) else { return [] }
+    private static func singleSourceDailyBreakdown(_ srcDays: [String: ArchivedDay], yearMonth: String, source: AgentSource) -> [DailyUsage] {
         let prefix = yearMonth + "-"
-        return data.days.keys.sorted().compactMap { dateStr in
+        return srcDays.keys.sorted().compactMap { dateStr in
             guard dateStr.hasPrefix(prefix), AppDate.isValidDayKey(dateStr),
-                  let day = data.days[dateStr], !day.models.isEmpty, let dayNum = Int(dateStr.suffix(2)) else { return nil }
-            let models: [ModelUsage] = ModelClass.allCases.compactMap { cls in
-                guard let a = day.models[cls.rawValue], a.totalTokens != 0 || a.messages != 0 || a.cost != 0 else { return nil }
-                return ModelUsage(id: cls.rawValue, name: cls.displayName, cost: a.cost, messages: a.messages, inputTokens: a.inputTokens, outputTokens: a.outputTokens, cacheRead: a.cacheRead, cacheWrite: a.cacheWrite)
+                  let day = srcDays[dateStr], !day.models.isEmpty, let dayNum = Int(dateStr.suffix(2)) else { return nil }
+            let models: [ModelUsage]
+            switch source {
+            case .antigravity:
+                models = ModelClass.allCases.compactMap { cls in
+                    guard let a = day.models[cls.rawValue], a.totalTokens != 0 || a.messages != 0 || a.cost != 0 else { return nil }
+                    return ModelUsage(
+                        id: cls.rawValue, name: cls.displayName, cost: a.cost, messages: a.messages,
+                        inputTokens: a.inputTokens, outputTokens: a.outputTokens, cacheRead: a.cacheRead, cacheWrite: a.cacheWrite
+                    )
+                }
+            case .codex, .claudeCode:
+                models = ExternalModelBucket.allCases.compactMap { b in
+                    guard let a = day.models[b.rawValue], a.totalTokens != 0 || a.messages != 0 || a.cost != 0 else { return nil }
+                    return ModelUsage(
+                        id: b.rawValue, name: b.displayName, cost: a.cost, messages: a.messages,
+                        inputTokens: a.inputTokens, outputTokens: a.outputTokens, cacheRead: a.cacheRead, cacheWrite: a.cacheWrite
+                    )
+                }
             }
             guard !models.isEmpty else { return nil }
             return DailyUsage(
@@ -149,22 +275,107 @@ public enum UsageArchiveLogic {
         }
     }
 
-    public static func timeDays(_ data: UsageArchiveData, yearMonth: String) -> [String: DayTimeUsage] {
-        guard AppDate.isValidMonthKey(yearMonth) else { return [:] }
+    public static func dailyBreakdown(_ data: UsageArchiveData, yearMonth: String, sources: Set<AgentSource> = [.antigravity]) -> [DailyUsage] {
+        guard AppDate.isValidMonthKey(yearMonth), !sources.isEmpty else { return [] }
+        let ordered = AgentSource.allCases.filter(sources.contains)
+        if ordered.count == 1, let only = ordered.first {
+            return singleSourceDailyBreakdown(data.sources[only] ?? [:], yearMonth: yearMonth, source: only)
+        }
+        let lists = ordered.map { singleSourceDailyBreakdown(data.sources[$0] ?? [:], yearMonth: yearMonth, source: $0) }
+        return ExternalParsersLogic.combineDailyBreakdowns(lists) ?? []
+    }
+
+    private static func combineArchivedDayTime(_ group: [ArchivedDay]) -> DayTimeUsage? {
+        guard !group.isEmpty else { return nil }
+        if group.count == 1 {
+            let d = group[0]
+            let ivs = d.timeIntervals ?? []
+            guard d.timeSeconds > 0 || !ivs.isEmpty else { return nil }
+            return DayTimeUsage(intervals: ivs, totalSeconds: d.timeSeconds)
+        }
+        var allIvs: [ActiveInterval] = []
+        var intervalLessSeconds = 0
+        var maxSingleSeconds = 0
+        for d in group {
+            let secs = max(0, d.timeSeconds)
+            if secs > maxSingleSeconds { maxSingleSeconds = secs }
+            if let ivs = d.timeIntervals, !ivs.isEmpty {
+                allIvs.append(contentsOf: ivs)
+            } else if secs > 0 {
+                intervalLessSeconds &+= secs
+            }
+        }
+        let union = allIvs.isEmpty ? DayTimeUsage(intervals: [], totalSeconds: 0) : ExternalParsersLogic.unionDayIntervals(allIvs)
+        let combinedSecs = min(86_400, max(union.totalSeconds &+ intervalLessSeconds, maxSingleSeconds))
+        guard combinedSecs > 0 || !union.intervals.isEmpty else { return nil }
+        return DayTimeUsage(intervals: union.intervals, totalSeconds: combinedSecs)
+    }
+
+    public static func timeDays(_ data: UsageArchiveData, yearMonth: String, sources: Set<AgentSource> = [.antigravity]) -> [String: DayTimeUsage] {
+        guard AppDate.isValidMonthKey(yearMonth), !sources.isEmpty else { return [:] }
         let prefix = yearMonth + "-"
+        let ordered = AgentSource.allCases.filter(sources.contains)
+        if ordered.count == 1, let only = ordered.first {
+            var out: [String: DayTimeUsage] = [:]
+            for (key, day) in data.sources[only] ?? [:] where key.hasPrefix(prefix) && AppDate.isValidDayKey(key) {
+                let ivs = day.timeIntervals ?? []
+                if day.timeSeconds > 0 || !ivs.isEmpty {
+                    out[key] = DayTimeUsage(intervals: ivs, totalSeconds: day.timeSeconds)
+                }
+            }
+            return out
+        }
+
+        var keys = Set<String>()
+        for src in ordered {
+            for key in (data.sources[src]?.keys ?? [:].keys) where key.hasPrefix(prefix) && AppDate.isValidDayKey(key) {
+                keys.insert(key)
+            }
+        }
         var out: [String: DayTimeUsage] = [:]
-        for (key, day) in data.days where key.hasPrefix(prefix) && AppDate.isValidDayKey(key) {
-            let ivs = day.timeIntervals ?? []
-            if day.timeSeconds > 0 || !ivs.isEmpty { out[key] = DayTimeUsage(intervals: ivs, totalSeconds: day.timeSeconds) }
+        out.reserveCapacity(keys.count)
+        for key in keys {
+            let group = ordered.compactMap { src -> ArchivedDay? in
+                guard let d = data.sources[src]?[key], d.timeSeconds > 0 || !(d.timeIntervals?.isEmpty ?? true) else { return nil }
+                return d
+            }
+            if let combined = combineArchivedDayTime(group) {
+                out[key] = combined
+            }
         }
         return out
     }
 
-    public static func yearSeconds(_ data: UsageArchiveData, year: Int) -> [String: Int] {
-        guard (1970...9998).contains(year) else { return [:] }
+    public static func yearSeconds(_ data: UsageArchiveData, year: Int, sources: Set<AgentSource> = [.antigravity]) -> [String: Int] {
+        guard (1970...9998).contains(year), !sources.isEmpty else { return [:] }
         let prefix = String(format: "%04d-", year)
+        let ordered = AgentSource.allCases.filter(sources.contains)
+        if ordered.count == 1, let only = ordered.first {
+            var out: [String: Int] = [:]
+            for (key, day) in data.sources[only] ?? [:] where key.hasPrefix(prefix) && AppDate.isValidDayKey(key) && day.timeSeconds > 0 {
+                out[key] = day.timeSeconds
+            }
+            return out
+        }
+
+        var keys = Set<String>()
+        for src in ordered {
+            for (key, day) in data.sources[src] ?? [:]
+            where key.hasPrefix(prefix) && AppDate.isValidDayKey(key) && (day.timeSeconds > 0 || !(day.timeIntervals?.isEmpty ?? true)) {
+                keys.insert(key)
+            }
+        }
         var out: [String: Int] = [:]
-        for (key, day) in data.days where key.hasPrefix(prefix) && AppDate.isValidDayKey(key) && day.timeSeconds > 0 { out[key] = day.timeSeconds }
+        out.reserveCapacity(keys.count)
+        for key in keys {
+            let group = ordered.compactMap { src -> ArchivedDay? in
+                guard let d = data.sources[src]?[key], d.timeSeconds > 0 || !(d.timeIntervals?.isEmpty ?? true) else { return nil }
+                return d
+            }
+            if let combined = combineArchivedDayTime(group), combined.totalSeconds > 0 {
+                out[key] = combined.totalSeconds
+            }
+        }
         return out
     }
 }

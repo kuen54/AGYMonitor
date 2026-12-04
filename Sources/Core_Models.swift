@@ -251,6 +251,7 @@ public struct SessionSummaryDigest: Identifiable, Codable, Equatable, Sendable {
     public let startedAt: Double
     public let isPlayable: Bool
     public let isLive: Bool
+    public let source: AgentSource
 
     public init(
         id: String,
@@ -263,7 +264,8 @@ public struct SessionSummaryDigest: Identifiable, Codable, Equatable, Sendable {
         totalTokens: Int = 0,
         startedAt: Double = 0,
         isPlayable: Bool = true,
-        isLive: Bool = false
+        isLive: Bool = false,
+        source: AgentSource = .antigravity
     ) {
         self.id = id
         self.title = CoreKit.nonEmpty(title) ?? "Session \(id.prefix(8))"
@@ -276,6 +278,188 @@ public struct SessionSummaryDigest: Identifiable, Codable, Equatable, Sendable {
         self.startedAt = CoreKit.nonNeg(startedAt)
         self.isPlayable = isPlayable
         self.isLive = isLive
+        self.source = source
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case id, title, workspaceLabel, topology, dominantModel, durationSec, costUSD, totalTokens, startedAt, isPlayable, isLive, source
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        let rawTitle = try c.decodeIfPresent(String.self, forKey: .title)
+        title = CoreKit.nonEmpty(rawTitle) ?? "Session \(id.prefix(8))"
+        workspaceLabel = try c.decodeIfPresent(String.self, forKey: .workspaceLabel) ?? ""
+        topology = try c.decodeIfPresent(SessionTopologyKind.self, forKey: .topology) ?? .solo
+        dominantModel = try c.decodeIfPresent(ModelClass.self, forKey: .dominantModel) ?? .other
+        durationSec = CoreKit.nonNeg(try c.decodeIfPresent(Double.self, forKey: .durationSec) ?? 0)
+        costUSD = CoreKit.nonNeg(try c.decodeIfPresent(Double.self, forKey: .costUSD) ?? 0)
+        totalTokens = max(0, try c.decodeIfPresent(Int.self, forKey: .totalTokens) ?? 0)
+        startedAt = CoreKit.nonNeg(try c.decodeIfPresent(Double.self, forKey: .startedAt) ?? 0)
+        isPlayable = try c.decodeIfPresent(Bool.self, forKey: .isPlayable) ?? true
+        isLive = try c.decodeIfPresent(Bool.self, forKey: .isLive) ?? false
+        source = try c.decodeIfPresent(AgentSource.self, forKey: .source) ?? .antigravity
+    }
+}
+
+// MARK: - v3.1.0 Multi-Harness Sovereign Ledger Value Models
+
+public enum AgentSource: String, Codable, CaseIterable, Equatable, Hashable, Sendable {
+    case antigravity = "antigravity"
+    case codex       = "codex"
+    case claudeCode  = "claudeCode"
+
+    public var badgeCode: String {
+        switch self {
+        case .antigravity: "AGY"
+        case .codex:       "CDX"
+        case .claudeCode:  "CC"
+        }
+    }
+
+    public var shortLabel: String {
+        switch self {
+        case .antigravity: "AGY"
+        case .codex:       "CODEX"
+        case .claudeCode:  "CLAUDE"
+        }
+    }
+
+    public var displayName: String {
+        switch self {
+        case .antigravity: "Antigravity"
+        case .codex:       "Codex"
+        case .claudeCode:  "Claude Code"
+        }
+    }
+
+    public var homeDirectoryHint: String {
+        switch self {
+        case .antigravity: "~/.gemini"
+        case .codex:       "~/.codex"
+        case .claudeCode:  "~/.claude"
+        }
+    }
+
+    public var maskBit: Int {
+        switch self {
+        case .antigravity: 1 << 0
+        case .codex:       1 << 1
+        case .claudeCode:  1 << 2
+        }
+    }
+}
+
+public enum UsageSourceFilter: String, Codable, CaseIterable, Equatable, Hashable, Sendable {
+    case all         = "all"
+    case antigravity = "antigravity"
+    case codex       = "codex"
+    case claudeCode  = "claudeCode"
+
+    public init(source: AgentSource) {
+        switch source {
+        case .antigravity: self = .antigravity
+        case .codex:       self = .codex
+        case .claudeCode:  self = .claudeCode
+        }
+    }
+
+    public var agentSource: AgentSource? {
+        switch self {
+        case .all:         nil
+        case .antigravity: .antigravity
+        case .codex:       .codex
+        case .claudeCode:  .claudeCode
+        }
+    }
+
+    public var pillLabel: String {
+        switch self {
+        case .all:         "ALL"
+        case .antigravity: "AGY"
+        case .codex:       "CODEX"
+        case .claudeCode:  "CLAUDE"
+        }
+    }
+}
+
+public enum ExternalModelBucket: String, CaseIterable, Codable, Equatable, Sendable {
+    case gptAstra      = "gpt_astra"
+    case gptSol        = "gpt_sol"
+    case gptCodex      = "gpt_codex"
+    case claudeFable   = "claude_fable"
+    case claudeOpus    = "claude_opus"
+    case claudeSonnet  = "claude_sonnet"
+    case claudeHaiku   = "claude_haiku"
+    case externalOther = "external_other"
+
+    public var displayName: String {
+        switch self {
+        case .gptAstra:      "GPT Astra"
+        case .gptSol:        "GPT Sol"
+        case .gptCodex:      "GPT Codex"
+        case .claudeFable:   "Claude Fable"
+        case .claudeOpus:    "Claude Opus"
+        case .claudeSonnet:  "Claude Sonnet"
+        case .claudeHaiku:   "Claude Haiku"
+        case .externalOther: "Other"
+        }
+    }
+
+    public var shortCode: String {
+        switch self {
+        case .gptAstra:      "AST"
+        case .gptSol:        "SOL"
+        case .gptCodex:      "CDX"
+        case .claudeFable:   "FBL"
+        case .claudeOpus:    "OPS"
+        case .claudeSonnet:  "SNT"
+        case .claudeHaiku:   "HKU"
+        case .externalOther: "OTH"
+        }
+    }
+
+    public var fallbackModelClass: ModelClass {
+        switch self {
+        case .gptAstra:      .carbon
+        case .gptSol:        .argon
+        case .gptCodex:      .neon
+        case .claudeFable:   .carbon
+        case .claudeOpus:    .claude
+        case .claudeSonnet:  .claude
+        case .claudeHaiku:   .flash
+        case .externalOther: .other
+        }
+    }
+
+    public static func classify(_ raw: String, source: AgentSource) -> ExternalModelBucket {
+        let s = CoreKit.trim(raw).lowercased()
+        if s.isEmpty || s == "unknown" || s.hasPrefix("<") { return .externalOther }
+        switch source {
+        case .codex:
+            if s.contains("astra") { return .gptAstra }
+            if s.contains("-sol") || s.hasSuffix("sol") { return .gptSol }
+            if s.contains("gpt") || s.contains("codex") || s.hasPrefix("o1") || s.hasPrefix("o3") || s.hasPrefix("o4") {
+                return .gptCodex
+            }
+            if s.contains("fable") { return .claudeFable }
+            if s.contains("opus") { return .claudeOpus }
+            if s.contains("sonnet") { return .claudeSonnet }
+            if s.contains("haiku") { return .claudeHaiku }
+            return .externalOther
+        case .claudeCode:
+            if s.contains("fable") { return .claudeFable }
+            if s.contains("opus") { return .claudeOpus }
+            if s.contains("sonnet") { return .claudeSonnet }
+            if s.contains("haiku") { return .claudeHaiku }
+            if s.contains("astra") { return .gptAstra }
+            if s.contains("-sol") || s.hasSuffix("sol") { return .gptSol }
+            if s.contains("gpt") || s.contains("codex") { return .gptCodex }
+            return .externalOther
+        case .antigravity:
+            return .externalOther
+        }
     }
 }
 

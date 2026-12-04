@@ -106,6 +106,32 @@ public enum AGYLocator {
     public static func appSupportDir(home: String) -> String { join(home, "Library", "Application Support", appName) }
     public static func archiveDir(home: String) -> String { join(appSupportDir(home: home), "archive") }
     public static func cacheDir(home: String) -> String { join(home, "Library", "Caches", appName) }
+    public static func externalScanCachePath(home: String) -> String { join(cacheDir(home: home), "external-scan-cache-v1.bin") }
+
+    // MARK: - Optional Read-Only External Harness Paths (Codex & Claude Code)
+
+    public static func codexRoot(home: String, envCodexHome: String? = nil) -> String {
+        CoreKit.nonEmpty(envCodexHome).map { ($0 as NSString).expandingTildeInPath } ?? join(home, ".codex")
+    }
+    public static func codexSessionsDir(home: String, envCodexHome: String? = nil) -> String {
+        join(codexRoot(home: home, envCodexHome: envCodexHome), "sessions")
+    }
+    public static func codexArchivedSessionsDir(home: String, envCodexHome: String? = nil) -> String {
+        join(codexRoot(home: home, envCodexHome: envCodexHome), "archived_sessions")
+    }
+    public static func codexAuthPath(home: String, envCodexHome: String? = nil) -> String {
+        join(codexRoot(home: home, envCodexHome: envCodexHome), "auth.json")
+    }
+
+    public static func claudeRoot(home: String, envConfigDir: String? = nil) -> String {
+        CoreKit.nonEmpty(envConfigDir).map { ($0 as NSString).expandingTildeInPath } ?? join(home, ".claude")
+    }
+    public static func claudeProjectsDir(home: String, envConfigDir: String? = nil) -> String {
+        join(claudeRoot(home: home, envConfigDir: envConfigDir), "projects")
+    }
+    public static func claudeSessionsDir(home: String, envConfigDir: String? = nil) -> String {
+        join(claudeRoot(home: home, envConfigDir: envConfigDir), "sessions")
+    }
 
     public static func sqliteReadOnlyURIs(forPath path: String) -> [String] {
         guard !path.isEmpty else { return [] }

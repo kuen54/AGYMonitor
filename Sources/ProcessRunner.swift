@@ -182,7 +182,10 @@ enum AppSQLite {
 
     static func withReadOnly<T>(at path: String, _ body: (OpaquePointer) -> T?) -> T? {
         guard let db = openReadOnly(at: path) else { return nil }
-        defer { sqlite3_close_v2(db) }
+        defer {
+            sqlite3_close_v2(db)
+            _ = sqlite3_release_memory(Int32.max)
+        }
         return body(db)
     }
 
@@ -222,24 +225,27 @@ enum AppSQLite {
     }
 
     static func readConversationSummaries(at dbPath: String) -> [ConversationSummaryRow]? {
-        withReadOnly(at: dbPath) { db in
-            guard let cols = tableColumns(in: db, table: "conversation_summaries"), cols.contains("conversation_id") else { return nil }
-            func c(_ name: String, _ fb: String) -> String { cols.contains(name) ? name : fb }
-            let sql = "SELECT conversation_id, \(c("title", "''")), \(c("preview", "''")), \(c("step_count", "0")), \(c("last_modified_time", "''")), \(c("workspace_uris", "''")), \(c("status", "''")), \(c("agent_name", "''")), \(c("parent_conversation_id", "''")), \(c("nesting_depth", "0")), \(c("battle_id", "''")), \(c("winning_conversation_id", "''")), \(c("not_fully_idle", "0")), \(c("killed", "0")), \(c("app_data_dir", "''")), \(c("source", "''")) FROM conversation_summaries"
-            var rows: [ConversationSummaryRow] = []
-            let rc = stepEach(db, sql: sql) { s in
-                let cid = text(s, 0).trimmingCharacters(in: .whitespacesAndNewlines)
-                guard !cid.isEmpty else { return }
-                rows.append(ConversationSummaryRow(
-                    id: cid, title: text(s, 1), preview: text(s, 2), lastModifiedRaw: text(s, 4),
-                    workspacePath: SessionLogic.parseWorkspaceURIsJSON(text(s, 5)).first ?? "",
-                    status: text(s, 6), agentName: text(s, 7), parentId: text(s, 8),
-                    battleId: text(s, 10), winningId: text(s, 11), rawAppDataDir: text(s, 14), source: text(s, 15),
-                    stepCount: max(0, Int(sqlite3_column_int(s, 3))), nestingDepth: max(0, Int(sqlite3_column_int(s, 9))),
-                    notFullyIdle: sqlite3_column_int(s, 12) != 0, killed: sqlite3_column_int(s, 13) != 0
-                ))
+        autoreleasepool {
+            withReadOnly(at: dbPath) { db in
+                guard let cols = tableColumns(in: db, table: "conversation_summaries"), cols.contains("conversation_id") else { return nil }
+                func c(_ name: String, _ fb: String) -> String { cols.contains(name) ? name : fb }
+                let previewExpr = cols.contains("preview") ? "SUBSTR(preview, 1, 512)" : "''"
+                let sql = "SELECT conversation_id, \(c("title", "''")), \(previewExpr), \(c("step_count", "0")), \(c("last_modified_time", "''")), \(c("workspace_uris", "''")), \(c("status", "''")), \(c("agent_name", "''")), \(c("parent_conversation_id", "''")), \(c("nesting_depth", "0")), \(c("battle_id", "''")), \(c("winning_conversation_id", "''")), \(c("not_fully_idle", "0")), \(c("killed", "0")), \(c("app_data_dir", "''")), \(c("source", "''")) FROM conversation_summaries"
+                var rows: [ConversationSummaryRow] = []
+                let rc = stepEach(db, sql: sql) { s in
+                    let cid = text(s, 0).trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !cid.isEmpty else { return }
+                    rows.append(ConversationSummaryRow(
+                        id: cid, title: text(s, 1), preview: text(s, 2), lastModifiedRaw: text(s, 4),
+                        workspacePath: SessionLogic.parseWorkspaceURIsJSON(text(s, 5)).first ?? "",
+                        status: text(s, 6), agentName: text(s, 7), parentId: text(s, 8),
+                        battleId: text(s, 10), winningId: text(s, 11), rawAppDataDir: text(s, 14), source: text(s, 15),
+                        stepCount: max(0, Int(sqlite3_column_int(s, 3))), nestingDepth: max(0, Int(sqlite3_column_int(s, 9))),
+                        notFullyIdle: sqlite3_column_int(s, 12) != 0, killed: sqlite3_column_int(s, 13) != 0
+                    ))
+                }
+                return rc == SQLITE_DONE ? rows : nil
             }
-            return rc == SQLITE_DONE ? rows : nil
         }
     }
 }

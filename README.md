@@ -5,7 +5,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/kuen54/AGYMonitor/releases/tag/v3.0.0"><img src="https://img.shields.io/badge/release-v3.0.0-1D4ED8?style=flat-square" alt="Release v3.0.0"/></a>
+  <a href="https://github.com/kuen54/AGYMonitor/releases/tag/v3.1.0"><img src="https://img.shields.io/badge/release-v3.1.0-1D4ED8?style=flat-square" alt="Release v3.1.0"/></a>
   <img src="https://img.shields.io/badge/macOS-13%2B%20Universal-111111?style=flat-square" alt="macOS 13+ Universal"/>
   <img src="https://img.shields.io/badge/runtime-Zero%20Python-0F766E?style=flat-square" alt="Zero Python Native Binary"/>
   <img src="https://img.shields.io/badge/tokens-0%20extra-0F766E?style=flat-square" alt="Zero Extra Tokens"/>
@@ -14,7 +14,7 @@
 </p>
 
 <p align="center">
-  <a href="#english">English</a> · <a href="#中文">中文</a> · <a href="https://github.com/kuen54/AGYMonitor/releases/tag/v3.0.0">Download v3.0.0</a>
+  <a href="#english">English</a> · <a href="#中文">中文</a> · <a href="https://github.com/kuen54/AGYMonitor/releases/tag/v3.1.0">Download v3.1.0</a>
 </p>
 
 <p align="center">
@@ -72,6 +72,13 @@ macOS menu bar & notch app that tracks your **Google Antigravity** (`agy` CLI, A
 Antigravity runs across multiple surfaces — the `agy` CLI in your terminal, Antigravity 2.0 Desktop, Antigravity IDE, and multi-agent Swarms / Workflows / Subagent trees spawning background worker conversations. Interactive `/usage` and `/credits` overlays only show current bucket percentages inside a single TUI session, with no cross-workspace token totals, historical trends, active-time heatmaps, real-time subagent TPS, or unified live-session switcher.
 
 `AGYMonitor` aggregates every Antigravity surface on disk into one lightweight native macOS status item (or notch pill).
+
+### What's new in v3.1.0
+
+- **Opt-In Multi-Harness Ledger (`Codex` & `Claude Code`)** — Antigravity (`~/.gemini`) stays the always-on baseline with **zero** extra scans or UI chrome by default. Enable **Codex (`~/.codex`)** and/or **Claude Code (`~/.claude`)** anytime under `⋯ → Data & Shortcuts → Additional Sources` to aggregate spend, tokens, active coding time, live sessions, Black Box replay, and subscription quotas in one instrument panel — backed by strict per-source v4 archive isolation (`archive/YYYY-MM.json`).
+- **Instant `< 0.2 ms` Source Filter Strip (`ALL · AGY · CODEX · CLAUDE`)** — appears on **Cost** and **Tokens** only when an external source is enabled, switching in-memory across combined or single-harness breakdowns (including `AST` / `SOL` / `CDX` / `FBL` / `OPS` / `SNT` / `HKU` model buckets and drill-down session badges), while **Time** unions all enabled coding harnesses seamlessly.
+- **Multi-Source Plan 5H Overview & Protractor Switching** — adds a compact 5H remaining-quota & burn-ETA overview bar across enabled accounts (`AGY` / `CODEX` / `CLAUDE`) above dedicated 270° Protractor + 7D Vernier caliper decks for Codex (`5h` + `7d` + Credits) and Claude Code (`5h` session + `7d` Sonnet + `7d` all-model + Extra Usage).
+- **Multi-Harness Live Radar, Notch Alerts & Black Box Episode Folding** — Live Sessions, Radar callouts, Cost Drill-Down rows, and Notch Live Wing alerts display crisp `AGY` / `CDX` / `CC` micro-badges when multiple sources are active. Long Black Box trajectories (`≥ 10` segments or `≥ 28` steps) now expose an inline `EPISODES / STEPS` toggle (`0 pt` extra panel height) folding noisy micro-steps into macro phases (`EXPLORE`, `IMPLEMENT`, `VERIFY & FIX`, `WAIT`) with click-to-seek and aggregated file/command digests.
 
 ### What's new in v2.0.0
 
@@ -186,12 +193,13 @@ No `.xcodeproj` — compiled directly with `swiftc` into a universal macOS binar
 Sources/
   main.swift                  ← single-instance guard + NSApp .accessory bootstrap
   AppDelegate.swift           ← menu bar status item, MenuBarPanel, timers, FSEvents watcher
-  UsageStore.swift            ← @Published usage/time/quota state + archive & scan orchestration
-  UsageArchive.swift          ← durable monthly archive in ~/Library/Application Support/AGYMonitor/
+  UsageStore.swift            ← @Published usage/time/quota state, multi-source projection & archive orchestration
+  UsageArchive.swift          ← durable v4 per-source monthly archive in ~/Library/Application Support/AGYMonitor/
   NativeUsageScanner.swift    ← pure native mmap + read-only SQLite usage/time scanner & v3 binary cache
+  ExternalUsageScanner.swift  ← opt-in Codex (~/.codex) & Claude Code (~/.claude) native JSONL usage/time scanner
   GitOutcomeService.swift     ← bounded read-only local Git commit/diff outcome telemetry
   ProcessRunner.swift         ← bounded subprocess helper + shared AppFS / read-only AppSQLite helpers
-  QuotaService.swift          ← Antigravity quota buckets, AI Credits & state.vscdb reader
+  QuotaService.swift          ← Antigravity, Codex & Claude Code quota buckets, Credits & local credential readers
   SessionStore.swift          ← isolated @Published live-session, TPS & Black Box replay store
   SessionMonitor.swift        ← native libproc presence/*.lock + multi-surface DB + subagent liveness
   SessionReplayService.swift  ← on-demand Black Box mission indexer & multi-track timeline parser
@@ -213,9 +221,9 @@ Sources/
   Views*.swift                ← Swiss Telemetry drafting views, 5 Instrument charts (Views_Instrument*.swift),
                                  Black Box Replay (Views_SessionReplay.swift), & Specimen Card (Views_Specimen.swift)
   Core_*.swift                ← pure Foundation-only core (models, ModelClass, native scanner logic
-                                 & pricing catalog, usage/date/time math, monotonic archive,
-                                 session/transcript/quota/replay/git parsers, live TPS/context
-                                 telemetry, instrument geometry & contour fields, & explicit state machines)
+                                 & pricing catalog, external parsers & credential locator, usage/date/time math,
+                                 v4 per-source monotonic archive, session/transcript/quota/replay/git parsers,
+                                 live TPS/context telemetry, instrument geometry & contour fields, & 14 explicit state machines)
 Tests/
   AGYCoreTests/               ← Swift Testing unit & formal invariant suites covering Core_*.swift
   Fixtures/
@@ -262,6 +270,13 @@ macOS 菜单栏与刘海（Notch）原生监控应用，一站式查看 **Google
 Antigravity 同时运行在多个入口：终端里的 `agy` CLI、Antigravity 2.0 桌面应用、Antigravity IDE，以及多智能体 Swarm / Dynamic Workflow / Subagent 树派生的后台会话。内置的 `/usage` 和 `/credits` 仅能在单个交互式终端内查看当前配额百分比，无法跨工作区汇总 Token 与等效开销、回顾每日/每月趋势、实时聚合全部子 Agent 输出速度或一键跳转到正在等待输入的终端窗口。
 
 `AGYMonitor` 将本机所有 Antigravity 数据源汇总到一个轻量的菜单栏图标（或屏幕刘海悬浮条）中。
+
+### v3.1.0 核心升级
+
+- **可选多源 AI 账本（Codex 与 Claude Code）**：默认仅启用 Antigravity（`~/.gemini`），**零额外扫描、零额外像素**，100% 保持 v3.0 体验；随时可在 `⋯ → 数据与快捷键 → 扩展数据源` 一键开启 **Codex (`~/.codex`)** 或 **Claude Code (`~/.claude`)**，基于 v4 分源隔离归档统一观测多工具开销、Tokens、活跃时长、实时会话、黑匣子回放与套餐配额。
+- **`< 0.2 ms` 瞬时来源切换条（`ALL · AGY · CODEX · CLAUDE`）**：开启扩展源后自动出现于 **费用** 与 **Tokens** 页，纯内存瞬时切换合并视角或单一来源明细（完整支持 `AST` / `SOL` / `CDX` / `FBL` / `OPS` / `SNT` / `HKU` 模型桶与下钻会话来源角标）；**时长（Time）** 页始终合并全部已启用工具的真实编码时间。
+- **多源配额 5H 水位速览条与分源罗盘仪表盘**：多源开启后于 **配额（Plan）** 页顶部新增 `AGY` / `CODEX` / `CLAUDE` 5H 剩余水位与燃尽 ETA 速览条，点选即刻切换 Codex（`5h` 270° 燃速罗盘 + `7d` 游标卡尺 + Credits）与 Claude Code（`5h` 会话罗盘 + `7d` Sonnet + `7d` 全模型 + 超额计费进度条）专属仪表盘。
+- **多源实时雷达、刘海角标与黑匣子长轨迹阶段折叠**：多源模式下，实时会话、雷达标注、高开销会话抽屉与刘海灵动翼警示自动附带精炼的 `AGY` / `CDX` / `CC` 瑞士微徽章；黑匣子回放面对长轨迹（`≥ 10` 段或 `≥ 28` 步）新增零增高内联 `阶段 / 步骤` 折叠开关，将密集微步骤自动收拢为 `EXPLORE` / `IMPLEMENT` / `VERIFY & FIX` / `WAIT` 宏观工程块并支持点击直跳与聚合摘要检视。
 
 ### v2.0.0 核心升级
 

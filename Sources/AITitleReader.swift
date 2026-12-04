@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 /// Bounded transcript tail & companion metadata reader for Antigravity sessions.
@@ -19,18 +20,47 @@ enum AITitleReader {
         inFileAt path: String, needInstruction: Bool = true,
         fileMtime: TimeInterval? = nil, maxWindowBytes: UInt64 = 4 * 1024 * 1024
     ) -> TranscriptSummary {
-        let mtime = fileMtime ?? AppFS.stat(path)?.mtime
+        let fd = Darwin.open(path, O_RDONLY | O_CLOEXEC)
+        guard fd >= 0 else { return .empty }
+        defer { Darwin.close(fd) }
+
+        var st = Darwin.stat()
+        guard Darwin.fstat(fd, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG, st.st_size > 0 else { return .empty }
+        let mtime = fileMtime ?? (Double(st.st_mtimespec.tv_sec) + Double(st.st_mtimespec.tv_nsec) * 1e-9)
+        let end = UInt64(st.st_size)
+        let cap = max(maxWindowBytes, 256 * 1024)
+
+        let totalLen = Int(min(end, UInt64(Int.max)))
+        let mapped = Darwin.mmap(nil, totalLen, PROT_READ, MAP_PRIVATE, fd, 0)
+        if mapped != MAP_FAILED, let rawPtr = mapped {
+            defer { _ = Darwin.munmap(rawPtr, totalLen) }
+            let base = rawPtr.assumingMemoryBound(to: UInt8.self)
+            var result = TranscriptSummary.empty
+            var scanned: UInt64 = 0
+            for target: UInt64 in [256 * 1024, 1024 * 1024, 4 * 1024 * 1024] where target <= cap {
+                let len = min(target, UInt64(totalLen))
+                if len <= scanned { break }
+                scanned = len
+                let offset = totalLen &- Int(len)
+                result = autoreleasepool {
+                    TranscriptParse.scanBuffer(UnsafeBufferPointer(start: base.advanced(by: offset), count: Int(len)), fileMtime: mtime)
+                }
+                if (!needInstruction && result.title != nil) || (needInstruction && result.instruction != nil) || Int(len) >= totalLen { break }
+            }
+            return result
+        }
+
+        // Fallback when mmap is unavailable on exotic filesystems
         guard let handle = FileHandle(forReadingAtPath: path) else { return .empty }
         defer { try? handle.close() }
-        guard let end = try? handle.seekToEnd(), end > 0 else { return .empty }
-
-        let cap = max(maxWindowBytes, 256 * 1024)
         var result = TranscriptSummary.empty, scanned: UInt64 = 0
         for target: UInt64 in [256 * 1024, 1024 * 1024, 4 * 1024 * 1024] where target <= cap {
             let len = min(target, end)
             if len <= scanned || (try? handle.seek(toOffset: end - len)) == nil { break }
             scanned = len
-            result = TranscriptParse.scan((try? handle.read(upToCount: Int(len))) ?? Data(), fileMtime: mtime)
+            result = autoreleasepool {
+                TranscriptParse.scan((try? handle.read(upToCount: Int(len))) ?? Data(), fileMtime: mtime)
+            }
             if (!needInstruction && result.title != nil) || (needInstruction && result.instruction != nil) || len >= end { break }
         }
         return result

@@ -4,6 +4,33 @@ import AppKit
 // Cost Tab Instrument & Shared Cost/Tokens Specimen Primitives:
 // - InstrumentUsageShell, TopographicSignalPlot, BoreholeModelSection, TopWorkspacesSection, CostDrillDownDrawerView
 
+func capDisplayModels(_ raw: [ModelUsage], maxRows: Int = 6, byCost: Bool = true) -> [ModelUsage] {
+    guard maxRows >= 2, raw.count > maxRows else { return raw }
+    let sorted = raw.sorted {
+        if byCost {
+            if $0.cost != $1.cost { return $0.cost > $1.cost }
+            if $0.totalTokens != $1.totalTokens { return $0.totalTokens > $1.totalTokens }
+        } else {
+            if $0.totalTokens != $1.totalTokens { return $0.totalTokens > $1.totalTokens }
+            if $0.cost != $1.cost { return $0.cost > $1.cost }
+        }
+        return $0.id < $1.id
+    }
+    let head = Array(sorted.prefix(maxRows - 1))
+    let tail = sorted.dropFirst(maxRows - 1)
+    let other = ModelUsage(
+        id: head.contains(where: { $0.id == "other" }) ? "other_strata" : "other",
+        name: "Other",
+        cost: tail.reduce(0) { $0 + $1.cost },
+        messages: tail.reduce(0) { $0 + $1.messages },
+        inputTokens: tail.reduce(0) { $0 + $1.inputTokens },
+        outputTokens: tail.reduce(0) { $0 + $1.outputTokens },
+        cacheRead: tail.reduce(0) { $0 + $1.cacheRead },
+        cacheWrite: tail.reduce(0) { $0 + $1.cacheWrite }
+    )
+    return head + [other]
+}
+
 func resolveEffectiveWorkspaces(usage: PeriodUsage, scope: UsagePeriodScope, daily: [DailyUsage]?) -> [WorkspaceUsage] {
     if !usage.workspaces.isEmpty { return usage.workspaces }
     guard scope == .today else { return [] }
@@ -19,6 +46,7 @@ struct InstrumentUsageShell<Content: View>: View {
     let selectedScope: Binding<UsagePeriodScope>?
     let year: Int
     let month: Int
+    var includesCodexRates: Bool = false
     @ViewBuilder let content: (_ daily: [DailyUsage]?, _ activeScope: UsagePeriodScope) -> Content
     @Environment(\.localizer) private var loc
 
@@ -33,7 +61,7 @@ struct InstrumentUsageShell<Content: View>: View {
             content(daily, activeScope)
             HairlineRule(showCrosshairs: false)
             SpecimenColophon(
-                note: isCost ? "* \(loc("costApiEquivNote"))" : "* Token counts combine uncached input, completion, and prompt-cache reads",
+                note: isCost ? "* \(loc(includesCodexRates ? "costApiEquivMultiNote" : "costApiEquivNote"))" : "* Token counts combine uncached input, completion, and prompt-cache reads",
                 figure: isCost ? "FIG. 01" : "FIG. 02"
             )
         }
@@ -50,13 +78,15 @@ struct CostInstrumentView: View {
     @Binding var focusedModelId: String?
     var gitOutcomes: [String: WorkspaceGitOutcome] = [:]
     var drillDownPhase: CostDrillDownPhase = .collapsed
+    var showSourceBadge: Bool = false
+    var includesCodexRates: Bool = false
     var onToggleDay: ((Int, DailyUsage?) -> Void)? = nil
     var onToggleWorkspace: ((WorkspaceUsage) -> Void)? = nil
     var onCollapseDrillDown: (() -> Void)? = nil
     var onOpenReplay: ((String) -> Void)? = nil
 
     var body: some View {
-        InstrumentUsageShell(metric: .cost, usage: usage, bundle: bundle, dailyOverride: dailyOverride, selectedScope: selectedScope, year: year, month: month) { daily, activeScope in
+        InstrumentUsageShell(metric: .cost, usage: usage, bundle: bundle, dailyOverride: dailyOverride, selectedScope: selectedScope, year: year, month: month, includesCodexRates: includesCodexRates) { daily, activeScope in
             let effectiveWorkspaces = resolveEffectiveWorkspaces(usage: usage, scope: activeScope, daily: daily)
             if let daily, !daily.isEmpty {
                 HairlineRule(showCrosshairs: true)
@@ -67,11 +97,13 @@ struct CostInstrumentView: View {
                     month: month,
                     focusedModelId: focusedModelId,
                     selectedDay: drillDownPhase.activeDay,
+                    plotHeightOverride: (showSourceBadge && drillDownPhase.activeTarget != nil) ? 112 : nil,
                     onSelectDay: onToggleDay
                 )
                 if drillDownPhase.activeDay != nil {
                     CostDrillDownDrawerView(
                         phase: drillDownPhase,
+                        showSourceBadge: showSourceBadge,
                         onCollapse: onCollapseDrillDown,
                         onOpenReplay: onOpenReplay
                     )
@@ -91,6 +123,7 @@ struct CostInstrumentView: View {
                 if drillDownPhase.activeWorkspaceName != nil {
                     CostDrillDownDrawerView(
                         phase: drillDownPhase,
+                        showSourceBadge: showSourceBadge,
                         onCollapse: onCollapseDrillDown,
                         onOpenReplay: onOpenReplay
                     )
@@ -134,6 +167,7 @@ struct TopographicSignalPlot: View {
     let month: Int
     var focusedModelId: String? = nil
     var selectedDay: Int? = nil
+    var plotHeightOverride: CGFloat? = nil
     var onSelectDay: ((Int, DailyUsage?) -> Void)? = nil
 
     @Environment(\.localizer) private var loc
@@ -159,6 +193,7 @@ struct TopographicSignalPlot: View {
         month: Int,
         focusedModelId: String? = nil,
         selectedDay: Int? = nil,
+        plotHeightOverride: CGFloat? = nil,
         onSelectDay: ((Int, DailyUsage?) -> Void)? = nil
     ) {
         self.kind = kind
@@ -167,6 +202,7 @@ struct TopographicSignalPlot: View {
         self.month = month
         self.focusedModelId = focusedModelId
         self.selectedDay = selectedDay
+        self.plotHeightOverride = plotHeightOverride
         self.onSelectDay = onSelectDay
 
         let totalDays = AppDate.daysInMonth(year: year, month: month) ?? 30
@@ -176,7 +212,7 @@ struct TopographicSignalPlot: View {
         var totalVals = [Double](repeating: 0, count: totalDays), focusedVals = [Double](repeating: 0, count: totalDays)
         var topCodes = [String?](repeating: nil, count: totalDays), hits = [Int?](repeating: nil, count: totalDays)
         var cliffs = [Int](repeating: 0, count: totalDays)
-        let fidLower = focusedModelId?.lowercased(), targetClass = fidLower.flatMap { ModelClass.parse($0) }
+        let fidLower = focusedModelId?.lowercased(), targetClass = fidLower.flatMap { ExternalModelBucket(rawValue: $0)?.fallbackModelClass ?? ModelClass.parse($0) }
 
         for day in 1...totalDays {
             let idx = day - 1
@@ -258,7 +294,7 @@ struct TopographicSignalPlot: View {
                         }
                 }
             }
-            .frame(height: kind.plotHeight)
+            .frame(height: plotHeightOverride ?? kind.plotHeight)
             CalibratedDayAxis(daysInMonth: daysInMonth, labelDays: labelDays, todayDay: todayDay)
         }
         .padding(.horizontal, 14).padding(.top, 11).padding(.bottom, 9)
@@ -287,7 +323,9 @@ struct TopographicSignalPlot: View {
                     }
                 }
             } else if let fid = focusedModelId {
-                monoText("\((ModelClass(rawValue: fid.lowercased()) ?? ModelClass.classify(fid)).shortCode) · ISOLATED", 8, weight: .semibold, color: theme.accent)
+                let code = ExternalModelBucket(rawValue: fid.lowercased())?.shortCode
+                    ?? (ModelClass(rawValue: fid.lowercased()) ?? ModelClass.classify(fid)).shortCode
+                monoText("\(code) · ISOLATED", 8, weight: .semibold, color: theme.accent)
             } else {
                 HStack(spacing: 3) {
                     monoText("\(String(format: loc("avgFmt"), avgText))/D", 8,
@@ -616,7 +654,7 @@ struct BoreholeModelSection: View {
     private let rowHeight: CGFloat = 21, depthRulerWidth: CGFloat = 22, coreWidth: CGFloat = 52, bracketAllowance: CGFloat = 6, leaderWidth: CGFloat = 22
 
     var body: some View {
-        let models = usage.models.filter { $0.cost >= 0.005 }
+        let models = capDisplayModels(usage.models.filter { $0.cost >= 0.005 }, maxRows: 6, byCost: true)
         let totalCost = usage.cost > 0 ? usage.cost : models.reduce(0) { $0 + $1.cost }
         let slices = InstrumentMath.buildBoreholeSlices(items: models.map { ($0.id, $0.cost) }, minSliceFraction: 0.085)
         let diagramH = max(68, CGFloat(models.count) * rowHeight), bracketTargetId = focusedModelId ?? models.max(by: { $0.cost < $1.cost })?.id
@@ -1050,6 +1088,7 @@ private struct WorkspaceOutcomeRow: View {
 struct CostDrillDownDrawerView: View {
     let phase: CostDrillDownPhase
     var isClassic: Bool = false
+    var showSourceBadge: Bool = false
     var onCollapse: (() -> Void)? = nil
     var onOpenReplay: ((String) -> Void)? = nil
 
@@ -1142,7 +1181,7 @@ struct CostDrillDownDrawerView: View {
             let rows = Array(sessions.prefix(CostDrillDownMachine.maxSessions))
             let list = VStack(spacing: 1) {
                 ForEach(rows) { session in
-                    DrillDownSessionRow(session: session, onOpenReplay: onOpenReplay)
+                    DrillDownSessionRow(session: session, showSourceBadge: showSourceBadge, onOpenReplay: onOpenReplay)
                 }
             }
             .padding(.horizontal, 4)
@@ -1162,6 +1201,7 @@ struct CostDrillDownDrawerView: View {
 
 private struct DrillDownSessionRow: View {
     let session: SessionSummaryDigest
+    var showSourceBadge: Bool = false
     var onOpenReplay: ((String) -> Void)? = nil
 
     @Environment(\.localizer) private var loc
@@ -1191,6 +1231,9 @@ private struct DrillDownSessionRow: View {
         let topoCol = topologyColor
 
         HStack(spacing: 4) {
+            if showSourceBadge {
+                AgentSourceMicroBadge(source: session.source, fontSize: 6.4)
+            }
             monoText(session.topology.badgeCode, 6.2, weight: .semibold, color: topoCol, tracking: 0.35)
                 .padding(.horizontal, 3.5)
                 .padding(.vertical, 1.5)

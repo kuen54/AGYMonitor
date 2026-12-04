@@ -25,6 +25,7 @@ let package = Package(
                 "AITitleReader.swift",
                 "AppDelegate.swift",
                 "CraftEngine.swift",
+                "ExternalUsageScanner.swift",
                 "Formatters.swift",
                 "GitOutcomeService.swift",
                 "GlobalHotKey.swift",
@@ -86,6 +87,8 @@ let package = Package(
                 "Core_CraftState.swift",
                 "Core_GitOutcome.swift",
                 "Core_NativeScanner.swift",
+                "Core_ExternalParsers.swift",
+                "Core_CredentialLocator.swift",
                 "Core_Replay.swift",
             ]
         ),

@@ -16,9 +16,19 @@ class UsageStore: ObservableObject {
             syncActiveLoadingFlag()
             syncCostDrillDownScope()
             if selectedTab == .cost { refreshGitOutcomesIfNeeded() }
-            if selectedTab == .subscription,
-               QuotaStateReducer.shouldAutoRefreshOnTabEntry(phase: quotaState, cooldownUntil: SubscriptionQuotaService.shared.rateLimitCooldownUntil, now: Date()) {
-                DispatchQueue.main.async { [weak self] in self?.refreshQuota(force: true) }
+            if selectedTab == .subscription {
+                let now = Date()
+                let svc = SubscriptionQuotaService.shared
+                let needsRefresh = dataSources.orderedEnabledSources.contains { src in
+                    QuotaStateReducer.shouldAutoRefreshOnTabEntry(
+                        phase: effectiveQuotaPhase(for: src),
+                        cooldownUntil: svc.rateLimitCooldownUntil(for: src),
+                        now: now
+                    )
+                }
+                if needsRefresh {
+                    DispatchQueue.main.async { [weak self] in self?.refreshQuota(force: true) }
+                }
             }
         }
     }
@@ -59,13 +69,16 @@ class UsageStore: ObservableObject {
     }
     @Published var costDrillDown = CostDrillDownState()
     @Published var workspaceGitOutcomes: [String: WorkspaceGitOutcome] = [:]
+    @Published private(set) var dataSources: DataSourceSelectionState
+    @Published private(set) var sourceHasLocalData: [AgentSource: Bool] = [.antigravity: true]
 
     let sessionStore = SessionStore()
     let updateService = UpdateService()
 
+    @Published private(set) var sourceQuotaStates: [AgentSource: QuotaPhase<OAuthUsage>] = [.antigravity: .noAccount]
     @Published var quotaState: QuotaPhase<OAuthUsage> = .noAccount
     @Published var subscriptionQuota: OAuthUsage?
-    @Published var hasOAuthToken = false { didSet { if !hasOAuthToken && selectedTab == .subscription { selectedTab = .cost } } }
+    @Published var hasOAuthToken = false { didSet { if !hasPlanTabSurface && selectedTab == .subscription { selectedTab = .cost } } }
     @Published var quotaError: QuotaError?
     @Published var quotaUpdatedAt: Date?
     @Published var quotaRetryAt: Date?
@@ -73,6 +86,7 @@ class UsageStore: ObservableObject {
     var onRefreshTriggered: ((Date) -> Void)?
 
     private static let maxYearCache = 6
+    private static let enabledExternalSourcesKey = "enabledExternalSources"
     private var yearTimeCache: [Int: [String: Int]] = [:]
     private let usageScanner = NativeUsageScanner.shared, archive = UsageArchive()
     private lazy var gitOutcomeService = GitOutcomeService()
@@ -94,14 +108,28 @@ class UsageStore: ObservableObject {
     }
     private var historicalLoadGate = HistoricalMonthLoadGate(), refreshQueue = RefreshQueueState()
     private var monthNav: MonthNavigationState, yearLoadGate = YearLoadGate(), archiveSweepGate = ArchiveSweepGate()
-    private var quotaFetchGen = QuotaFetchGenerationState(), wallpaperState = BlueprintWallpaperState()
+    private var sourceQuotaFetchGens: [AgentSource: QuotaFetchGenerationState] = [
+        .antigravity: QuotaFetchGenerationState(),
+        .codex: QuotaFetchGenerationState(),
+        .claudeCode: QuotaFetchGenerationState(),
+    ]
+    private var wallpaperState = BlueprintWallpaperState()
     private var isSyncingMonthNav = false
-    private var lastLiveQuotaEmail: String?
+    private var lastLiveQuotaEmailBySource: [AgentSource: String] = [:]
     private var topologyCancellable: AnyCancellable?
-    private var lastScanFingerprint: String?, lastScanResults: ScanResults?
+    private var perSourceCurrentMonth: [AgentSource: ScanResults] = [:]
+    private var historicalMonthCache: (yearMonth: String, bySource: [AgentSource: HistoricalSourceData])?
+    private var lastScanFingerprint: String?, lastPerSourceResults: [AgentSource: ScanResults]?
+    private var lastScannedHasLocalData: [AgentSource: Bool] = [.antigravity: true]
 
     private struct ScanResults {
         let today, week, month: PeriodUsage
+        let daily: [DailyUsage]?
+        let time: TimeData?
+    }
+
+    private struct HistoricalSourceData {
+        let month: PeriodUsage
         let daily: [DailyUsage]?
         let time: TimeData?
     }
@@ -118,9 +146,30 @@ class UsageStore: ObservableObject {
 
     var isCurrentMonth: Bool { monthNav.isViewingCurrentMonth() }
     var canRestorePreviousWallpaper: Bool { wallpaperState.canRestorePrevious }
-    var archivedDayCount: Int { archive.dayCount }
+    var archivedDayCount: Int { archive.dayCount(for: dataSources.enabledSources) }
     var viewingMonthCompactLabel: String { String(format: "%04d.%02d", viewingYear, viewingMonth) }
     var resolvedWeekMonday: Date? { selectedWeekMonday ?? TimeLogic.defaultWeekMonday(year: viewingYear, month: viewingMonth, today: Date()) }
+    var hasPlanTabSurface: Bool { dataSources.hasMultipleSources || hasOAuthToken }
+
+    var isSelectedExternalSourceEmpty: Bool {
+        guard dataSources.hasMultipleSources,
+              let src = dataSources.usageFilter.agentSource,
+              src != .antigravity else { return false }
+        let usage: PeriodUsage?
+        let daily: [DailyUsage]?
+        if isCurrentMonth {
+            let b = effectiveCurrentMonthPhase.value
+            let sc = selectedPeriodScope
+            usage = b.map { sc == .today ? $0.today : (sc == .week ? $0.week : $0.month) }
+            daily = b?.dailyBreakdown
+        } else {
+            let b = effectiveHistoricalMonthPhase.value
+            usage = b?.month
+            daily = b?.dailyBreakdown
+        }
+        guard let usage else { return false }
+        return usage.totalTokens == 0 && usage.cost == 0 && (daily?.isEmpty ?? true)
+    }
 
     var effectiveCurrentMonthPhase: LoadPhase<CurrentMonthBundle> {
         if case .idle = currentMonthLoadPhase, let t = today, let w = week, let m = month {
@@ -146,6 +195,24 @@ class UsageStore: ObservableObject {
         return quotaState
     }
 
+    func effectiveQuotaPhase(for source: AgentSource) -> QuotaPhase<OAuthUsage> {
+        if source == .antigravity { return effectiveQuotaPhase }
+        return sourceQuotaStates[source] ?? .noAccount
+    }
+
+    var activePlanQuotaPhase: QuotaPhase<OAuthUsage> {
+        effectiveQuotaPhase(for: dataSources.selectedPlanSource)
+    }
+
+    var activePlanRetryAt: Date? {
+        if let retry = activePlanQuotaPhase.retryAt { return retry }
+        return dataSources.orderedEnabledSources.compactMap { effectiveQuotaPhase(for: $0).retryAt }.min()
+    }
+
+    var activePlanUpdatedAt: Date? {
+        activePlanQuotaPhase.updatedAt ?? (dataSources.selectedPlanSource == .antigravity ? quotaUpdatedAt : nil)
+    }
+
     var canDisplayMenuBarValue: Bool {
         MenuBarAnchorState.shouldPublishMenuBarValue(metric: menuBarMetric, tabRawValue: selectedTab.rawValue, hasTodayData: today != nil, hasCurrentMonthData: currentMonthData != nil, hasSubscriptionQuota: subscriptionQuota != nil)
     }
@@ -161,7 +228,7 @@ class UsageStore: ObservableObject {
             switch selectedTab {
             case .cost:         return currentMonthData.map { formatCost($0.cost) } ?? "…"
             case .tokens:       return currentMonthData.map { formatTokensShort($0.totalTokens) } ?? "…"
-            case .subscription: return subscriptionQuota.map(quotaText) ?? currentMonthData.map { formatCost($0.cost) } ?? "…"
+            case .subscription: return (activePlanQuotaPhase.snapshot ?? subscriptionQuota).map(quotaText) ?? currentMonthData.map { formatCost($0.cost) } ?? "…"
             case .time:         return (currentMonthData != nil || currentTimeData != nil) ? TimeLogic.formatDurationShort(timeTodaySeconds) : "…"
             case .session:      return sessionsText()
             }
@@ -180,6 +247,8 @@ class UsageStore: ObservableObject {
         viewingYear = nav.viewingYear
         viewingMonth = nav.viewingMonth
         viewingTimeYear = nav.viewingYear
+        let savedExternal = ud.stringArray(forKey: Self.enabledExternalSourcesKey) ?? []
+        dataSources = DataSourceSelectionState(externalRawValues: savedExternal)
         func raw<T: RawRepresentable>(_ key: String) -> T? where T.RawValue == String { ud.string(forKey: key).flatMap(T.init(rawValue:)) }
 
         language = raw("appLanguage") ?? AppLanguage.fromSystem()
@@ -200,7 +269,10 @@ class UsageStore: ObservableObject {
             lastAppliedStyle: craftPreferences.lastWallpaperDateKey != nil ? craftPreferences.wallpaperStyle : nil,
             previousWallpaperPath: craftPreferences.previousWallpaperPath
         )
-        applyQuotaEvent(.tokenPresenceChanged(SubscriptionQuotaService.shared.hasOAuthToken))
+        sessionStore.setEnabledSources(dataSources.enabledSources)
+        for src in dataSources.orderedEnabledSources {
+            applyQuotaEvent(.tokenPresenceChanged(SubscriptionQuotaService.shared.hasQuotaCredential(for: src)), for: src)
+        }
         updateService.languageProvider = { [weak self] in self?.language ?? .en }
         topologyCancellable = Publishers.CombineLatest3(
             sessionStore.$sessions,
@@ -315,7 +387,12 @@ class UsageStore: ObservableObject {
                 }
                 let genBox = drillDownGenBox
                 let targetKey = target.identityKey
-                sessionStore.queryTopSessions(filter: filter, limit: CostDrillDownMachine.maxSessions, isCurrent: { genBox.matches(gen) }) { [weak self] rows in
+                sessionStore.queryTopSessions(
+                    filter: filter,
+                    sources: dataSources.effectiveUsageSources,
+                    limit: CostDrillDownMachine.maxSessions,
+                    isCurrent: { genBox.matches(gen) }
+                ) { [weak self] rows in
                     self?.dispatchDrillDown(.resultsLoaded(generation: gen, targetKey: targetKey, sessions: rows))
                 }
             case .openReplay(let missionId):
@@ -382,13 +459,139 @@ class UsageStore: ObservableObject {
         }
     }
 
+    // MARK: - Multi-Harness Data Sources (DataSourceSelectionMachine)
+
+    func isSourceEnabled(_ source: AgentSource) -> Bool {
+        dataSources.isEnabled(source)
+    }
+
+    func toggleDataSource(_ source: AgentSource) {
+        dispatchDataSourceEvent(.toggleSource(source))
+    }
+
+    func setDataSource(_ source: AgentSource, enabled: Bool) {
+        dispatchDataSourceEvent(.setSourceEnabled(source, enabled))
+    }
+
+    func selectUsageSourceFilter(_ filter: UsageSourceFilter) {
+        dispatchDataSourceEvent(.selectUsageFilter(filter))
+    }
+
+    func selectPlanSource(_ source: AgentSource) {
+        dispatchDataSourceEvent(.selectPlanSource(source))
+    }
+
+    func setPreviewMultiSource(
+        state: DataSourceSelectionState,
+        hasLocalData: [AgentSource: Bool]? = nil,
+        quotas: [AgentSource: QuotaPhase<OAuthUsage>]? = nil
+    ) {
+        dataSources = state
+        sessionStore.setEnabledSources(state.enabledSources)
+        if let hasLocalData { sourceHasLocalData = hasLocalData }
+        if let quotas { sourceQuotaStates = quotas }
+    }
+
+    private func dispatchDataSourceEvent(_ event: DataSourceSelectionEvent) {
+        let prev = dataSources
+        var next = dataSources
+        let effects = DataSourceSelectionMachine.reduce(&next, event: event)
+        if next != prev { dataSources = next }
+        if !hasPlanTabSurface && selectedTab == .subscription { selectedTab = .cost }
+
+        var reloadedSources = false
+        for effect in effects {
+            switch effect {
+            case .persistExternalSources(let raws):
+                UserDefaults.standard.set(raws, forKey: Self.enabledExternalSourcesKey)
+            case .reloadSources(let enabled):
+                reloadedSources = true
+                sessionStore.setEnabledSources(enabled)
+                reconcileDisabledSourceState(enabled: enabled)
+                scannerQueue.async { [weak self] in
+                    self?.lastScanFingerprint = nil
+                    self?.lastPerSourceResults = nil
+                }
+                invalidateYearCache()
+                historicalMonthCache = nil
+                historicalLoadGate.invalidate()
+                collapseDrillDown()
+                if isCurrentMonth && !perSourceCurrentMonth.isEmpty {
+                    projectCurrentMonthFromMemory()
+                }
+                refresh(force: true)
+            }
+        }
+
+        if !reloadedSources && next.usageFilter != prev.usageFilter {
+            collapseDrillDown()
+            if isCurrentMonth {
+                projectCurrentMonthFromMemory()
+            } else {
+                projectHistoricalMonthFromMemoryOrArchive(yearMonth: ymKey(viewingYear, viewingMonth))
+            }
+            if selectedTab == .cost && isPanelVisible {
+                refreshGitOutcomesIfNeeded(force: true)
+            }
+        }
+
+        if !reloadedSources && next.selectedPlanSource != prev.selectedPlanSource {
+            syncActiveLoadingFlag()
+            let targetSrc = next.selectedPlanSource
+            let svc = SubscriptionQuotaService.shared
+            if selectedTab == .subscription,
+               QuotaStateReducer.shouldAutoRefreshOnTabEntry(
+                   phase: effectiveQuotaPhase(for: targetSrc),
+                   cooldownUntil: svc.rateLimitCooldownUntil(for: targetSrc),
+                   now: Date()
+               ) {
+                refreshQuota(for: targetSrc, force: true)
+            }
+        }
+    }
+
+    private func reconcileDisabledSourceState(enabled: Set<AgentSource>) {
+        for src in AgentSource.allCases where src != .antigravity && !enabled.contains(src) {
+            sourceQuotaFetchGens[src, default: QuotaFetchGenerationState()].invalidate()
+            sourceQuotaStates.removeValue(forKey: src)
+            lastLiveQuotaEmailBySource.removeValue(forKey: src)
+            clearBurnTracks(for: src)
+            perSourceCurrentMonth.removeValue(forKey: src)
+            sourceHasLocalData.removeValue(forKey: src)
+        }
+        for src in dataSources.orderedEnabledSources where src != .antigravity && sourceQuotaStates[src] == nil {
+            applyQuotaEvent(.tokenPresenceChanged(SubscriptionQuotaService.shared.hasQuotaCredential(for: src)), for: src)
+        }
+    }
+
+    private func clearBurnTracks(for source: AgentSource) {
+        switch source {
+        case .antigravity:
+            for key in [QuotaBurnProjector.gemini5hKey, QuotaBurnProjector.claude5hKey,
+                        QuotaBurnProjector.geminiWeeklyKey, QuotaBurnProjector.claudeWeeklyKey, "claude_sonnet"] {
+                quotaBurnProjector.clear(trackKey: key)
+            }
+        case .codex:
+            quotaBurnProjector.clear(trackKey: "codex_5h")
+            quotaBurnProjector.clear(trackKey: "codex_weekly")
+        case .claudeCode:
+            quotaBurnProjector.clear(trackKey: "cc_5h")
+            quotaBurnProjector.clear(trackKey: "cc_weekly")
+            quotaBurnProjector.clear(trackKey: "cc_sonnet")
+        }
+    }
+
     // MARK: - Updates, Quota & Preferences
 
     func startUpdateChecking() { updateService.start() }
     func stopUpdateChecking() { updateService.stop() }
     func handleSystemWakeForUpdates() { updateService.handleWake() }
     func checkForUpdatesManually() { updateService.checkForUpdatesManually() }
-    func reconcileQuotaCooldown(now: Date = Date()) { applyQuotaEvent(.cooldownExpired(now: now)) }
+    func reconcileQuotaCooldown(now: Date = Date()) {
+        for src in dataSources.orderedEnabledSources {
+            applyQuotaEvent(.cooldownExpired(now: now), for: src)
+        }
+    }
 
     var activeTopologyDriver: ActiveTopologyDriver {
         let liveTopos = sessionStore.replayMissions
@@ -406,13 +609,13 @@ class UsageStore: ObservableObject {
         quotaBurnProjector.projection(for: trackKey, now: now)
     }
 
-    func recordLiveQuotaBurnSamples(_ usage: OAuthUsage, at timestamp: Date = Date()) {
+    func recordLiveQuotaBurnSamples(_ usage: OAuthUsage, for source: AgentSource = .antigravity, at timestamp: Date = Date()) {
         guard !usage.isOfflineCached else { return }
         let email = usage.accountEmail?.trimmingCharacters(in: .whitespacesAndNewlines)
-        if let prev = lastLiveQuotaEmail, let cur = email, !cur.isEmpty, prev != cur {
-            quotaBurnProjector.reset()
+        if let prev = lastLiveQuotaEmailBySource[source], let cur = email, !cur.isEmpty, prev != cur {
+            clearBurnTracks(for: source)
         }
-        if let cur = email, !cur.isEmpty { lastLiveQuotaEmail = cur }
+        if let cur = email, !cur.isEmpty { lastLiveQuotaEmailBySource[source] = cur }
 
         func nonEmpty(_ s: String?) -> Bool {
             !(s?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
@@ -422,77 +625,184 @@ class UsageStore: ObservableObject {
             return min(100.0, max(0.0, 100.0 - utilization))
         }
 
-        let hasGemini5h = usage.five_hour.resets_at != nil || usage.five_hour.utilization > 0
-            || nonEmpty(usage.five_hour.label) || usage.scopedModelLimits.isEmpty
-        if hasGemini5h {
-            quotaBurnProjector.record(
-                trackKey: QuotaBurnProjector.gemini5hKey,
-                remainingPercent: remainingPct(usage.five_hour.utilization),
-                resetsAt: usage.fiveHourResetDate,
-                at: timestamp
-            )
-        }
-
-        let hasClaude5h = usage.seven_day.resets_at != nil || usage.seven_day.utilization > 0 || nonEmpty(usage.seven_day.label)
-        if hasClaude5h {
-            quotaBurnProjector.record(
-                trackKey: QuotaBurnProjector.claude5hKey,
-                remainingPercent: remainingPct(usage.seven_day.utilization),
-                resetsAt: usage.sevenDayResetDate,
-                at: timestamp
-            )
-        }
-
-        for lim in usage.scopedModelLimits {
-            guard let pct = lim.percent, pct.isFinite else { continue }
-            let rawId = lim.scope?.model?.id?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            let trackKey: String
-            switch rawId {
-            case "gemini_weekly":         trackKey = QuotaBurnProjector.geminiWeeklyKey
-            case "claude_partner_weekly": trackKey = QuotaBurnProjector.claudeWeeklyKey
-            default:                      trackKey = !rawId.isEmpty ? rawId : (lim.modelDisplayName ?? "")
+        switch source {
+        case .antigravity:
+            let hasGemini5h = usage.five_hour.resets_at != nil || usage.five_hour.utilization > 0
+                || nonEmpty(usage.five_hour.label) || usage.scopedModelLimits.isEmpty
+            if hasGemini5h {
+                quotaBurnProjector.record(
+                    trackKey: QuotaBurnProjector.gemini5hKey,
+                    remainingPercent: remainingPct(usage.five_hour.utilization),
+                    resetsAt: usage.fiveHourResetDate,
+                    at: timestamp
+                )
             }
-            guard !trackKey.isEmpty else { continue }
-            quotaBurnProjector.record(
-                trackKey: trackKey,
-                remainingPercent: remainingPct(pct),
-                resetsAt: lim.resetDate,
-                at: timestamp
-            )
-        }
 
-        if let sonnet = usage.seven_day_sonnet, sonnet.displayPercent > 0 || sonnet.resets_at != nil {
-            quotaBurnProjector.record(
-                trackKey: "claude_sonnet",
-                remainingPercent: remainingPct(sonnet.utilization),
-                resetsAt: usage.sevenDaySonnetResetDate,
-                at: timestamp
-            )
+            let hasClaude5h = usage.seven_day.resets_at != nil || usage.seven_day.utilization > 0 || nonEmpty(usage.seven_day.label)
+            if hasClaude5h {
+                quotaBurnProjector.record(
+                    trackKey: QuotaBurnProjector.claude5hKey,
+                    remainingPercent: remainingPct(usage.seven_day.utilization),
+                    resetsAt: usage.sevenDayResetDate,
+                    at: timestamp
+                )
+            }
+
+            for lim in usage.scopedModelLimits {
+                guard let pct = lim.percent, pct.isFinite else { continue }
+                let rawId = lim.scope?.model?.id?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                let trackKey: String
+                switch rawId {
+                case "gemini_weekly":         trackKey = QuotaBurnProjector.geminiWeeklyKey
+                case "claude_partner_weekly": trackKey = QuotaBurnProjector.claudeWeeklyKey
+                default:                      trackKey = !rawId.isEmpty ? rawId : (lim.modelDisplayName ?? "")
+                }
+                guard !trackKey.isEmpty else { continue }
+                quotaBurnProjector.record(
+                    trackKey: trackKey,
+                    remainingPercent: remainingPct(pct),
+                    resetsAt: lim.resetDate,
+                    at: timestamp
+                )
+            }
+
+            if let sonnet = usage.seven_day_sonnet, sonnet.displayPercent > 0 || sonnet.resets_at != nil {
+                quotaBurnProjector.record(
+                    trackKey: "claude_sonnet",
+                    remainingPercent: remainingPct(sonnet.utilization),
+                    resetsAt: usage.sevenDaySonnetResetDate,
+                    at: timestamp
+                )
+            }
+
+        case .codex:
+            let has5h = usage.five_hour.resets_at != nil || usage.five_hour.utilization > 0 || nonEmpty(usage.five_hour.label)
+            if has5h {
+                quotaBurnProjector.record(
+                    trackKey: "codex_5h",
+                    remainingPercent: remainingPct(usage.five_hour.utilization),
+                    resetsAt: usage.fiveHourResetDate,
+                    at: timestamp
+                )
+            }
+            var recordedWeekly = false
+            for lim in usage.scopedModelLimits {
+                guard let pct = lim.percent, pct.isFinite else { continue }
+                let rawId = lim.scope?.model?.id?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                if rawId == "codex_weekly" {
+                    quotaBurnProjector.record(
+                        trackKey: "codex_weekly",
+                        remainingPercent: remainingPct(pct),
+                        resetsAt: lim.resetDate,
+                        at: timestamp
+                    )
+                    recordedWeekly = true
+                } else if !rawId.isEmpty {
+                    quotaBurnProjector.record(
+                        trackKey: rawId,
+                        remainingPercent: remainingPct(pct),
+                        resetsAt: lim.resetDate,
+                        at: timestamp
+                    )
+                }
+            }
+            if !recordedWeekly && (usage.seven_day.resets_at != nil || usage.seven_day.utilization > 0 || nonEmpty(usage.seven_day.label)) {
+                quotaBurnProjector.record(
+                    trackKey: "codex_weekly",
+                    remainingPercent: remainingPct(usage.seven_day.utilization),
+                    resetsAt: usage.sevenDayResetDate,
+                    at: timestamp
+                )
+            }
+
+        case .claudeCode:
+            let has5h = usage.five_hour.resets_at != nil || usage.five_hour.utilization > 0 || nonEmpty(usage.five_hour.label)
+            if has5h {
+                quotaBurnProjector.record(
+                    trackKey: "cc_5h",
+                    remainingPercent: remainingPct(usage.five_hour.utilization),
+                    resetsAt: usage.fiveHourResetDate,
+                    at: timestamp
+                )
+            }
+            var recordedWeekly = false
+            var recordedSonnet = false
+            for lim in usage.scopedModelLimits {
+                guard let pct = lim.percent, pct.isFinite else { continue }
+                let rawId = lim.scope?.model?.id?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                let lower = (rawId + " " + (lim.modelDisplayName ?? "")).lowercased()
+                if rawId == "claude_partner_weekly" || rawId == "cc_weekly" {
+                    quotaBurnProjector.record(
+                        trackKey: "cc_weekly",
+                        remainingPercent: remainingPct(pct),
+                        resetsAt: lim.resetDate,
+                        at: timestamp
+                    )
+                    recordedWeekly = true
+                } else if rawId == "cc_sonnet" || lower.contains("sonnet") {
+                    quotaBurnProjector.record(
+                        trackKey: "cc_sonnet",
+                        remainingPercent: remainingPct(pct),
+                        resetsAt: lim.resetDate,
+                        at: timestamp
+                    )
+                    recordedSonnet = true
+                } else if !rawId.isEmpty {
+                    quotaBurnProjector.record(
+                        trackKey: rawId,
+                        remainingPercent: remainingPct(pct),
+                        resetsAt: lim.resetDate,
+                        at: timestamp
+                    )
+                }
+            }
+            if !recordedWeekly && (usage.seven_day.resets_at != nil || usage.seven_day.utilization > 0 || nonEmpty(usage.seven_day.label)) {
+                quotaBurnProjector.record(
+                    trackKey: "cc_weekly",
+                    remainingPercent: remainingPct(usage.seven_day.utilization),
+                    resetsAt: usage.sevenDayResetDate,
+                    at: timestamp
+                )
+            }
+            if !recordedSonnet, let sonnet = usage.seven_day_sonnet, sonnet.displayPercent > 0 || sonnet.resets_at != nil {
+                quotaBurnProjector.record(
+                    trackKey: "cc_sonnet",
+                    remainingPercent: remainingPct(sonnet.utilization),
+                    resetsAt: usage.sevenDaySonnetResetDate,
+                    at: timestamp
+                )
+            }
         }
     }
 
-    private func applyQuotaEvent(_ event: QuotaStateEvent<OAuthUsage>) {
-        let next = QuotaStateReducer.reduce(quotaState, event: event)
+    private func applyQuotaEvent(_ event: QuotaStateEvent<OAuthUsage>, for source: AgentSource = .antigravity) {
+        let current = source == .antigravity ? quotaState : (sourceQuotaStates[source] ?? .noAccount)
+        let next = QuotaStateReducer.reduce(current, event: event)
         if next == .noAccount {
-            quotaFetchGen.invalidate()
-            quotaBurnProjector.reset()
-            lastLiveQuotaEmail = nil
+            sourceQuotaFetchGens[source, default: QuotaFetchGenerationState()].invalidate()
+            clearBurnTracks(for: source)
+            lastLiveQuotaEmailBySource.removeValue(forKey: source)
         } else if case .fetched(let q, let src, let at, _) = event, src == .live, !q.isOfflineCached {
-            recordLiveQuotaBurnSamples(q, at: at)
+            recordLiveQuotaBurnSamples(q, for: source, at: at)
         }
-        assign(\.quotaState, next)
-        assign(\.hasOAuthToken, next.hasAccountSurface)
-        assign(\.subscriptionQuota, next.snapshot)
-        assign(\.quotaError, next.error)
-        assign(\.quotaUpdatedAt, next.updatedAt)
-        assign(\.quotaRetryAt, next.retryAt)
+        if sourceQuotaStates[source] != next {
+            sourceQuotaStates[source] = next
+        }
+        if source == .antigravity {
+            assign(\.quotaState, next)
+            assign(\.hasOAuthToken, next.hasAccountSurface)
+            assign(\.subscriptionQuota, next.snapshot)
+            assign(\.quotaError, next.error)
+            assign(\.quotaUpdatedAt, next.updatedAt)
+            assign(\.quotaRetryAt, next.retryAt)
+        }
         syncActiveLoadingFlag()
     }
 
     private func syncActiveLoadingFlag() {
         let active: Bool
         switch selectedTab {
-        case .subscription:                  active = quotaState.isLoading
+        case .subscription:                  active = activePlanQuotaPhase.isLoading
         case .session:                       active = false
         case .time where timeRange == .year: active = yearLoadPhase.isLoading
         case .time, .cost, .tokens:          active = isCurrentMonth ? currentMonthLoadPhase.isLoading : historicalMonthLoadPhase.isLoading
@@ -501,31 +811,46 @@ class UsageStore: ObservableObject {
     }
 
     func refreshQuota(force: Bool = false) {
+        for src in dataSources.orderedEnabledSources {
+            refreshQuota(for: src, force: force)
+        }
+    }
+
+    func refreshQuota(for source: AgentSource, force: Bool = false) {
+        guard dataSources.isEnabled(source) else { return }
         let svc = SubscriptionQuotaService.shared
-        guard force ? svc.probeTokenPresenceNow() : svc.hasOAuthToken else {
-            quotaFetchGen.invalidate()
-            applyQuotaEvent(.tokenPresenceChanged(false))
+        let hasCred = force ? svc.probeQuotaCredentialNow(for: source) : svc.hasQuotaCredential(for: source)
+        guard hasCred else {
+            sourceQuotaFetchGens[source, default: QuotaFetchGenerationState()].invalidate()
+            applyQuotaEvent(.tokenPresenceChanged(false), for: source)
             return
         }
-        applyQuotaEvent(.tokenPresenceChanged(true))
-        let gen = quotaFetchGen.beginFetch()
-        applyQuotaEvent(.beginFetch)
-        svc.fetch(forceRefresh: force) { [weak self] result in
+        applyQuotaEvent(.tokenPresenceChanged(true), for: source)
+        var genState = sourceQuotaFetchGens[source] ?? QuotaFetchGenerationState()
+        let gen = genState.beginFetch()
+        sourceQuotaFetchGens[source] = genState
+        applyQuotaEvent(.beginFetch, for: source)
+        svc.fetch(source: source, forceRefresh: force) { [weak self] result in
             DispatchQueue.main.async {
-                guard let self = self, self.quotaFetchGen.complete(gen) else { return }
+                guard let self = self else { return }
+                var curGen = self.sourceQuotaFetchGens[source] ?? QuotaFetchGenerationState()
+                guard curGen.complete(gen) else { return }
+                self.sourceQuotaFetchGens[source] = curGen
+                guard self.dataSources.isEnabled(source) else { return }
                 let now = Date()
                 switch result {
                 case .success(let q):
-                    self.applyQuotaEvent(.fetched(q, source: q.isOfflineCached ? .offlineCache : .live, at: svc.lastSuccessAt ?? now, notice: .none))
+                    self.applyQuotaEvent(.fetched(q, source: q.isOfflineCached ? .offlineCache : .live, at: svc.lastSuccessAt(for: source) ?? now, notice: .none), for: source)
                 case .fallbackWithNotice(let q, let err, let retryAt):
-                    self.applyQuotaEvent(.fetched(q, source: .offlineCache, at: svc.lastSuccessAt ?? now, notice: err == .rateLimited ? .rateLimited(retryAt: retryAt) : .staleError(err)))
+                    self.applyQuotaEvent(.fetched(q, source: .offlineCache, at: svc.lastSuccessAt(for: source) ?? now, notice: err == .rateLimited ? .rateLimited(retryAt: retryAt) : .staleError(err)), for: source)
                 case .noToken:
-                    self.quotaFetchGen.invalidate()
-                    self.applyQuotaEvent(.tokenPresenceChanged(false))
-                case .unauthorized:   self.applyQuotaEvent(.fetchFailed(.unauthorized, retryAt: nil, at: now))
-                case .rateLimited:    self.applyQuotaEvent(.fetchFailed(.rateLimited, retryAt: svc.rateLimitCooldownUntil, at: now))
-                case .networkFailure: self.applyQuotaEvent(.fetchFailed(.networkFailure, retryAt: nil, at: now))
-                case .decodeFailure:  self.applyQuotaEvent(.fetchFailed(.decodeFailure, retryAt: nil, at: now))
+                    curGen.invalidate()
+                    self.sourceQuotaFetchGens[source] = curGen
+                    self.applyQuotaEvent(.tokenPresenceChanged(false), for: source)
+                case .unauthorized:   self.applyQuotaEvent(.fetchFailed(.unauthorized, retryAt: nil, at: now), for: source)
+                case .rateLimited:    self.applyQuotaEvent(.fetchFailed(.rateLimited, retryAt: svc.rateLimitCooldownUntil(for: source), at: now), for: source)
+                case .networkFailure: self.applyQuotaEvent(.fetchFailed(.networkFailure, retryAt: nil, at: now), for: source)
+                case .decodeFailure:  self.applyQuotaEvent(.fetchFailed(.decodeFailure, retryAt: nil, at: now), for: source)
                 }
             }
         }
@@ -600,7 +925,7 @@ class UsageStore: ObservableObject {
     }
 
     private func mergedBlueprintYearDays(year: Int) -> [String: Int] {
-        var merged = yearTimeCache[year] ?? (viewingTimeYear == year ? yearTimeDays : nil) ?? (archiveHistoryLocally ? archive.yearSeconds(year: year) : [:])
+        var merged = yearTimeCache[year] ?? (viewingTimeYear == year ? yearTimeDays : nil) ?? (archiveHistoryLocally ? archive.yearSeconds(year: year, sources: dataSources.enabledSources) : [:])
         let prefix = String(format: "%04d-", year)
         for (k, day) in currentTimeData?.days ?? [:] where k.hasPrefix(prefix) && day.totalSeconds > 0 { merged[k] = max(merged[k] ?? 0, day.totalSeconds) }
         return merged
@@ -656,6 +981,7 @@ class UsageStore: ObservableObject {
         sessionStore.trimIdleMemory()
         scannerQueue.async { [weak self] in
             self?.usageScanner.trimIdleMemory()
+            ExternalUsageScanner.shared.trimIdleMemory()
         }
     }
 
@@ -701,34 +1027,93 @@ class UsageStore: ObservableObject {
         republishAfterArchiveChange()
     }
 
-    private func archiveOverlayHistorical(month: PeriodUsage?, daily: [DailyUsage]?, time: TimeData?, yearMonth: String) -> (PeriodUsage?, [DailyUsage]?, TimeData?) {
-        guard archiveHistoryLocally else { return (month, daily, time) }
-        let (ad, at) = archive.overlay(mergingDaily: daily, time: time, yearMonth: yearMonth)
-        let finalDaily = ad.isEmpty ? daily : ad, finalTime = at.isEmpty ? time : TimeData(gapMinutes: time?.gapMinutes ?? 10, days: at)
-        return ((finalDaily?.isEmpty == false) ? UsageParser.mergeDailyUsages(finalDaily!) : month, finalDaily, finalTime)
+    private static func periodUsageFromDaily(_ daily: [DailyUsage], fallbackWorkspaces: [WorkspaceUsage] = []) -> PeriodUsage {
+        let periods = daily.map {
+            PeriodUsage(
+                cost: $0.cost,
+                models: $0.models,
+                totalMessages: $0.models.reduce(0) { $0 + $1.messages },
+                totalTokens: $0.totalTokens,
+                cacheCliffs: $0.cacheCliffs,
+                cacheCliffCost: $0.cacheCliffCost,
+                workspaces: $0.workspaces
+            )
+        }
+        let combined = ExternalParsersLogic.combinePeriodUsages(periods)
+        if combined.workspaces.isEmpty && !fallbackWorkspaces.isEmpty {
+            return PeriodUsage(
+                cost: combined.cost,
+                models: combined.models,
+                totalMessages: combined.totalMessages,
+                totalTokens: combined.totalTokens,
+                cacheCliffs: combined.cacheCliffs,
+                cacheCliffCost: combined.cacheCliffCost,
+                workspaces: fallbackWorkspaces
+            )
+        }
+        return combined
+    }
+
+    private static func deriveExternalToday(_ days: [DailyUsage], now: Date) -> PeriodUsage {
+        let todayKey = AppDate.dayKey(now)
+        guard let day = days.first(where: { $0.dateString == todayKey }) else {
+            return PeriodUsage(cost: 0, models: [], totalMessages: 0, totalTokens: 0)
+        }
+        return PeriodUsage(
+            cost: day.cost,
+            models: day.models,
+            totalMessages: day.models.reduce(0) { $0 + $1.messages },
+            totalTokens: day.totalTokens,
+            cacheCliffs: day.cacheCliffs,
+            cacheCliffCost: day.cacheCliffCost,
+            workspaces: day.workspaces
+        )
+    }
+
+    private static func deriveExternalWeek(_ days: [DailyUsage], now: Date) -> PeriodUsage {
+        guard let monday = AppDate.mondayOfWeek(containing: now) else {
+            return PeriodUsage(cost: 0, models: [], totalMessages: 0, totalTokens: 0)
+        }
+        let monKey = AppDate.dayKey(monday)
+        let sunDate = AppDate.gregorian.date(byAdding: .day, value: 6, to: monday) ?? now
+        let sunKey = AppDate.dayKey(sunDate)
+        let weekDays = days.filter { AppDate.isValidDayKey($0.dateString) && $0.dateString >= monKey && $0.dateString <= sunKey }
+        return periodUsageFromDaily(weekDays)
     }
 
     func archiveSweepIfNeeded(force: Bool = false) {
         guard let gen = archiveSweepGate.beginSweep(force: force, enabled: archiveHistoryLocally) else { return }
         let now = Date(), todayKey = AppDate.dayKey(now)
+        let enabledSources = dataSources.orderedEnabledSources
         let startKey = (UserDefaults.standard.string(forKey: "archiveSweptThrough").flatMap { hwm in
             AppDate.gregorian.date(byAdding: .day, value: -2, to: now).map { min(hwm, AppDate.dayKey($0)) }
         }) ?? AppDate.gregorian.date(byAdding: .day, value: -200, to: now).map(AppDate.dayKey) ?? todayKey
 
         scannerQueue.async { [weak self] in
             guard let self = self else { return }
-            let (daily, time, ok) = autoreleasepool { () -> ([DailyUsage]?, TimeData?, Bool) in
-                let report = self.usageScanner.scanRange("\(startKey):\(todayKey)", now: now)
+            let (agyDaily, agyTime, extSweeps, ok) = autoreleasepool { () -> ([DailyUsage]?, TimeData?, [(AgentSource, [DailyUsage]?, TimeData?)], Bool) in
+                let rangeSpec = "\(startKey):\(todayKey)"
+                let report = self.usageScanner.scanRange(rangeSpec, now: now)
                 let d = report.map { $0.dailyBreakdown.isEmpty ? nil : $0.dailyBreakdown } ?? nil
-                return (d, report?.time, report != nil)
+                var externals: [(AgentSource, [DailyUsage]?, TimeData?)] = []
+                for src in enabledSources where src != .antigravity {
+                    if let ext = ExternalUsageScanner.shared.scanSource(src, rangeSpec: rangeSpec, now: now) {
+                        externals.append((src, ext.allDays.isEmpty ? nil : ext.allDays, ext.time))
+                    }
+                }
+                return (d, report?.time, externals, report != nil)
             }
             if !self.panelVisibleBox.matches(1) {
                 self.usageScanner.trimIdleMemory()
+                ExternalUsageScanner.shared.trimIdleMemory()
             }
             DispatchQueue.main.async { [weak self] in
                 guard let self = self, self.archiveSweepGate.finish(generation: gen, succeeded: ok),
                       self.archiveHistoryLocally, ok else { return }
-                self.archive.merge(daily: daily, time: time)
+                self.archive.merge(daily: agyDaily, time: agyTime, for: .antigravity)
+                for (src, extDaily, extTime) in extSweeps where self.dataSources.isEnabled(src) {
+                    self.archive.merge(daily: extDaily, time: extTime, for: src)
+                }
                 UserDefaults.standard.set(todayKey, forKey: "archiveSweptThrough")
             }
         }
@@ -739,7 +1124,12 @@ class UsageStore: ObservableObject {
     func navigateMonth(offset: Int) {
         guard monthNav.navigate(offset: offset) else { return }
         syncMonthNavToPublished()
-        if isCurrentMonth { refresh() } else { loadHistoricalMonth(force: false) }
+        if isCurrentMonth {
+            if !perSourceCurrentMonth.isEmpty { projectCurrentMonthFromMemory() }
+            refresh()
+        } else {
+            loadHistoricalMonth(force: false)
+        }
         syncActiveLoadingFlag()
     }
 
@@ -758,30 +1148,119 @@ class UsageStore: ObservableObject {
         if selectedTab == .cost && isPanelVisible { refreshGitOutcomesIfNeeded() }
     }
 
-    func loadHistoricalMonth(force: Bool = false) {
-        let y = viewingYear, m = viewingMonth, ym = ymKey(y, m)
-        if !force, let snap = loadCacheSnapshot(year: y, month: m), snap.dailyBreakdown != nil, snap.time != nil,
-           SnapshotFreshnessPolicy.isCompleteHistoricalSnapshot(year: y, month: m, lastUpdated: snap.lastUpdated) {
-            historicalLoadGate.invalidate()
-            let (om, od, ot) = archiveOverlayHistorical(month: snap.data, daily: snap.dailyBreakdown, time: snap.time, yearMonth: ym)
-            applyHistoricalPhase(UsageStateLogic.classifyHistoricalMonth(month: om, dailyBreakdown: od, time: ot, scriptSucceeded: true, cached: nil))
+    private func projectHistoricalMonth(yearMonth ym: String, bySource: [AgentSource: HistoricalSourceData], cached: HistoricalMonthBundle?) {
+        let usageSources = AgentSource.allCases.filter { dataSources.effectiveUsageSources.contains($0) }
+        let timeSources = dataSources.orderedEnabledSources
+
+        let rawUsageList = usageSources.compactMap { bySource[$0]?.month }
+        let rawMonth = ExternalParsersLogic.combinePeriodUsages(rawUsageList)
+        let rawDaily = ExternalParsersLogic.combineDailyBreakdowns(usageSources.compactMap { bySource[$0]?.daily })
+        let rawTime = ExternalParsersLogic.combineTimeData(timeSources.compactMap { bySource[$0]?.time })
+
+        let finalMonth: PeriodUsage?
+        let finalDaily: [DailyUsage]?
+        let finalTime: TimeData?
+        if archiveHistoryLocally {
+            let (ad, _) = archive.readOverlay(sources: Set(usageSources), yearMonth: ym)
+            let (_, at) = archive.readOverlay(sources: Set(timeSources), yearMonth: ym)
+            finalDaily = ad.isEmpty ? rawDaily : ad
+            if let fd = finalDaily, !fd.isEmpty {
+                finalMonth = (usageSources == [.antigravity])
+                    ? UsageParser.mergeDailyUsages(fd)
+                    : Self.periodUsageFromDaily(fd, fallbackWorkspaces: rawMonth.workspaces)
+            } else {
+                finalMonth = rawMonth
+            }
+            finalTime = at.isEmpty ? rawTime : TimeData(gapMinutes: rawTime?.gapMinutes ?? 10, days: at)
+        } else {
+            finalMonth = rawMonth
+            finalDaily = rawDaily
+            finalTime = rawTime
+        }
+        applyHistoricalPhase(UsageStateLogic.classifyHistoricalMonth(month: finalMonth, dailyBreakdown: finalDaily, time: finalTime, scriptSucceeded: true, cached: cached))
+    }
+
+    private func projectHistoricalMonthFromMemoryOrArchive(yearMonth ym: String) {
+        if let cache = historicalMonthCache, cache.yearMonth == ym {
+            projectHistoricalMonth(yearMonth: ym, bySource: cache.bySource, cached: nil)
             return
         }
+        if archiveHistoryLocally {
+            projectHistoricalMonth(yearMonth: ym, bySource: [:], cached: nil)
+        } else {
+            loadHistoricalMonth(force: false)
+        }
+    }
+
+    func loadHistoricalMonth(force: Bool = false) {
+        let y = viewingYear, m = viewingMonth, ym = ymKey(y, m)
+        let enabledSources = dataSources.orderedEnabledSources
+        let completeAGYSnap: MonthlySnapshot? = {
+            guard !force, let snap = loadCacheSnapshot(year: y, month: m),
+                  snap.dailyBreakdown != nil, snap.time != nil,
+                  SnapshotFreshnessPolicy.isCompleteHistoricalSnapshot(year: y, month: m, lastUpdated: snap.lastUpdated) else { return nil }
+            return snap
+        }()
+
+        if enabledSources == [.antigravity], let snap = completeAGYSnap {
+            historicalLoadGate.invalidate()
+            if archiveHistoryLocally {
+                archive.merge(daily: snap.dailyBreakdown, time: snap.time, for: .antigravity)
+            }
+            let bySource: [AgentSource: HistoricalSourceData] = [
+                .antigravity: HistoricalSourceData(month: snap.data, daily: snap.dailyBreakdown, time: snap.time)
+            ]
+            historicalMonthCache = (ym, bySource)
+            projectHistoricalMonth(yearMonth: ym, bySource: bySource, cached: nil)
+            return
+        }
+
         guard let gen = historicalLoadGate.beginLoad(yearMonth: ym, force: force) else { return }
         if !force { viewingTimeData = nil }
         historicalMonthLoadPhase = force ? historicalMonthLoadPhase.transitioningToLoading() : .loading(cached: nil)
         syncActiveLoadingFlag()
+        let rangeSpec = AppDate.monthDateRange(year: y, month: m)
         scannerQueue.async { [weak self] in
             guard let self = self else { return }
-            let (data, daily, time) = self.fetchMonthData(AppDate.monthDateRange(year: y, month: m), yearMonth: ym)
+            var bySource: [AgentSource: HistoricalSourceData] = [:]
+            var agyFreshlyScanned: HistoricalSourceData? = nil
+            var agySucceeded = false
+            if let snap = completeAGYSnap {
+                bySource[.antigravity] = HistoricalSourceData(month: snap.data, daily: snap.dailyBreakdown, time: snap.time)
+                agySucceeded = true
+            } else {
+                let (data, daily, time) = self.fetchMonthData(rangeSpec, yearMonth: ym)
+                if let data = data {
+                    let agy = HistoricalSourceData(month: data, daily: daily, time: time)
+                    bySource[.antigravity] = agy
+                    agyFreshlyScanned = agy
+                    agySucceeded = true
+                }
+            }
+            for src in enabledSources where src != .antigravity {
+                if let ext = ExternalUsageScanner.shared.scanSource(src, rangeSpec: rangeSpec) {
+                    bySource[src] = HistoricalSourceData(
+                        month: ext.period,
+                        daily: ext.dailyBreakdown(forYearMonth: ym),
+                        time: ext.time
+                    )
+                }
+            }
             DispatchQueue.main.async {
                 self.historicalLoadGate.completeLoad(generation: gen)
                 guard self.historicalLoadGate.isCurrent(generation: gen, yearMonth: ym, currentYearMonth: self.ymKey(self.viewingYear, self.viewingMonth)) else { return }
                 let cached = self.historicalMonthLoadPhase.value
-                if let data = data {
-                    self.saveCache(year: y, month: m, data: data, daily: daily, time: time)
-                    let (om, od, ot) = self.archiveOverlayHistorical(month: data, daily: daily, time: time, yearMonth: ym)
-                    self.applyHistoricalPhase(UsageStateLogic.classifyHistoricalMonth(month: om, dailyBreakdown: od, time: ot, scriptSucceeded: true, cached: cached))
+                if agySucceeded {
+                    if let agy = agyFreshlyScanned {
+                        self.saveCache(year: y, month: m, data: agy.month, daily: agy.daily, time: agy.time)
+                    }
+                    if self.archiveHistoryLocally {
+                        for (src, item) in bySource where self.dataSources.isEnabled(src) {
+                            self.archive.merge(daily: item.daily, time: item.time, for: src)
+                        }
+                    }
+                    self.historicalMonthCache = (ym, bySource)
+                    self.projectHistoricalMonth(yearMonth: ym, bySource: bySource, cached: cached)
                 } else {
                     self.applyHistoricalPhase(UsageStateLogic.classifyHistoricalMonth(month: nil, dailyBreakdown: nil, time: nil, scriptSucceeded: false, cached: cached))
                 }
@@ -809,7 +1288,43 @@ class UsageStore: ObservableObject {
         archiveSweepIfNeeded(force: force)
     }
 
-    private func applyCurrentMonthResults(_ res: ScanResults, fetchedYear: Int, fetchedMonth: Int, weekStart: String?, persist: Bool) {
+    private func projectCurrentMonthFromMemory(now: Date = Date(), applyIntermediateLoading: Bool = false, persistRefreshGit: Bool = false) {
+        let usageSources = AgentSource.allCases.filter { dataSources.effectiveUsageSources.contains($0) }
+        let timeSources = dataSources.orderedEnabledSources
+
+        let todayVal = ExternalParsersLogic.combinePeriodUsages(usageSources.compactMap { perSourceCurrentMonth[$0]?.today })
+        let weekVal = ExternalParsersLogic.combinePeriodUsages(usageSources.compactMap { perSourceCurrentMonth[$0]?.week })
+        let monthVal = ExternalParsersLogic.combinePeriodUsages(usageSources.compactMap { perSourceCurrentMonth[$0]?.month })
+        let dailyVal = ExternalParsersLogic.combineDailyBreakdowns(usageSources.compactMap { perSourceCurrentMonth[$0]?.daily })
+        let timeVal = ExternalParsersLogic.combineTimeData(timeSources.compactMap { perSourceCurrentMonth[$0]?.time })
+
+        let phase = UsageStateLogic.classifyCurrentMonth(
+            today: todayVal,
+            week: weekVal,
+            month: monthVal,
+            dailyBreakdown: dailyVal,
+            time: timeVal,
+            scriptSucceeded: true,
+            cached: nil
+        )
+        currentMonthData = monthVal
+        currentTimeData = timeVal
+        currentMonthLoadPhase = applyIntermediateLoading ? refreshQueue.phaseForIntermediateResult(phase) : phase
+        recomputeTimeToday(now: now)
+        if isCurrentMonth {
+            setDisplayedMonthFields(today: todayVal, week: weekVal, month: monthVal, daily: dailyVal, time: timeVal)
+            if selectedTab == .cost && isPanelVisible { refreshGitOutcomesIfNeeded(force: persistRefreshGit) }
+        }
+    }
+
+    private func applyCurrentMonthMultiSourceResults(
+        _ scanned: [AgentSource: ScanResults],
+        hasLocalData: [AgentSource: Bool],
+        fetchedYear: Int,
+        fetchedMonth: Int,
+        weekStart: String?,
+        persist: Bool
+    ) {
         let applyNow = Date()
         guard SnapshotFreshnessPolicy.isFreshCurrentMonthFetch(fetchedYear: fetchedYear, fetchedMonth: fetchedMonth, now: applyNow) else {
             if monthNav.syncClock(now: applyNow) { syncMonthNavToPublished() }
@@ -817,54 +1332,129 @@ class UsageStore: ObservableObject {
             completeRefreshQueueAndCheckFollowUp()
             return
         }
-        let phase = UsageStateLogic.classifyCurrentMonth(today: res.today, week: res.week, month: res.month, dailyBreakdown: res.daily, time: res.time, scriptSucceeded: true, cached: nil)
-        currentMonthData = res.month
-        currentTimeData = res.time
-        currentMonthLoadPhase = refreshQueue.phaseForIntermediateResult(phase)
-        if persist {
-            if archiveHistoryLocally { archive.merge(daily: res.daily, time: res.time) }
-            saveCache(year: fetchedYear, month: fetchedMonth, data: res.month, daily: res.daily, week: res.week, weekStart: weekStart, time: res.time)
+        var activeScanned: [AgentSource: ScanResults] = [:]
+        var activeLocalData: [AgentSource: Bool] = [.antigravity: true]
+        for src in dataSources.orderedEnabledSources {
+            if let res = scanned[src] { activeScanned[src] = res }
+            if let has = hasLocalData[src] { activeLocalData[src] = has }
         }
-        recomputeTimeToday(now: applyNow)
+        perSourceCurrentMonth = activeScanned
+        if sourceHasLocalData != activeLocalData { sourceHasLocalData = activeLocalData }
+
+        if persist {
+            if archiveHistoryLocally {
+                for src in dataSources.orderedEnabledSources {
+                    if let res = activeScanned[src] {
+                        archive.merge(daily: res.daily, time: res.time, for: src)
+                    }
+                }
+            }
+            if let agy = activeScanned[.antigravity] {
+                saveCache(year: fetchedYear, month: fetchedMonth, data: agy.month, daily: agy.daily, week: agy.week, weekStart: weekStart, time: agy.time)
+            }
+        }
         lastUpdate = applyNow
         if let ws = weekStart { currentWeekStartKey = ws }
-        if isCurrentMonth {
-            setDisplayedMonthFields(today: res.today, week: res.week, month: res.month, daily: res.daily, time: res.time)
-            if selectedTab == .cost && isPanelVisible { refreshGitOutcomesIfNeeded(force: persist) }
-        }
+        projectCurrentMonthFromMemory(now: applyNow, applyIntermediateLoading: true, persistRefreshGit: persist)
         completeRefreshQueueAndCheckFollowUp()
     }
 
     private func startCurrentMonthScanRefresh(force: Bool) {
+        let enabledSources = dataSources.orderedEnabledSources
+        let enabledMask = dataSources.enabledSourcesMask
         scannerQueue.async { [weak self] in
             guard let self = self else { return }
             let now = Date(), y = self.calYear(now), m = AppDate.gregorian.component(.month, from: now)
             let ym = self.ymKey(y, m), monday = AppDate.mondayOfWeek(containing: now)
-            var fp = self.computeScanFingerprint(monthKey: ym, dayKey: AppDate.dayKey(now), weekCrossesMonth: monday.map { AppDate.monthKey($0) != ym } ?? false)
-            if !force, let fp = fp, fp == self.lastScanFingerprint, let cached = self.lastScanResults {
-                DispatchQueue.main.async { self.applyCurrentMonthResults(cached, fetchedYear: y, fetchedMonth: m, weekStart: nil, persist: false) }
+            let weekCrossesMonth = monday.map { AppDate.monthKey($0) != ym } ?? false
+            var fp = self.computeScanFingerprint(
+                monthKey: ym,
+                dayKey: AppDate.dayKey(now),
+                weekCrossesMonth: weekCrossesMonth,
+                enabledSources: enabledSources,
+                enabledSourcesMask: enabledMask
+            )
+            if !force, let fp = fp, fp == self.lastScanFingerprint, let cached = self.lastPerSourceResults {
+                let cachedHasLocal = self.lastScannedHasLocalData
+                DispatchQueue.main.async {
+                    self.applyCurrentMonthMultiSourceResults(cached, hasLocalData: cachedHasLocal, fetchedYear: y, fetchedMonth: m, weekStart: nil, persist: false)
+                }
                 return
             }
 
-            let (resOpt, weekStart): (ScanResults?, String?) = autoreleasepool {
-                let (monthUsage, daily, monthTime) = self.fetchMonthData("month", yearMonth: ym, now: now)
-                guard let validMonth = monthUsage else { return (nil, nil) }
-                let t = AppDate.deriveToday(daily, now: now)
-                var w = AppDate.deriveWeek(daily, now: now), crossTime: TimeData?
+            let (scannedOpt, hasLocalMap, weekStart): ([AgentSource: ScanResults]?, [AgentSource: Bool], String?) = autoreleasepool {
                 let ws = monday.map(AppDate.dayKey)
-                if let monday = monday, let sk = ws, AppDate.monthKey(monday) != ym {
-                    if let crossReport = self.usageScanner.scanRange("\(sk):\(AppDate.dayKey(now))", now: now),
-                       crossReport.period.cost >= w.cost {
-                        w = crossReport.period
-                        crossTime = crossReport.time
-                    } else { fp = nil }
+                let zero = PeriodUsage(cost: 0, models: [], totalMessages: 0, totalTokens: 0)
+                let extSources = enabledSources.filter { $0 != .antigravity }
+
+                var extResults: [AgentSource: (ScanResults, Bool)] = [:]
+                let extLock = NSLock()
+                let extGroup = DispatchGroup()
+                if !extSources.isEmpty {
+                    extGroup.enter()
+                    DispatchQueue.global(qos: .utility).async {
+                        var localExt: [AgentSource: (ScanResults, Bool)] = [:]
+                        for src in extSources {
+                            autoreleasepool {
+                                if let ext = ExternalUsageScanner.shared.scanSource(src, rangeSpec: "month", now: now) {
+                                    let extDaily = ext.dailyBreakdown(forYearMonth: ym)
+                                    let extToday = Self.deriveExternalToday(ext.allDays, now: now)
+                                    var extWeek = Self.deriveExternalWeek(ext.allDays, now: now)
+                                    var extTime: TimeData? = ext.time
+                                    if let monday = monday, let sk = ws, AppDate.monthKey(monday) != ym {
+                                        if let crossExt = ExternalUsageScanner.shared.scanSource(src, rangeSpec: "\(sk):\(AppDate.dayKey(now))", now: now) {
+                                            if crossExt.period.cost >= extWeek.cost { extWeek = crossExt.period }
+                                            extTime = UsageParser.mergeTimeData(base: extTime, override: crossExt.time)
+                                        }
+                                    }
+                                    localExt[src] = (ScanResults(today: extToday, week: extWeek, month: ext.period, daily: extDaily, time: extTime), ext.hasAnyLocalData)
+                                } else {
+                                    localExt[src] = (ScanResults(today: zero, week: zero, month: zero, daily: nil, time: nil), ExternalUsageScanner.shared.hasLocalData(for: src))
+                                }
+                            }
+                        }
+                        extLock.withLock { extResults = localExt }
+                        extGroup.leave()
+                    }
                 }
-                return (ScanResults(today: t, week: w, month: validMonth, daily: daily, time: UsageParser.mergeTimeData(base: monthTime, override: crossTime)), ws)
+
+                let agyPair: (res: ScanResults?, clearFP: Bool) = autoreleasepool {
+                    let (monthUsage, daily, monthTime) = self.fetchMonthData("month", yearMonth: ym, now: now)
+                    guard let validMonth = monthUsage else { return (nil, false) }
+                    let t = AppDate.deriveToday(daily, now: now)
+                    var w = AppDate.deriveWeek(daily, now: now), crossTime: TimeData?
+                    var clear = false
+                    if let monday = monday, let sk = ws, AppDate.monthKey(monday) != ym {
+                        if let crossReport = self.usageScanner.scanRange("\(sk):\(AppDate.dayKey(now))", now: now),
+                           crossReport.period.cost >= w.cost {
+                            w = crossReport.period
+                            crossTime = crossReport.time
+                        } else { clear = true }
+                    }
+                    return (ScanResults(today: t, week: w, month: validMonth, daily: daily, time: UsageParser.mergeTimeData(base: monthTime, override: crossTime)), clear)
+                }
+                if !extSources.isEmpty { extGroup.wait() }
+                if agyPair.clearFP { fp = nil }
+                guard let agyRes = agyPair.res else { return (nil, [.antigravity: false], nil) }
+                var bySource: [AgentSource: ScanResults] = [.antigravity: agyRes]
+                var localFlags: [AgentSource: Bool] = [.antigravity: true]
+
+                let finishedExt = extLock.withLock { extResults }
+                for src in extSources {
+                    if let pair = finishedExt[src] {
+                        bySource[src] = pair.0
+                        localFlags[src] = pair.1
+                    }
+                }
+                return (bySource, localFlags, ws)
             }
-            guard let res = resOpt else {
+            guard let scanned = scannedOpt else {
                 self.lastScanFingerprint = nil
-                self.lastScanResults = nil
-                if !self.panelVisibleBox.matches(1) { self.usageScanner.trimIdleMemory() }
+                self.lastPerSourceResults = nil
+                if !self.panelVisibleBox.matches(1) {
+                    self.usageScanner.trimIdleMemory()
+                    ExternalUsageScanner.shared.trimIdleMemory()
+                }
                 DispatchQueue.main.async {
                     let c = self.currentMonthLoadPhase.value
                     let failed = UsageStateLogic.classifyCurrentMonth(today: c?.today, week: c?.week, month: nil, dailyBreakdown: c?.dailyBreakdown, time: c?.time, scriptSucceeded: false, cached: c)
@@ -874,9 +1464,15 @@ class UsageStore: ObservableObject {
                 return
             }
             self.lastScanFingerprint = fp
-            self.lastScanResults = res
-            if !self.panelVisibleBox.matches(1) { self.usageScanner.trimIdleMemory() }
-            DispatchQueue.main.async { self.applyCurrentMonthResults(res, fetchedYear: y, fetchedMonth: m, weekStart: weekStart, persist: true) }
+            self.lastPerSourceResults = scanned
+            self.lastScannedHasLocalData = hasLocalMap
+            if !self.panelVisibleBox.matches(1) {
+                self.usageScanner.trimIdleMemory()
+                ExternalUsageScanner.shared.trimIdleMemory()
+            }
+            DispatchQueue.main.async {
+                self.applyCurrentMonthMultiSourceResults(scanned, hasLocalData: hasLocalMap, fetchedYear: y, fetchedMonth: m, weekStart: weekStart, persist: true)
+            }
         }
     }
 
@@ -928,15 +1524,11 @@ class UsageStore: ObservableObject {
             if let cw = snap.week, let cs = snap.weekStart, let mon = AppDate.mondayOfWeek(containing: now), cs == AppDate.dayKey(mon), cw.cost >= d.cost { return cw }
             return d
         }()
-        currentMonthData = snap.data
-        currentTimeData = snap.time
-        setDisplayedMonthFields(today: rToday, week: rWeek, month: snap.data, daily: daily, time: snap.time)
-        currentMonthLoadPhase = .loaded(CurrentMonthBundle(today: rToday, week: rWeek, month: snap.data, dailyBreakdown: daily, time: snap.time))
-        recomputeTimeToday()
+        perSourceCurrentMonth[.antigravity] = ScanResults(today: rToday, week: rWeek, month: snap.data, daily: daily, time: snap.time)
         lastUpdate = snap.lastUpdated
         if let ws = snap.weekStart { currentWeekStartKey = ws }
+        projectCurrentMonthFromMemory(now: now, applyIntermediateLoading: false, persistRefreshGit: false)
         syncActiveLoadingFlag()
-        if selectedTab == .cost && isPanelVisible { refreshGitOutcomesIfNeeded() }
     }
 
     private func recomputeTimeToday(now: Date = Date()) { assign(\.timeTodaySeconds, currentTimeData?.days[AppDate.dayKey(now)]?.totalSeconds ?? 0) }
@@ -953,19 +1545,45 @@ class UsageStore: ObservableObject {
     }
 
     private func fetchYearTimeOffMain(year: Int, completion: @escaping ((days: [String: Int]?, scanFailed: Bool)) -> Void) {
+        let enabledSources = dataSources.orderedEnabledSources
         scannerQueue.async { [weak self] in
             guard let self = self else { return }
-            let parsed = self.usageScanner.scanYearTime(year: year)
+            let parsed = self.usageScanner.scanYearTimeIntervals(year: year)
+            var extBySource: [(AgentSource, [String: DayTimeUsage])] = []
+            for src in enabledSources where src != .antigravity {
+                if let extDays = ExternalUsageScanner.shared.scanYearTimeIntervals(source: src, year: year), !extDays.isEmpty {
+                    extBySource.append((src, extDays))
+                }
+            }
             DispatchQueue.main.async { [weak self] in
                 guard let self = self else { return }
-                if let parsed = parsed, parsed.year == year {
+                let gap = parsed?.gapMinutes ?? NativeScannerLogic.defaultGapMinutes
+                let agyDays: [String: DayTimeUsage]? = (parsed?.year == year) ? parsed?.days : nil
+                var timeDataItems: [TimeData] = []
+                if let agyDays, !agyDays.isEmpty {
+                    timeDataItems.append(TimeData(gapMinutes: gap, days: agyDays))
+                }
+                for (src, extDays) in extBySource where self.dataSources.isEnabled(src) {
+                    timeDataItems.append(TimeData(gapMinutes: gap, days: extDays))
+                }
+                let combinedRaw: [String: Int] = ExternalParsersLogic.combineTimeData(timeDataItems, gapMinutes: gap)?
+                    .days.mapValues(\.totalSeconds) ?? [:]
+
+                if agyDays != nil || !extBySource.isEmpty {
                     if self.archiveHistoryLocally {
-                        self.archive.mergeYearSeconds(parsed.days)
-                        let ov = self.archive.yearSeconds(year: year)
-                        completion((ov.isEmpty ? parsed.days : ov, false))
-                    } else { completion((parsed.days, false)) }
+                        if let agyDays, !agyDays.isEmpty {
+                            self.archive.merge(daily: nil, time: TimeData(gapMinutes: gap, days: agyDays), for: .antigravity)
+                        }
+                        for (src, extDays) in extBySource where self.dataSources.isEnabled(src) {
+                            self.archive.merge(daily: nil, time: TimeData(gapMinutes: gap, days: extDays), for: src)
+                        }
+                        let ov = self.archive.yearSeconds(year: year, sources: self.dataSources.enabledSources)
+                        completion((ov.isEmpty ? combinedRaw : ov, false))
+                    } else {
+                        completion((combinedRaw, false))
+                    }
                 } else {
-                    let archived = self.archiveHistoryLocally ? self.archive.yearSeconds(year: year) : [:]
+                    let archived = self.archiveHistoryLocally ? self.archive.yearSeconds(year: year, sources: self.dataSources.enabledSources) : [:]
                     completion((archived.isEmpty ? nil : archived, parsed == nil))
                 }
             }
@@ -1021,7 +1639,13 @@ class UsageStore: ObservableObject {
         return (report.period, report.dailyBreakdown(forYearMonth: yearMonth), report.time)
     }
 
-    private func computeScanFingerprint(monthKey: String, dayKey: String, weekCrossesMonth: Bool) -> String? {
+    private func computeScanFingerprint(
+        monthKey: String,
+        dayKey: String,
+        weekCrossesMonth: Bool,
+        enabledSources: [AgentSource],
+        enabledSourcesMask: Int
+    ) -> String? {
         var hasher = Hasher(), count = 0, sawAnyRoot = false
         let home = NSHomeDirectory()
         func addStat(_ path: String, _ tag: UInt8) {
@@ -1062,9 +1686,18 @@ class UsageStore: ObservableObject {
         let pricingPath = (AGYLocator.cacheDir(home: home) as NSString)
             .appendingPathComponent(NativeUsageScanner.pricingCacheFileName)
         addStat(pricingPath, 9)
+        var extFPs: [String] = []
+        for src in enabledSources where src != .antigravity {
+            let extFP = ExternalUsageScanner.shared.sourceFingerprint(src) ?? "none"
+            hasher.combine(src.rawValue)
+            hasher.combine(extFP)
+            extFPs.append("\(src.rawValue)=\(extFP)")
+            if extFP != "none" { sawAnyRoot = true }
+        }
         let tzStamp = NativeScannerLogic.timeZoneStamp(for: .autoupdatingCurrent)
+        let extSuffix = extFPs.isEmpty ? "" : "|ext=\(extFPs.joined(separator: ","))"
         return sawAnyRoot
-            ? "\(hasher.finalize())|n=\(count)|\(monthKey)|\(dayKey)|w=\(weekCrossesMonth)|tz=\(tzStamp)|native-v\(NativeScannerLogic.version)"
+            ? "\(hasher.finalize())|n=\(count)|m=\(enabledSourcesMask)|\(monthKey)|\(dayKey)|w=\(weekCrossesMonth)|tz=\(tzStamp)|native-v\(NativeScannerLogic.version)\(extSuffix)"
             : nil
     }
 }

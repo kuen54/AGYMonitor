@@ -4200,6 +4200,145 @@ struct FormalStateMachineProofTests {
         #expect(nanState.phase == .cachedFresh(cachedAtEpoch: 0.0))
         #expect(nanOk == [.clearBackoffMarker, .useDiskCache])
     }
+
+    // -------------------------------------------------------------------------
+    // Domain 14: DataSourceSelectionMachine (v3.1.0 Multi-Harness Ledger Sources)
+    // -------------------------------------------------------------------------
+    @Test("Domain 14 — DataSourceSelectionMachine exhaustive BFS proves AGY always-on, filter/plan subset invariants, idempotence & 1-step reset")
+    func proveDataSourceSelectionMachine() {
+        struct Key: Hashable {
+            let mask: Int
+            let filter: UsageSourceFilter
+            let plan: AgentSource
+        }
+
+        var allEvents: [(String, DataSourceSelectionEvent)] = []
+        for src in AgentSource.allCases {
+            allEvents.append(("set(\(src.rawValue),T)", .setSourceEnabled(src, true)))
+            allEvents.append(("set(\(src.rawValue),F)", .setSourceEnabled(src, false)))
+            allEvents.append(("toggle(\(src.rawValue))", .toggleSource(src)))
+        }
+        for flt in UsageSourceFilter.allCases {
+            allEvents.append(("filter(\(flt.rawValue))", .selectUsageFilter(flt)))
+        }
+        for src in AgentSource.allCases {
+            allEvents.append(("plan(\(src.rawValue))", .selectPlanSource(src)))
+        }
+        allEvents.append(("reset", .resetToDefault))
+
+        let defaultTarget = DataSourceSelectionState()
+
+        let report = FiniteStateModelChecker.explore(
+            initialStates: [
+                DataSourceSelectionState(),
+                DataSourceSelectionState(externalRawValues: ["codex", "claudeCode"], usageFilter: .codex, selectedPlanSource: .claudeCode),
+                DataSourceSelectionState(enabledSources: [], usageFilter: .claudeCode, selectedPlanSource: .codex),
+            ],
+            key: { Key(mask: $0.enabledSourcesMask, filter: $0.usageFilter, plan: $0.selectedPlanSource) },
+            eventsFor: { _ in allEvents },
+            step: { DataSourceSelectionMachine.reduce(&$0, event: $1) },
+            stateInvariant: { s in
+                // 1. .antigravity always-on invariant
+                guard s.enabledSources.contains(.antigravity),
+                      s.isEnabled(.antigravity),
+                      (s.enabledSourcesMask & AgentSource.antigravity.maskBit) != 0 else {
+                    return ".antigravity disabled in state: \(s)"
+                }
+                // 2. usageFilter subset invariant
+                if let single = s.usageFilter.agentSource, !s.enabledSources.contains(single) {
+                    return "usageFilter \(s.usageFilter) is not in enabledSources \(s.enabledSources)"
+                }
+                // 3. selectedPlanSource subset invariant
+                if !s.enabledSources.contains(s.selectedPlanSource) {
+                    return "selectedPlanSource \(s.selectedPlanSource) is not in enabledSources \(s.enabledSources)"
+                }
+                // 4. Single-source invariants
+                if !s.hasMultipleSources {
+                    if s.usageFilter != .all || !s.visibleUsageFilters.isEmpty
+                        || s.effectiveUsageSources != [.antigravity]
+                        || s.selectedPlanSource != .antigravity
+                        || !s.persistedExternalRawValues.isEmpty {
+                        return "single-source state invariant violated: \(s)"
+                    }
+                } else {
+                    let expectedVisible = [.all] + s.orderedEnabledSources.map(UsageSourceFilter.init(source:))
+                    if s.visibleUsageFilters != expectedVisible {
+                        return "visibleUsageFilters mismatch: \(s.visibleUsageFilters)"
+                    }
+                }
+                // 5. effectiveUsageSources non-empty subset of enabledSources
+                if s.effectiveUsageSources.isEmpty || !s.effectiveUsageSources.isSubset(of: s.enabledSources) {
+                    return "effectiveUsageSources invalid: \(s.effectiveUsageSources)"
+                }
+                // 6. Persisted external values never include .antigravity & round-trip cleanly
+                if s.persistedExternalRawValues.contains(AgentSource.antigravity.rawValue) {
+                    return "persistedExternalRawValues leaked antigravity"
+                }
+                let roundTrip = DataSourceSelectionState(externalRawValues: s.persistedExternalRawValues)
+                if roundTrip.enabledSources != s.enabledSources {
+                    return "persistedExternalRawValues round-trip mismatch"
+                }
+                // 7. 1-step reset reachability from EVERY reachable state
+                var resetCheck = s
+                _ = DataSourceSelectionMachine.reduce(&resetCheck, event: .resetToDefault)
+                if resetCheck != defaultTarget {
+                    return "1-step reset failed to reach defaultTarget from \(s): got \(resetCheck)"
+                }
+                return nil
+            },
+            transitionInvariant: { before, event, after, effects in
+                // .antigravity mutation attempts are strict no-ops
+                switch event {
+                case .setSourceEnabled(.antigravity, _), .toggleSource(.antigravity):
+                    if after != before || !effects.isEmpty {
+                        return "attempted mutation of .antigravity was not a strict no-op"
+                    }
+                case .selectUsageFilter, .selectPlanSource:
+                    if after.enabledSources != before.enabledSources || !effects.isEmpty {
+                        return "filter/plan selection mutated enabledSources or emitted effects: \(effects)"
+                    }
+                default:
+                    break
+                }
+
+                // Exact persistence & reload effect discipline
+                let sourcesChanged = after.enabledSources != before.enabledSources
+                let expectedEffects: [DataSourceSelectionEffect] = sourcesChanged
+                    ? [.persistExternalSources(after.persistedExternalRawValues), .reloadSources(after.enabledSources)]
+                    : []
+                if effects != expectedEffects {
+                    return "effect mismatch for \(event): expected \(expectedEffects), got \(effects)"
+                }
+
+                // Idempotence check for all idempotent events (setSourceEnabled, selectUsageFilter, selectPlanSource, resetToDefault)
+                switch event {
+                case .setSourceEnabled, .selectUsageFilter, .selectPlanSource, .resetToDefault:
+                    var again = after
+                    let secondEffects = DataSourceSelectionMachine.reduce(&again, event: event)
+                    if again != after || !secondEffects.isEmpty {
+                        return "event \(event) is not idempotent: again=\(again), secondEffects=\(secondEffects)"
+                    }
+                case .toggleSource(let src) where src != .antigravity:
+                    // Double toggle restores enabledSources
+                    var toggledBack = after
+                    _ = DataSourceSelectionMachine.reduce(&toggledBack, event: .toggleSource(src))
+                    if toggledBack.enabledSources != before.enabledSources {
+                        return "double toggle of \(src) failed to restore enabledSources"
+                    }
+                case .toggleSource:
+                    break
+                }
+                return nil
+            },
+            isRecoverableTarget: { $0 == defaultTarget }
+        )
+
+        #expect(!report.truncated)
+        #expect(report.reachableStates == 25) // Exact 1 + 6 + 6 + 12 reachable states!
+        #expect(report.transitionsChecked == 25 * allEvents.count)
+        #expect(report.violations.isEmpty, Comment(rawValue: report.violationSummary))
+        #expect(report.unrecoverableStates == 0)
+    }
 }
 
 // MARK: - Suite 2: Algorithmic, Calendar, Numerical & Parser Formal Proofs
