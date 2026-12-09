@@ -641,7 +641,7 @@ class TestNativeOracleParity(unittest.TestCase):
                 ],
                 tz="UTC",
             )
-            self.assertEqual(out["script_version"], "3.1.0")
+            self.assertEqual(out["script_version"], "3.1.1")
             self.assertEqual(out["totals_by_model"]["carbon"]["input_tokens"], 1000)
 
     # ------------------------------------------------------------------

@@ -5,7 +5,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/kuen54/AGYMonitor/releases/tag/v3.1.0"><img src="https://img.shields.io/badge/release-v3.1.0-1D4ED8?style=flat-square" alt="Release v3.1.0"/></a>
+  <a href="https://github.com/kuen54/AGYMonitor/releases/tag/v3.1.1"><img src="https://img.shields.io/badge/release-v3.1.1-1D4ED8?style=flat-square" alt="Release v3.1.1"/></a>
   <img src="https://img.shields.io/badge/macOS-13%2B%20Universal-111111?style=flat-square" alt="macOS 13+ Universal"/>
   <img src="https://img.shields.io/badge/runtime-Zero%20Python-0F766E?style=flat-square" alt="Zero Python Native Binary"/>
   <img src="https://img.shields.io/badge/tokens-0%20extra-0F766E?style=flat-square" alt="Zero Extra Tokens"/>
@@ -14,7 +14,7 @@
 </p>
 
 <p align="center">
-  <a href="#english">English</a> · <a href="#中文">中文</a> · <a href="https://github.com/kuen54/AGYMonitor/releases/tag/v3.1.0">Download v3.1.0</a>
+  <a href="#english">English</a> · <a href="#中文">中文</a> · <a href="https://github.com/kuen54/AGYMonitor/releases/tag/v3.1.1">Download v3.1.1</a>
 </p>
 
 <p align="center">

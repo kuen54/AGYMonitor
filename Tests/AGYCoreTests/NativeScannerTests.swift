@@ -611,7 +611,7 @@ struct NativeScannerTests {
         // Oracle JSON round-trip (with & without sessions)
         let objWith = report.toOracleJSONObject(includeSessions: true)
         #expect(objWith["sessions"] != nil)
-        #expect(objWith["script_version"] as? String == "3.1.0")
+        #expect(objWith["script_version"] as? String == "3.1.1")
         #expect(UsageParser.parsePeriod(objWith) == report.period)
         #expect(UsageParser.parseAllDailyBreakdown(objWith) == report.dailyBreakdown)
         #expect(UsageParser.parseTimeSection(objWith) == report.time)
