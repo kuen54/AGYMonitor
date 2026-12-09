@@ -1123,4 +1123,139 @@ struct QuotaParserTests {
         #expect(AGYQuotaParser.extractUnifiedStateSyncAccessToken("") == nil)
         #expect(AGYQuotaParser.extractUnifiedStateSyncAccessToken("not-valid-base64-$$$") == nil)
     }
+
+    @Test("Generic gemini-* (gemini-nano-banana-3) and unknown non-partner models never pollute claude_partner")
+    func geminiNanoBananaAndUnknownModelsNeverPolluteClaudeBucket() throws {
+        let availableModelsJSON = """
+        {
+          "models": {
+            "gemini-4-neon-high": {
+              "displayName": "Gemini 4 Neon (High)",
+              "quotaInfo": { "remainingFraction": 0.9605525, "resetTime": "2026-12-09T13:02:57Z" }
+            },
+            "gemini-nano-banana-3": {
+              "displayName": "Nano Banana 3",
+              "quotaInfo": { "remainingFraction": 0.9605525, "resetTime": "2026-12-09T13:02:57Z" }
+            },
+            "imagen-4-preview": {
+              "displayName": "Imagen 4 Preview",
+              "quotaInfo": { "remainingFraction": 0.42, "resetTime": "2026-12-09T11:00:00Z" }
+            },
+            "claude-opus-5-5-high": {
+              "displayName": "Claude Opus 5.5 (High)",
+              "quotaInfo": { "remainingFraction": 1, "resetTime": "2026-12-09T13:40:13Z" }
+            }
+          }
+        }
+        """
+        let summaryJSON = """
+        {
+          "groups": [
+            {
+              "displayName": "Gemini Models",
+              "buckets": [
+                {
+                  "bucketId": "gemini-weekly",
+                  "displayName": "Weekly Limit Remaining",
+                  "window": "weekly",
+                  "remainingFraction": 0.7552802,
+                  "resetTime": "2026-12-14T02:43:25Z"
+                },
+                {
+                  "bucketId": "gemini-5h",
+                  "displayName": "Five Hour Limit Remaining",
+                  "window": "5h",
+                  "remainingFraction": 0.9605525,
+                  "resetTime": "2026-12-09T13:02:57Z"
+                }
+              ]
+            },
+            {
+              "displayName": "Claude and GPT models",
+              "buckets": [
+                {
+                  "bucketId": "3p-weekly",
+                  "displayName": "Weekly Limit Remaining",
+                  "window": "weekly",
+                  "remainingFraction": 1
+                },
+                {
+                  "bucketId": "3p-5h",
+                  "displayName": "Five Hour Limit Remaining",
+                  "window": "5h",
+                  "remainingFraction": 1
+                }
+              ]
+            }
+          ]
+        }
+        """
+
+        let onlyModels = AGYQuotaParser.parseAvailableModelsJSON(Data(availableModelsJSON.utf8))
+        #expect(onlyModels.map(\.id) == ["gemini", "claude_partner"])
+        #expect(onlyModels[0].remainingPercent == 96)
+        #expect(onlyModels[0].modelClasses == [.neon])
+        #expect(onlyModels[1].remainingPercent == 100)
+        #expect(onlyModels[1].modelClasses == [.claude])
+
+        let merged = AGYQuotaParser.mergeLiveQuotaBuckets(
+            availableModelsData: Data(availableModelsJSON.utf8),
+            quotaSummaryData: Data(summaryJSON.utf8)
+        )
+        #expect(merged.map(\.id) == ["gemini", "gemini_weekly", "claude_partner", "claude_partner_weekly"])
+        #expect(merged[0].remainingPercent == 96)
+        #expect(merged[0].resetAt == AppDate.parseISO8601("2026-12-09T13:02:57Z"))
+        #expect(merged[1].remainingPercent == 76)
+        #expect(merged[2].remainingPercent == 100)
+        #expect(merged[2].resetAt == nil)
+        #expect(merged[3].remainingPercent == 100)
+        #expect(merged[3].resetAt == nil)
+    }
+
+    @Test("Authoritative retrieveUserQuotaSummary bucket beats discrepant fetchAvailableModels heuristic bucket")
+    func authoritativeSummaryBeatsDiscrepantModelHeuristicBucket() {
+        let modelsJSON = """
+        {
+          "models": {
+            "claude-opus-5-5-high": {
+              "displayName": "Claude Opus 5.5 (High)",
+              "quotaInfo": { "remainingFraction": 0.50, "resetTime": "2026-12-09T13:02:57Z" }
+            }
+          }
+        }
+        """
+        let summaryJSON = """
+        {
+          "groups": [
+            {
+              "displayName": "Claude and GPT models",
+              "buckets": [
+                {
+                  "bucketId": "3p-5h",
+                  "displayName": "Five Hour Limit Remaining",
+                  "window": "5h",
+                  "remainingFraction": 1.0
+                },
+                {
+                  "bucketId": "3p-weekly",
+                  "displayName": "Weekly Limit Remaining",
+                  "window": "weekly",
+                  "remainingFraction": 1.0
+                }
+              ]
+            }
+          ]
+        }
+        """
+
+        let merged = AGYQuotaParser.mergeLiveQuotaBuckets(
+            availableModelsData: Data(modelsJSON.utf8),
+            quotaSummaryData: Data(summaryJSON.utf8)
+        )
+        #expect(merged.map(\.id) == ["claude_partner", "claude_partner_weekly"])
+        #expect(merged[0].remainingPercent == 100)
+        #expect(merged[0].resetAt == nil)
+        #expect(merged[1].remainingPercent == 100)
+        #expect(merged[1].resetAt == nil)
+    }
 }

@@ -229,7 +229,7 @@ public enum AGYQuotaParser {
             aicodeBuckets.removeAll { ($0.id == "gemini" || $0.id == "gemini_weekly") && $0.remainingFraction >= 0.999 }
         }
         var merged: [String: (bucket: AGYModelQuotaBucket, rank: Int)] = [:]
-        for (src, rank) in [(modelBuckets, 0), (summaryBuckets, 1), (cliBuckets, 1), (aicodeBuckets, 1)] {
+        for (src, rank) in [(modelBuckets, 0), (aicodeBuckets, 1), (summaryBuckets, 2), (cliBuckets, 2)] {
             for b in src { mergeBucket(b, rank: rank, into: &merged) }
         }
         return merged.values.map(\.bucket).sorted(by: bucketSortOrder)
@@ -637,12 +637,13 @@ public enum AGYQuotaParser {
         return out
     }
 
-    /// Strict total-order merge key (permille-quantized remaining -> unused rank -> earliest reset -> rank -> exact remaining) eliminates cycles.
-    private static func bucketPreferenceKey(_ b: AGYModelQuotaBucket, rank: Int) -> (Int, Int, Double, Int, Double) {
+    /// Strict total-order merge key (authoritative summary tier -> permille-quantized remaining -> unused rank -> earliest reset -> rank -> exact remaining) eliminates cycles and prevents heuristic per-model buckets from clobbering authoritative summary buckets.
+    private static func bucketPreferenceKey(_ b: AGYModelQuotaBucket, rank: Int) -> (Int, Int, Int, Double, Int, Double) {
+        let authoritative = rank >= 2 ? 0 : 1
         let rem = CoreKit.clamp01(b.remainingFraction)
         let q = Int((rem * 1000.0).rounded())
         let resetSec = b.resetAt.map(\.timeIntervalSince1970).flatMap { $0.isFinite ? $0 : nil } ?? .infinity
-        return (q, q >= 999 ? -rank : 0, resetSec, -rank, rem)
+        return (authoritative, q, q >= 999 ? -rank : 0, resetSec, -rank, rem)
     }
 
     private static func mergeBucket(_ candidate: AGYModelQuotaBucket, rank: Int, into merged: inout [String: (bucket: AGYModelQuotaBucket, rank: Int)]) {
@@ -715,6 +716,10 @@ public enum AGYQuotaParser {
         return merged.values.map(\.bucket).sorted(by: bucketSortOrder)
     }
 
+    private static func isExplicitPartnerModelIdentifier(_ lowerIdentifier: String) -> Bool {
+        ["claude", "opus", "sonnet", "haiku", "anthropic", "gpt", "openai", "partner"].contains(where: lowerIdentifier.contains)
+    }
+
     private static func aggregateModelQuotaSamples(_ samples: [ModelQuotaSample]) -> [AGYModelQuotaBucket] {
         guard !samples.isEmpty else { return [] }
         struct Accum {
@@ -727,18 +732,28 @@ public enum AGYQuotaParser {
         var groups: [String: Accum] = [:]
         for s in samples {
             let cls = ModelClass.classify(s.modelIdentifier)
-            let key: String = {
-                guard let exp = CoreKit.nonEmpty(s.explicitBucketId)?.lowercased() else { return cls.isGeminiFamily ? "gemini" : "claude_partner" }
-                if exp.contains("gemini") { return "gemini" }
-                return (exp.contains("claude") || exp.contains("partner") || exp.contains("anthropic")) ? "claude_partner" : exp
+            let lowIdent = s.modelIdentifier.lowercased()
+            let key: String? = {
+                if let exp = CoreKit.nonEmpty(s.explicitBucketId)?.lowercased() {
+                    if exp.contains("gemini") || exp.hasPrefix("1p") { return "gemini" }
+                    if exp.contains("claude") || exp.contains("partner") || exp.contains("anthropic") || exp.contains("gpt") || exp.hasPrefix("3p") {
+                        return "claude_partner"
+                    }
+                    return exp
+                }
+                if cls.isGeminiFamily || lowIdent.contains("gemini") { return "gemini" }
+                if cls == .claude || isExplicitPartnerModelIdentifier(lowIdent) { return "claude_partner" }
+                return nil
             }()
+            guard let key else { continue }
+            let recordClass = (key == "gemini" && cls == .other) ? nil : cls
             if var g = groups[key] {
                 g.minRem = min(g.minRem, s.remainingFraction)
                 if let r = s.resetAt { g.earliest = g.earliest.map { min($0, r) } ?? r }
-                g.classes.insert(cls)
+                if let rc = recordClass { g.classes.insert(rc) }
                 groups[key] = g
             } else {
-                groups[key] = Accum(rawId: key, rawTitle: s.explicitBucketTitle, minRem: s.remainingFraction, earliest: s.resetAt, classes: [cls])
+                groups[key] = Accum(rawId: key, rawTitle: s.explicitBucketTitle, minRem: s.remainingFraction, earliest: s.resetAt, classes: recordClass.map { [$0] } ?? [])
             }
         }
         return groups.values.map { g in
