@@ -5,7 +5,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/kuen54/AGYMonitor/releases/tag/v3.1.1"><img src="https://img.shields.io/badge/release-v3.1.1-1D4ED8?style=flat-square" alt="Release v3.1.1"/></a>
+  <a href="https://github.com/kuen54/AGYMonitor/releases/tag/v3.2.0"><img src="https://img.shields.io/badge/release-v3.2.0-1D4ED8?style=flat-square" alt="Release v3.2.0"/></a>
   <img src="https://img.shields.io/badge/macOS-13%2B%20Universal-111111?style=flat-square" alt="macOS 13+ Universal"/>
   <img src="https://img.shields.io/badge/runtime-Zero%20Python-0F766E?style=flat-square" alt="Zero Python Native Binary"/>
   <img src="https://img.shields.io/badge/tokens-0%20extra-0F766E?style=flat-square" alt="Zero Extra Tokens"/>
@@ -14,7 +14,7 @@
 </p>
 
 <p align="center">
-  <a href="#english">English</a> · <a href="#中文">中文</a> · <a href="https://github.com/kuen54/AGYMonitor/releases/tag/v3.1.1">Download v3.1.1</a>
+  <a href="#english">English</a> · <a href="#中文">中文</a> · <a href="https://github.com/kuen54/AGYMonitor/releases/tag/v3.2.0">Download v3.2.0</a>
 </p>
 
 <p align="center">
@@ -72,6 +72,12 @@ macOS menu bar & notch app that tracks your **Google Antigravity** (`agy` CLI, A
 Antigravity runs across multiple surfaces — the `agy` CLI in your terminal, Antigravity 2.0 Desktop, Antigravity IDE, and multi-agent Swarms / Workflows / Subagent trees spawning background worker conversations. Interactive `/usage` and `/credits` overlays only show current bucket percentages inside a single TUI session, with no cross-workspace token totals, historical trends, active-time heatmaps, real-time subagent TPS, or unified live-session switcher.
 
 `AGYMonitor` aggregates every Antigravity surface on disk into one lightweight native macOS status item (or notch pill).
+
+### What's new in v3.2.0
+
+- **Opt-In Multi-Device Cloud Sync (iCloud Drive & Custom Sync Folder)** — Keep your cost, tokens, active coding time, and Top Workspaces unified across all your Macs with **zero** third-party servers or accounts. Enable anytime under `⋯ → Data & Shortcuts → Cloud Sync` using **iCloud Drive (Default)** or any **Custom Folder** (Dropbox, OneDrive, Google Drive, Syncthing). Sync stays **OFF by default** so AGYMonitor never triggers macOS iCloud Drive permission prompts unless you opt in.
+- **Per-Device Conflict-Free Ledger & Schema v5 Workspaces** — Each Mac writes exclusively to its own `devices/<deviceId>/YYYY-MM.json` shard (Schema v5 with lossless v2/v3/v4 migration and full Top Workspaces persistence) via `NSFileCoordinator` atomic I/O, automatic `.icloud` evicted-placeholder download, and `realpath`-aware `FSEventStream` watching (compatible with symlinked cloud folders). Multi-device totals are combined strictly at read time — **SUM** across devices for tokens/cost/messages/cache cliffs/workspaces and **Interval Union** (capped at 24h/day) for active time — across Today, Week (including cross-month weeks), Month, Historical Months, Year Contour, and Daily Blueprint Wallpaper without ever creating double-count loops.
+- **Mac Migration Detection & Device Management** — Tracks local hardware UUID (`gethostuuid`) in `sync-identity.json` so migrating to a new Mac offers a one-time choice to **Replace Old Mac (Keep History)** (zero duplicate counting + monotonic same-device shard preservation) or **Add as New Mac (Track Separately)**, alongside a `Synced Devices` submenu with per-device timestamps and confirmed removal.
 
 ### What's new in v3.1.0
 
@@ -270,6 +276,12 @@ macOS 菜单栏与刘海（Notch）原生监控应用，一站式查看 **Google
 Antigravity 同时运行在多个入口：终端里的 `agy` CLI、Antigravity 2.0 桌面应用、Antigravity IDE，以及多智能体 Swarm / Dynamic Workflow / Subagent 树派生的后台会话。内置的 `/usage` 和 `/credits` 仅能在单个交互式终端内查看当前配额百分比，无法跨工作区汇总 Token 与等效开销、回顾每日/每月趋势、实时聚合全部子 Agent 输出速度或一键跳转到正在等待输入的终端窗口。
 
 `AGYMonitor` 将本机所有 Antigravity 数据源汇总到一个轻量的菜单栏图标（或屏幕刘海悬浮条）中。
+
+### v3.2.0 核心升级
+
+- **可选多设备云同步（iCloud Drive 与自定义同步目录）**：无需第三方服务器与账号体系，在多台 Mac 之间自动统一费用、Tokens、活跃编码时长与 Top Workspaces。随时可在 `⋯ → 数据与快捷键 → 云同步` 一键开启 **iCloud Drive（默认）** 或选择任意 **自定义文件夹**（Dropbox / OneDrive / Google Drive / Syncthing）；默认关闭，未开启前绝不访问 iCloud Drive 或弹出系统权限提示。
+- **按设备隔离零冲突账本与 Schema v5 Workspaces 同步**：每台 Mac 仅原子写入独立的 `devices/<deviceId>/YYYY-MM.json` 分片（升级至 Schema v5，无损兼容旧 v2/v3/v4 归档并同步 Top Workspaces），通过 `NSFileCoordinator` 安全读写、自动拉取 `.icloud` 占位符，并支持 `realpath` 规范化的 `FSEventStream` 实时监听（完整兼容符号链接网盘目录）。读取时实时聚合：跨设备数值**求和**、活跃时间区间**求并集（单日上限 24h）**，完整覆盖今日 / 本周（含跨月周）/ 本月 / 历史月 / 年度视图与每日蓝图壁纸，彻底杜绝重复计数。
+- **换机迁移检测与设备管理**：通过本机硬件 UUID（`gethostuuid`）检测整机迁移，首次启动弹窗提示选择「**替换旧 Mac（保留历史）**」（沿用设备 ID 且同设备单调合并，0 重复、不丢旧记录）或「**作为新 Mac 独立统计**」，并可在 `已同步设备` 子菜单查看各设备同步时间或二次确认移除废弃设备。
 
 ### v3.1.0 核心升级
 

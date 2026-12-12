@@ -24,6 +24,7 @@ let package = Package(
                 "AGYLogo.swift",
                 "AITitleReader.swift",
                 "AppDelegate.swift",
+                "CloudSyncService.swift",
                 "CraftEngine.swift",
                 "ExternalUsageScanner.swift",
                 "Formatters.swift",
@@ -90,6 +91,7 @@ let package = Package(
                 "Core_ExternalParsers.swift",
                 "Core_CredentialLocator.swift",
                 "Core_Replay.swift",
+                "Core_SyncState.swift",
             ]
         ),
         .testTarget(

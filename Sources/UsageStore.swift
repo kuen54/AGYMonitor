@@ -62,8 +62,9 @@ class UsageStore: ObservableObject {
     @Published var isPanelVisible = false {
         didSet {
             panelVisibleBox.set(isPanelVisible ? 1 : 0)
-            if isPanelVisible && !oldValue && selectedTab == .cost {
-                refreshGitOutcomesIfNeeded(force: true)
+            if isPanelVisible && !oldValue {
+                if selectedTab == .cost { refreshGitOutcomesIfNeeded(force: true) }
+                handlePanelOpenedForCloudSync()
             }
         }
     }
@@ -71,6 +72,7 @@ class UsageStore: ObservableObject {
     @Published var workspaceGitOutcomes: [String: WorkspaceGitOutcome] = [:]
     @Published private(set) var dataSources: DataSourceSelectionState
     @Published private(set) var sourceHasLocalData: [AgentSource: Bool] = [.antigravity: true]
+    @Published private(set) var syncState: CloudSyncState
 
     let sessionStore = SessionStore()
     let updateService = UpdateService()
@@ -87,8 +89,12 @@ class UsageStore: ObservableObject {
 
     private static let maxYearCache = 6
     private static let enabledExternalSourcesKey = "enabledExternalSources"
+    private static let cloudSyncEnabledKey = "cloudSyncEnabled"
+    private static let cloudSyncDestinationKindKey = "cloudSyncDestinationKind"
+    private static let cloudSyncCustomFolderPathKey = "cloudSyncCustomFolderPath"
     private var yearTimeCache: [Int: [String: Int]] = [:]
     private let usageScanner = NativeUsageScanner.shared, archive = UsageArchive()
+    private let cloudSyncService = CloudSyncService()
     private lazy var gitOutcomeService = GitOutcomeService()
     private let drillDownGenBox = AtomicIntBox()
     private let gitOutcomeGenBox = AtomicIntBox()
@@ -126,6 +132,23 @@ class UsageStore: ObservableObject {
         let today, week, month: PeriodUsage
         let daily: [DailyUsage]?
         let time: TimeData?
+        let crossMonthDaily: [DailyUsage]?
+
+        init(
+            today: PeriodUsage,
+            week: PeriodUsage,
+            month: PeriodUsage,
+            daily: [DailyUsage]?,
+            time: TimeData?,
+            crossMonthDaily: [DailyUsage]? = nil
+        ) {
+            self.today = today
+            self.week = week
+            self.month = month
+            self.daily = daily
+            self.time = time
+            self.crossMonthDaily = crossMonthDaily
+        }
     }
 
     private struct HistoricalSourceData {
@@ -150,6 +173,18 @@ class UsageStore: ObservableObject {
     var viewingMonthCompactLabel: String { String(format: "%04d.%02d", viewingYear, viewingMonth) }
     var resolvedWeekMonday: Date? { selectedWeekMonday ?? TimeLogic.defaultWeekMonday(year: viewingYear, month: viewingMonth, today: Date()) }
     var hasPlanTabSurface: Bool { dataSources.hasMultipleSources || hasOAuthToken }
+
+    var isCloudSyncEnabled: Bool { syncState.isEnabled }
+    var syncDestination: CloudSyncDestination { syncState.destination }
+    var syncedRemoteDevices: [SyncDeviceMeta] { syncState.remoteDevices }
+    var localSyncDeviceName: String { syncState.localDeviceName ?? cloudSyncService.localDeviceName() }
+    var pendingHardwareMigration: PendingHardwareMigration? { syncState.pendingMigration }
+
+    private var syncExcludedDeviceIds: Set<String> {
+        var ids = syncState.hiddenDeviceIds
+        if let own = syncState.localDeviceId { ids.insert(own) }
+        return ids
+    }
 
     var isSelectedExternalSourceEmpty: Bool {
         guard dataSources.hasMultipleSources,
@@ -249,6 +284,12 @@ class UsageStore: ObservableObject {
         viewingTimeYear = nav.viewingYear
         let savedExternal = ud.stringArray(forKey: Self.enabledExternalSourcesKey) ?? []
         dataSources = DataSourceSelectionState(externalRawValues: savedExternal)
+        let savedSyncEnabled = ud.bool(forKey: Self.cloudSyncEnabledKey)
+        let savedSyncDest = CloudSyncDestination.fromPersisted(
+            kind: ud.string(forKey: Self.cloudSyncDestinationKindKey),
+            customFolderPath: ud.string(forKey: Self.cloudSyncCustomFolderPathKey)
+        )
+        syncState = CloudSyncState(isEnabled: savedSyncEnabled, destination: savedSyncDest)
         func raw<T: RawRepresentable>(_ key: String) -> T? where T.RawValue == String { ud.string(forKey: key).flatMap(T.init(rawValue:)) }
 
         language = raw("appLanguage") ?? AppLanguage.fromSystem()
@@ -925,7 +966,21 @@ class UsageStore: ObservableObject {
     }
 
     private func mergedBlueprintYearDays(year: Int) -> [String: Int] {
-        var merged = yearTimeCache[year] ?? (viewingTimeYear == year ? yearTimeDays : nil) ?? (archiveHistoryLocally ? archive.yearSeconds(year: year, sources: dataSources.enabledSources) : [:])
+        let includeRemote = syncState.isEnabled && archive.hasRemoteDeviceData
+        let fallbackArchive: [String: Int]
+        if includeRemote {
+            fallbackArchive = archive.unifiedYearSeconds(
+                year: year,
+                sources: dataSources.enabledSources,
+                includeLocalArchive: archiveHistoryLocally,
+                excludingDeviceIds: syncExcludedDeviceIds
+            )
+        } else if archiveHistoryLocally {
+            fallbackArchive = archive.yearSeconds(year: year, sources: dataSources.enabledSources)
+        } else {
+            fallbackArchive = [:]
+        }
+        var merged = yearTimeCache[year] ?? (viewingTimeYear == year ? yearTimeDays : nil) ?? fallbackArchive
         let prefix = String(format: "%04d-", year)
         for (k, day) in currentTimeData?.days ?? [:] where k.hasPrefix(prefix) && day.totalSeconds > 0 { merged[k] = max(merged[k] ?? 0, day.totalSeconds) }
         return merged
@@ -965,6 +1020,236 @@ class UsageStore: ObservableObject {
                 craftPreferences.previousWallpaperPath = wallpaperState.previousWallpaperPath
                 persistCraft()
             }
+        }
+    }
+
+    // MARK: - Multi-Device Cloud Sync (CloudSyncMachine)
+
+    func startCloudSyncIfEnabled() {
+        dispatchCloudSync(.appLaunched(now: Date().timeIntervalSince1970))
+    }
+
+    func stopCloudSync() {
+        dispatchCloudSync(.appWillTerminate)
+    }
+
+    func handleSystemWakeForCloudSync() {
+        dispatchCloudSync(.systemWake(now: Date().timeIntervalSince1970))
+    }
+
+    func handlePanelOpenedForCloudSync() {
+        dispatchCloudSync(.panelOpened(now: Date().timeIntervalSince1970))
+    }
+
+    func setCloudSyncEnabled(_ enabled: Bool) {
+        let wasEnabled = syncState.isEnabled
+        dispatchCloudSync(.setEnabled(enabled, now: Date().timeIntervalSince1970))
+        if enabled && !wasEnabled {
+            archiveSweepIfNeeded(force: true)
+        }
+    }
+
+    func setCloudSyncDestination(_ dest: CloudSyncDestination) {
+        dispatchCloudSync(.setDestination(dest, now: Date().timeIntervalSince1970))
+    }
+
+    func triggerCloudSyncNow() {
+        dispatchCloudSync(.manualSyncRequested(now: Date().timeIntervalSince1970))
+    }
+
+    func removeSyncedDevice(_ deviceId: String) {
+        dispatchCloudSync(.removeRemoteDevice(deviceId: deviceId, now: Date().timeIntervalSince1970))
+    }
+
+    func resolveHardwareMigration(_ decision: HardwareMigrationResolution) {
+        dispatchCloudSync(.resolveHardwareMigration(decision))
+    }
+
+    func deferHardwareMigrationPrompt() {
+        dispatchCloudSync(.migrationPromptDeferred)
+    }
+
+    func consumeAutoMigrationPromptIfNeeded() -> PendingHardwareMigration? {
+        guard syncState.shouldAutoPromptMigration, let migration = syncState.pendingMigration else { return nil }
+        dispatchCloudSync(.migrationPromptShown)
+        return migration
+    }
+
+    func syncFolderURL() -> URL? {
+        guard syncState.isEnabled else { return nil }
+        return cloudSyncService.syncFolderURL(for: syncState.destination)
+    }
+
+    private func dispatchCloudSync(_ event: CloudSyncEvent) {
+        guard Thread.isMainThread else {
+            DispatchQueue.main.async { [weak self] in self?.dispatchCloudSync(event) }
+            return
+        }
+        var next = syncState
+        let effects = CloudSyncMachine.reduce(&next, event: event)
+        if next != syncState { syncState = next }
+        for effect in effects {
+            executeCloudSyncEffect(effect)
+        }
+    }
+
+    private func executeCloudSyncEffect(_ effect: CloudSyncEffect) {
+        switch effect {
+        case .persistConfig(let enabled, let destination):
+            let ud = UserDefaults.standard
+            ud.set(enabled, forKey: Self.cloudSyncEnabledKey)
+            ud.set(destination.storageKindRawValue, forKey: Self.cloudSyncDestinationKindKey)
+            if let path = destination.customFolderPath {
+                ud.set(path, forKey: Self.cloudSyncCustomFolderPathKey)
+            } else {
+                ud.removeObject(forKey: Self.cloudSyncCustomFolderPathKey)
+            }
+
+        case .resolveIdentity:
+            cloudSyncService.resolveIdentity { [weak self] result in
+                guard let self = self else { return }
+                let now = Date().timeIntervalSince1970
+                switch result {
+                case .success(.ready(let identity)):
+                    self.dispatchCloudSync(.identityResolved(identity, now: now))
+                case .success(.migrationRequired(let migration)):
+                    self.dispatchCloudSync(.hardwareMigrationDetected(migration))
+                case .failure(let err):
+                    self.dispatchCloudSync(.identityFailed(kind: err.kind, message: err.message, now: now))
+                }
+            }
+
+        case .applyHardwareMigration(let migration, let resolution):
+            cloudSyncService.applyHardwareMigration(migration: migration, resolution: resolution) { [weak self] result in
+                guard let self = self else { return }
+                let now = Date().timeIntervalSince1970
+                switch result {
+                case .success(let identity):
+                    self.dispatchCloudSync(.identityResolved(identity, now: now))
+                case .failure(let err):
+                    self.dispatchCloudSync(.identityFailed(kind: err.kind, message: err.message, now: now))
+                }
+            }
+
+        case .startWatching(let destination):
+            guard let ownId = syncState.localDeviceId else { return }
+            cloudSyncService.startWatching(destination: destination, ownDeviceId: ownId) { [weak self] in
+                self?.dispatchCloudSync(.remoteChangeDetected(now: Date().timeIntervalSince1970))
+            }
+
+        case .stopWatching:
+            cloudSyncService.stopWatching()
+
+        case .scheduleDebouncedSync(let afterSeconds):
+            cloudSyncService.scheduleDebouncedSync(afterSeconds: afterSeconds) { [weak self] in
+                self?.dispatchCloudSync(.debouncedSyncFired(now: Date().timeIntervalSince1970))
+            }
+
+        case .cancelScheduledSync:
+            cloudSyncService.cancelScheduledSync()
+
+        case .performSync(let generation, let destination, let identity, let dirtyMonths, let pushAllLocal, let pullRemote):
+            let useDisk = archiveHistoryLocally
+            let shardsToPush: [String: UsageArchiveData]
+            let shouldPush: Bool
+            if pushAllLocal {
+                shardsToPush = archive.exportMonthShards(nil, useDiskArchive: useDisk)
+                shouldPush = true
+            } else if !dirtyMonths.isEmpty {
+                shardsToPush = archive.exportMonthShards(dirtyMonths, useDiskArchive: useDisk)
+                shouldPush = !shardsToPush.isEmpty
+            } else {
+                shardsToPush = [:]
+                shouldPush = false
+            }
+            let excluded = syncExcludedDeviceIds
+            cloudSyncService.performSync(
+                destination: destination,
+                identity: identity,
+                shouldPush: shouldPush,
+                monthShardsToPush: shardsToPush,
+                pullRemote: pullRemote,
+                excludingDeviceIds: excluded
+            ) { [weak self] result in
+                guard let self = self else { return }
+                let now = Date().timeIntervalSince1970
+                switch result {
+                case .success(let payload):
+                    guard self.syncState.isEnabled, self.syncState.syncGeneration == generation else { return }
+                    var remoteDataChanged = false
+                    if let payload {
+                        let prevRemote = self.archive.remoteDeviceShardsSnapshot()
+                        var excludedNow = self.syncExcludedDeviceIds
+                        excludedNow.insert(identity.deviceId)
+                        self.archive.setRemoteDeviceShards(payload.remoteShards, excludingDeviceIds: excludedNow)
+                        let nextRemote = self.archive.remoteDeviceShardsSnapshot()
+                        remoteDataChanged = (prevRemote != nextRemote)
+                    }
+                    self.dispatchCloudSync(.syncSucceeded(generation: generation, remoteDevices: payload?.remoteDevices, now: now))
+                    if remoteDataChanged {
+                        self.reprojectAfterRemoteDataChange()
+                    }
+                case .failure(let err):
+                    self.dispatchCloudSync(.syncFailed(generation: generation, kind: err.kind, message: err.message, now: now))
+                }
+            }
+
+        case .deleteRemoteDevice(let destination, let deviceId):
+            let prevRemote = archive.remoteDeviceShardsSnapshot()
+            archive.removeRemoteDeviceShard(deviceId: deviceId)
+            if prevRemote != archive.remoteDeviceShardsSnapshot() {
+                reprojectAfterRemoteDataChange()
+            }
+            guard let ownId = syncState.localDeviceId else { return }
+            cloudSyncService.deleteRemoteDevice(destination: destination, deviceId: deviceId, ownDeviceId: ownId) { [weak self] result in
+                guard let self = self else { return }
+                let now = Date().timeIntervalSince1970
+                switch result {
+                case .success:
+                    let prevRemote = self.archive.remoteDeviceShardsSnapshot()
+                    self.archive.removeRemoteDeviceShard(deviceId: deviceId)
+                    self.dispatchCloudSync(.remoteDeviceRemoved(deviceId: deviceId, succeeded: true, errorKind: nil, errorMessage: nil, now: now))
+                    if prevRemote != self.archive.remoteDeviceShardsSnapshot() {
+                        self.reprojectAfterRemoteDataChange()
+                    }
+                case .failure(let err):
+                    self.dispatchCloudSync(.remoteDeviceRemoved(deviceId: deviceId, succeeded: false, errorKind: err.kind, errorMessage: err.message, now: now))
+                }
+            }
+
+        case .clearRemoteData:
+            let hadRemote = archive.hasRemoteDeviceData
+            archive.clearRemoteDeviceShards()
+            if hadRemote {
+                reprojectAfterRemoteDataChange()
+            }
+        }
+    }
+
+    private func reprojectAfterRemoteDataChange() {
+        invalidateYearCache()
+        if !perSourceCurrentMonth.isEmpty {
+            projectCurrentMonthFromMemory()
+        }
+        if !isCurrentMonth {
+            projectHistoricalMonthFromMemoryOrArchive(yearMonth: ymKey(viewingYear, viewingMonth))
+        }
+        if selectedTab == .time && timeRange == .year {
+            loadYearTime(viewingTimeYear, force: true)
+        }
+    }
+
+    private func recordLocalScanData(daily: [DailyUsage]?, time: TimeData?, for source: AgentSource) {
+        let changedMonths: Set<String>
+        if archiveHistoryLocally {
+            changedMonths = archive.merge(daily: daily, time: time, for: source)
+        } else if syncState.isEnabled {
+            changedMonths = archive.mergeEphemeralLocal(daily: daily, time: time, for: source)
+        } else {
+            return
+        }
+        if !changedMonths.isEmpty && syncState.isEnabled {
+            dispatchCloudSync(.localMonthsDirtied(changedMonths, now: Date().timeIntervalSince1970))
         }
     }
 
@@ -1014,9 +1299,15 @@ class UsageStore: ObservableObject {
         archiveHistoryLocally = on
         UserDefaults.standard.set(on, forKey: "archiveHistoryLocally")
         if on {
+            archive.clearEphemeralLocal()
             invalidateYearCache()
             archiveSweepIfNeeded(force: true)
-        } else { resetYearAndArchive() }
+        } else {
+            resetYearAndArchive()
+            if syncState.isEnabled {
+                archiveSweepIfNeeded(force: true)
+            }
+        }
         republishAfterArchiveChange()
     }
 
@@ -1054,6 +1345,21 @@ class UsageStore: ObservableObject {
         return combined
     }
 
+    private static func deriveLocalToday(_ daily: [DailyUsage]?, now: Date = Date()) -> PeriodUsage {
+        let base = AppDate.deriveToday(daily, now: now)
+        let todayKey = AppDate.dayKey(now)
+        guard let day = daily?.first(where: { $0.dateString == todayKey }) else { return base }
+        return PeriodUsage(
+            cost: base.cost,
+            models: base.models,
+            totalMessages: base.totalMessages,
+            totalTokens: base.totalTokens,
+            cacheCliffs: day.cacheCliffs,
+            cacheCliffCost: day.cacheCliffCost,
+            workspaces: day.workspaces
+        )
+    }
+
     private static func deriveExternalToday(_ days: [DailyUsage], now: Date) -> PeriodUsage {
         let todayKey = AppDate.dayKey(now)
         guard let day = days.first(where: { $0.dateString == todayKey }) else {
@@ -1082,12 +1388,18 @@ class UsageStore: ObservableObject {
     }
 
     func archiveSweepIfNeeded(force: Bool = false) {
-        guard let gen = archiveSweepGate.beginSweep(force: force, enabled: archiveHistoryLocally) else { return }
+        let captureEnabled = archiveHistoryLocally || syncState.isEnabled
+        guard let gen = archiveSweepGate.beginSweep(force: force, enabled: captureEnabled) else { return }
         let now = Date(), todayKey = AppDate.dayKey(now)
         let enabledSources = dataSources.orderedEnabledSources
-        let startKey = (UserDefaults.standard.string(forKey: "archiveSweptThrough").flatMap { hwm in
-            AppDate.gregorian.date(byAdding: .day, value: -2, to: now).map { min(hwm, AppDate.dayKey($0)) }
-        }) ?? AppDate.gregorian.date(byAdding: .day, value: -200, to: now).map(AppDate.dayKey) ?? todayKey
+        let startKey: String
+        if archiveHistoryLocally {
+            startKey = (UserDefaults.standard.string(forKey: "archiveSweptThrough").flatMap { hwm in
+                AppDate.gregorian.date(byAdding: .day, value: -2, to: now).map { min(hwm, AppDate.dayKey($0)) }
+            }) ?? AppDate.gregorian.date(byAdding: .day, value: -200, to: now).map(AppDate.dayKey) ?? todayKey
+        } else {
+            startKey = AppDate.gregorian.date(byAdding: .day, value: -200, to: now).map(AppDate.dayKey) ?? todayKey
+        }
 
         scannerQueue.async { [weak self] in
             guard let self = self else { return }
@@ -1109,12 +1421,14 @@ class UsageStore: ObservableObject {
             }
             DispatchQueue.main.async { [weak self] in
                 guard let self = self, self.archiveSweepGate.finish(generation: gen, succeeded: ok),
-                      self.archiveHistoryLocally, ok else { return }
-                self.archive.merge(daily: agyDaily, time: agyTime, for: .antigravity)
+                      (self.archiveHistoryLocally || self.syncState.isEnabled), ok else { return }
+                self.recordLocalScanData(daily: agyDaily, time: agyTime, for: .antigravity)
                 for (src, extDaily, extTime) in extSweeps where self.dataSources.isEnabled(src) {
-                    self.archive.merge(daily: extDaily, time: extTime, for: src)
+                    self.recordLocalScanData(daily: extDaily, time: extTime, for: src)
                 }
-                UserDefaults.standard.set(todayKey, forKey: "archiveSweptThrough")
+                if self.archiveHistoryLocally {
+                    UserDefaults.standard.set(todayKey, forKey: "archiveSweptThrough")
+                }
             }
         }
     }
@@ -1157,21 +1471,54 @@ class UsageStore: ObservableObject {
         let rawDaily = ExternalParsersLogic.combineDailyBreakdowns(usageSources.compactMap { bySource[$0]?.daily })
         let rawTime = ExternalParsersLogic.combineTimeData(timeSources.compactMap { bySource[$0]?.time })
 
+        let includeRemote = syncState.isEnabled && archive.hasRemoteDeviceData
+        let excluded = syncExcludedDeviceIds
         let finalMonth: PeriodUsage?
         let finalDaily: [DailyUsage]?
         let finalTime: TimeData?
         if archiveHistoryLocally {
-            let (ad, _) = archive.readOverlay(sources: Set(usageSources), yearMonth: ym)
-            let (_, at) = archive.readOverlay(sources: Set(timeSources), yearMonth: ym)
+            let (ad, _) = includeRemote
+                ? archive.readUnifiedOverlay(sources: Set(usageSources), yearMonth: ym, includeLocalArchive: true, excludingDeviceIds: excluded)
+                : archive.readOverlay(sources: Set(usageSources), yearMonth: ym)
+            let (_, at) = includeRemote
+                ? archive.readUnifiedOverlay(sources: Set(timeSources), yearMonth: ym, includeLocalArchive: true, excludingDeviceIds: excluded)
+                : archive.readOverlay(sources: Set(timeSources), yearMonth: ym)
             finalDaily = ad.isEmpty ? rawDaily : ad
             if let fd = finalDaily, !fd.isEmpty {
-                finalMonth = (usageSources == [.antigravity])
+                let baseMonth = (usageSources == [.antigravity])
                     ? UsageParser.mergeDailyUsages(fd)
                     : Self.periodUsageFromDaily(fd, fallbackWorkspaces: rawMonth.workspaces)
+                if baseMonth.workspaces.isEmpty && !rawMonth.workspaces.isEmpty {
+                    finalMonth = PeriodUsage(
+                        cost: baseMonth.cost,
+                        models: baseMonth.models,
+                        totalMessages: baseMonth.totalMessages,
+                        totalTokens: baseMonth.totalTokens,
+                        cacheCliffs: baseMonth.cacheCliffs,
+                        cacheCliffCost: baseMonth.cacheCliffCost,
+                        workspaces: rawMonth.workspaces
+                    )
+                } else {
+                    finalMonth = baseMonth
+                }
             } else {
                 finalMonth = rawMonth
             }
             finalTime = at.isEmpty ? rawTime : TimeData(gapMinutes: rawTime?.gapMinutes ?? 10, days: at)
+        } else if includeRemote {
+            let unified = archive.combineHistoricalScanWithRemote(
+                localDaily: rawDaily,
+                localTime: rawTime,
+                localMonth: rawMonth,
+                yearMonth: ym,
+                usageSources: Set(usageSources),
+                timeSources: Set(timeSources),
+                gapMinutes: rawTime?.gapMinutes ?? 10,
+                excludingDeviceIds: excluded
+            )
+            finalMonth = unified.month
+            finalDaily = unified.daily
+            finalTime = unified.time
         } else {
             finalMonth = rawMonth
             finalDaily = rawDaily
@@ -1204,9 +1551,7 @@ class UsageStore: ObservableObject {
 
         if enabledSources == [.antigravity], let snap = completeAGYSnap {
             historicalLoadGate.invalidate()
-            if archiveHistoryLocally {
-                archive.merge(daily: snap.dailyBreakdown, time: snap.time, for: .antigravity)
-            }
+            recordLocalScanData(daily: snap.dailyBreakdown, time: snap.time, for: .antigravity)
             let bySource: [AgentSource: HistoricalSourceData] = [
                 .antigravity: HistoricalSourceData(month: snap.data, daily: snap.dailyBreakdown, time: snap.time)
             ]
@@ -1254,10 +1599,8 @@ class UsageStore: ObservableObject {
                     if let agy = agyFreshlyScanned {
                         self.saveCache(year: y, month: m, data: agy.month, daily: agy.daily, time: agy.time)
                     }
-                    if self.archiveHistoryLocally {
-                        for (src, item) in bySource where self.dataSources.isEnabled(src) {
-                            self.archive.merge(daily: item.daily, time: item.time, for: src)
-                        }
+                    for (src, item) in bySource where self.dataSources.isEnabled(src) {
+                        self.recordLocalScanData(daily: item.daily, time: item.time, for: src)
                     }
                     self.historicalMonthCache = (ym, bySource)
                     self.projectHistoricalMonth(yearMonth: ym, bySource: bySource, cached: cached)
@@ -1275,6 +1618,7 @@ class UsageStore: ObservableObject {
         if force {
             invalidateYearCache()
             if selectedTab == .time && timeRange == .year { loadYearTime(viewingTimeYear, force: true) }
+            if syncState.isEnabled && syncState.pendingMigration == nil { triggerCloudSyncNow() }
         }
         if isCurrentMonth {
             if today == nil { loadCacheForCurrentMonth() }
@@ -1292,11 +1636,51 @@ class UsageStore: ObservableObject {
         let usageSources = AgentSource.allCases.filter { dataSources.effectiveUsageSources.contains($0) }
         let timeSources = dataSources.orderedEnabledSources
 
-        let todayVal = ExternalParsersLogic.combinePeriodUsages(usageSources.compactMap { perSourceCurrentMonth[$0]?.today })
-        let weekVal = ExternalParsersLogic.combinePeriodUsages(usageSources.compactMap { perSourceCurrentMonth[$0]?.week })
-        let monthVal = ExternalParsersLogic.combinePeriodUsages(usageSources.compactMap { perSourceCurrentMonth[$0]?.month })
-        let dailyVal = ExternalParsersLogic.combineDailyBreakdowns(usageSources.compactMap { perSourceCurrentMonth[$0]?.daily })
-        let timeVal = ExternalParsersLogic.combineTimeData(timeSources.compactMap { perSourceCurrentMonth[$0]?.time })
+        let localToday = ExternalParsersLogic.combinePeriodUsages(usageSources.compactMap { perSourceCurrentMonth[$0]?.today })
+        let localWeek = ExternalParsersLogic.combinePeriodUsages(usageSources.compactMap { perSourceCurrentMonth[$0]?.week })
+        let localMonth = ExternalParsersLogic.combinePeriodUsages(usageSources.compactMap { perSourceCurrentMonth[$0]?.month })
+        let localDaily = ExternalParsersLogic.combineDailyBreakdowns(usageSources.compactMap { perSourceCurrentMonth[$0]?.daily })
+        let localTime = ExternalParsersLogic.combineTimeData(timeSources.compactMap { perSourceCurrentMonth[$0]?.time })
+
+        let todayVal: PeriodUsage
+        let weekVal: PeriodUsage
+        let monthVal: PeriodUsage
+        let dailyVal: [DailyUsage]?
+        let timeVal: TimeData?
+
+        if syncState.isEnabled && archive.hasRemoteDeviceData {
+            let ym = AppDate.monthKey(now)
+            let todayKey = AppDate.dayKey(now)
+            let monday = AppDate.mondayOfWeek(containing: now)
+            let weekStartKey = monday.map(AppDate.dayKey) ?? todayKey
+            let weekEndKey = monday.flatMap { AppDate.gregorian.date(byAdding: .day, value: 6, to: $0) }.map(AppDate.dayKey) ?? todayKey
+            let unified = archive.overlayCurrentMonth(
+                localDaily: localDaily,
+                localTime: localTime,
+                localToday: localToday,
+                localWeek: localWeek,
+                localMonth: localMonth,
+                yearMonth: ym,
+                todayKey: todayKey,
+                weekStartKey: weekStartKey,
+                weekEndKey: weekEndKey,
+                usageSources: Set(usageSources),
+                timeSources: Set(timeSources),
+                gapMinutes: localTime?.gapMinutes ?? NativeScannerLogic.defaultGapMinutes,
+                excludingDeviceIds: syncExcludedDeviceIds
+            )
+            todayVal = unified.today
+            weekVal = unified.week
+            monthVal = unified.month
+            dailyVal = unified.dailyBreakdown
+            timeVal = unified.time
+        } else {
+            todayVal = localToday
+            weekVal = localWeek
+            monthVal = localMonth
+            dailyVal = localDaily
+            timeVal = localTime
+        }
 
         let phase = UsageStateLogic.classifyCurrentMonth(
             today: todayVal,
@@ -1342,10 +1726,11 @@ class UsageStore: ObservableObject {
         if sourceHasLocalData != activeLocalData { sourceHasLocalData = activeLocalData }
 
         if persist {
-            if archiveHistoryLocally {
-                for src in dataSources.orderedEnabledSources {
-                    if let res = activeScanned[src] {
-                        archive.merge(daily: res.daily, time: res.time, for: src)
+            for src in dataSources.orderedEnabledSources {
+                if let res = activeScanned[src] {
+                    recordLocalScanData(daily: res.daily, time: res.time, for: src)
+                    if let crossDaily = res.crossMonthDaily, !crossDaily.isEmpty {
+                        recordLocalScanData(daily: crossDaily, time: nil, for: src)
                     }
                 }
             }
@@ -1401,13 +1786,16 @@ class UsageStore: ObservableObject {
                                     let extToday = Self.deriveExternalToday(ext.allDays, now: now)
                                     var extWeek = Self.deriveExternalWeek(ext.allDays, now: now)
                                     var extTime: TimeData? = ext.time
+                                    var crossMonthDaily: [DailyUsage]? = nil
                                     if let monday = monday, let sk = ws, AppDate.monthKey(monday) != ym {
                                         if let crossExt = ExternalUsageScanner.shared.scanSource(src, rangeSpec: "\(sk):\(AppDate.dayKey(now))", now: now) {
                                             if crossExt.period.cost >= extWeek.cost { extWeek = crossExt.period }
                                             extTime = UsageParser.mergeTimeData(base: extTime, override: crossExt.time)
+                                            let priorDays = crossExt.allDays.filter { !$0.dateString.hasPrefix(ym + "-") }
+                                            if !priorDays.isEmpty { crossMonthDaily = priorDays }
                                         }
                                     }
-                                    localExt[src] = (ScanResults(today: extToday, week: extWeek, month: ext.period, daily: extDaily, time: extTime), ext.hasAnyLocalData)
+                                    localExt[src] = (ScanResults(today: extToday, week: extWeek, month: ext.period, daily: extDaily, time: extTime, crossMonthDaily: crossMonthDaily), ext.hasAnyLocalData)
                                 } else {
                                     localExt[src] = (ScanResults(today: zero, week: zero, month: zero, daily: nil, time: nil), ExternalUsageScanner.shared.hasLocalData(for: src))
                                 }
@@ -1421,17 +1809,20 @@ class UsageStore: ObservableObject {
                 let agyPair: (res: ScanResults?, clearFP: Bool) = autoreleasepool {
                     let (monthUsage, daily, monthTime) = self.fetchMonthData("month", yearMonth: ym, now: now)
                     guard let validMonth = monthUsage else { return (nil, false) }
-                    let t = AppDate.deriveToday(daily, now: now)
+                    let t = Self.deriveLocalToday(daily, now: now)
                     var w = AppDate.deriveWeek(daily, now: now), crossTime: TimeData?
+                    var crossMonthDaily: [DailyUsage]? = nil
                     var clear = false
                     if let monday = monday, let sk = ws, AppDate.monthKey(monday) != ym {
                         if let crossReport = self.usageScanner.scanRange("\(sk):\(AppDate.dayKey(now))", now: now),
                            crossReport.period.cost >= w.cost {
                             w = crossReport.period
                             crossTime = crossReport.time
+                            let priorDays = crossReport.dailyBreakdown.filter { !$0.dateString.hasPrefix(ym + "-") }
+                            if !priorDays.isEmpty { crossMonthDaily = priorDays }
                         } else { clear = true }
                     }
-                    return (ScanResults(today: t, week: w, month: validMonth, daily: daily, time: UsageParser.mergeTimeData(base: monthTime, override: crossTime)), clear)
+                    return (ScanResults(today: t, week: w, month: validMonth, daily: daily, time: UsageParser.mergeTimeData(base: monthTime, override: crossTime), crossMonthDaily: crossMonthDaily), clear)
                 }
                 if !extSources.isEmpty { extGroup.wait() }
                 if agyPair.clearFP { fp = nil }
@@ -1517,7 +1908,7 @@ class UsageStore: ObservableObject {
             return
         }
         let daily = snap.dailyBreakdown, empty = PeriodUsage(cost: 0, models: [], totalMessages: 0, totalTokens: 0)
-        let rToday = daily != nil ? AppDate.deriveToday(daily) : empty
+        let rToday = daily != nil ? Self.deriveLocalToday(daily, now: now) : empty
         let rWeek: PeriodUsage = {
             guard daily != nil else { return empty }
             let d = AppDate.deriveWeek(daily)
@@ -1566,24 +1957,40 @@ class UsageStore: ObservableObject {
                 for (src, extDays) in extBySource where self.dataSources.isEnabled(src) {
                     timeDataItems.append(TimeData(gapMinutes: gap, days: extDays))
                 }
-                let combinedRaw: [String: Int] = ExternalParsersLogic.combineTimeData(timeDataItems, gapMinutes: gap)?
-                    .days.mapValues(\.totalSeconds) ?? [:]
+                let combinedLocalDays = ExternalParsersLogic.combineTimeData(timeDataItems, gapMinutes: gap)?.days ?? [:]
+                let includeRemote = self.syncState.isEnabled && self.archive.hasRemoteDeviceData
+                let excluded = self.syncExcludedDeviceIds
 
                 if agyDays != nil || !extBySource.isEmpty {
+                    if let agyDays, !agyDays.isEmpty {
+                        self.recordLocalScanData(daily: nil, time: TimeData(gapMinutes: gap, days: agyDays), for: .antigravity)
+                    }
+                    for (src, extDays) in extBySource where self.dataSources.isEnabled(src) {
+                        self.recordLocalScanData(daily: nil, time: TimeData(gapMinutes: gap, days: extDays), for: src)
+                    }
                     if self.archiveHistoryLocally {
-                        if let agyDays, !agyDays.isEmpty {
-                            self.archive.merge(daily: nil, time: TimeData(gapMinutes: gap, days: agyDays), for: .antigravity)
-                        }
-                        for (src, extDays) in extBySource where self.dataSources.isEnabled(src) {
-                            self.archive.merge(daily: nil, time: TimeData(gapMinutes: gap, days: extDays), for: src)
-                        }
-                        let ov = self.archive.yearSeconds(year: year, sources: self.dataSources.enabledSources)
-                        completion((ov.isEmpty ? combinedRaw : ov, false))
+                        let ov = includeRemote
+                            ? self.archive.unifiedYearSeconds(year: year, sources: self.dataSources.enabledSources, includeLocalArchive: true, excludingDeviceIds: excluded)
+                            : self.archive.yearSeconds(year: year, sources: self.dataSources.enabledSources)
+                        let fallback = includeRemote
+                            ? self.archive.combineLocalYearDaysWithRemote(localDays: combinedLocalDays, year: year, sources: self.dataSources.enabledSources, excludingDeviceIds: excluded)
+                            : combinedLocalDays.mapValues(\.totalSeconds)
+                        completion((ov.isEmpty ? fallback : ov, false))
                     } else {
-                        completion((combinedRaw, false))
+                        let unified = includeRemote
+                            ? self.archive.combineLocalYearDaysWithRemote(localDays: combinedLocalDays, year: year, sources: self.dataSources.enabledSources, excludingDeviceIds: excluded)
+                            : combinedLocalDays.mapValues(\.totalSeconds)
+                        completion((unified, false))
                     }
                 } else {
-                    let archived = self.archiveHistoryLocally ? self.archive.yearSeconds(year: year, sources: self.dataSources.enabledSources) : [:]
+                    let archived: [String: Int]
+                    if includeRemote {
+                        archived = self.archive.unifiedYearSeconds(year: year, sources: self.dataSources.enabledSources, includeLocalArchive: self.archiveHistoryLocally, excludingDeviceIds: excluded)
+                    } else if self.archiveHistoryLocally {
+                        archived = self.archive.yearSeconds(year: year, sources: self.dataSources.enabledSources)
+                    } else {
+                        archived = [:]
+                    }
                     completion((archived.isEmpty ? nil : archived, parsed == nil))
                 }
             }

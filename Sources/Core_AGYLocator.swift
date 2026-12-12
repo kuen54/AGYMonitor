@@ -19,6 +19,9 @@ public enum AGYLocator {
     public static let bundleIdentifier = "com.kuen54.AGYMonitor"
     public static let userStatusStateKey = "antigravityUnifiedStateSync.userStatus"
     public static let modelCreditsStateKey = "antigravityUnifiedStateSync.modelCredits"
+    public static let syncIdentityFileName = "sync-identity.json"
+    public static let syncDevicesDirName = "devices"
+    public static let syncDeviceMetaFileName = "device.json"
 
     private static func join(_ base: String, _ parts: String...) -> String {
         parts.reduce(base) { ($0 as NSString).appendingPathComponent($1) }
@@ -107,6 +110,71 @@ public enum AGYLocator {
     public static func archiveDir(home: String) -> String { join(appSupportDir(home: home), "archive") }
     public static func cacheDir(home: String) -> String { join(home, "Library", "Caches", appName) }
     public static func externalScanCachePath(home: String) -> String { join(cacheDir(home: home), "external-scan-cache-v1.bin") }
+
+    // MARK: - Multi-Device Cloud Sync Paths & Placeholder Helpers
+
+    public static func isSafeDeviceId(_ id: String) -> Bool {
+        guard !id.isEmpty,
+              CoreKit.trim(id) == id,
+              !id.hasPrefix("."),
+              !id.contains(".."),
+              !id.contains("/"),
+              !id.contains("\\"),
+              !id.contains("\0") else { return false }
+        return id.unicodeScalars.allSatisfy { s in
+            s.value >= 0x20 && s.value != 0x7F && !(s.value >= 0x80 && s.value <= 0x9F)
+        }
+    }
+
+    public static func syncIdentityPath(home: String) -> String {
+        join(appSupportDir(home: home), syncIdentityFileName)
+    }
+
+    public static func defaultICloudDriveSyncDir(home: String) -> String {
+        join(home, "Library", "Mobile Documents", "com~apple~CloudDocs", appName)
+    }
+
+    public static func syncDevicesDir(root: String) -> String {
+        join(root, syncDevicesDirName)
+    }
+
+    public static func syncDeviceDir(root: String, deviceId: String) -> String? {
+        guard let cleanRoot = CoreKit.nonEmpty(root), isSafeDeviceId(deviceId) else { return nil }
+        return join(syncDevicesDir(root: cleanRoot), deviceId)
+    }
+
+    public static func syncDeviceMetaPath(root: String, deviceId: String) -> String? {
+        syncDeviceDir(root: root, deviceId: deviceId).map { join($0, syncDeviceMetaFileName) }
+    }
+
+    public static func syncDeviceShardPath(root: String, deviceId: String, yearMonth: String) -> String? {
+        guard AppDate.isValidMonthKey(yearMonth),
+              let dir = syncDeviceDir(root: root, deviceId: deviceId) else { return nil }
+        return join(dir, "\(yearMonth).json")
+    }
+
+    /// Maps a macOS iCloud Drive evicted placeholder filename (e.g. `.2026-12.json.icloud`, `.device.json.icloud`)
+    /// to its underlying synced filename (`2026-12.json`, `device.json`). Returns `nil` for non-placeholders or unsafe names.
+    public static func icloudPlaceholderUnderlyingName(_ filename: String) -> String? {
+        guard filename.hasPrefix("."),
+              filename.hasSuffix(".icloud"),
+              !filename.contains("/"),
+              !filename.contains("\\") else { return nil }
+        let suffixLen = 7 // ".icloud".count
+        guard filename.count > 1 + suffixLen else { return nil }
+        let start = filename.index(after: filename.startIndex)
+        let end = filename.index(filename.endIndex, offsetBy: -suffixLen)
+        let underlying = String(filename[start..<end])
+        guard isSafeDeviceId(underlying) else { return nil }
+        return underlying
+    }
+
+    /// Extracts a valid `YYYY-MM` month key from a shard filename (`"2026-12.json"` -> `"2026-12"`).
+    public static func syncShardMonthKey(fromFilename filename: String) -> String? {
+        guard filename.hasSuffix(".json"), !filename.contains("/"), !filename.contains("\\") else { return nil }
+        let monthKey = String(filename.dropLast(5))
+        return AppDate.isValidMonthKey(monthKey) ? monthKey : nil
+    }
 
     // MARK: - Optional Read-Only External Harness Paths (Codex & Claude Code)
 
