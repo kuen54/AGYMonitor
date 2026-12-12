@@ -1,6 +1,10 @@
 import Foundation
 
 /// Month-sharded durable per-source usage archive under `~/Library/Application Support/AGYMonitor/archive/`.
+/// Strictly enforces the anti-double-count invariant:
+/// - `data` (and `shardDir` on disk) contains ONLY this device's own local usage.
+/// - `ephemeralLocalData` holds in-memory-only local usage when `archiveHistoryLocally == false` and Cloud Sync is enabled.
+/// - `remoteDevices` holds peer devices' synced shards in memory ONLY and is combined exclusively at read/projection time.
 final class UsageArchive {
     private struct SchemaVersionPeek: Decodable {
         let schemaVersion: Int
@@ -8,6 +12,8 @@ final class UsageArchive {
 
     private let lock = NSLock()
     private var data = UsageArchiveData()
+    private var ephemeralLocalData = UsageArchiveData()
+    private var remoteDevices: [String: UsageArchiveData] = [:]
     private let shardDir: URL
     private let ioQueue = DispatchQueue(label: "com.kuen54.AGYMonitor.archive-io", qos: .utility)
 
@@ -35,7 +41,7 @@ final class UsageArchive {
             guard peek.schemaVersion <= UsageArchiveData.currentSchema,
                   let shard = try? JSONDecoder().decode(UsageArchiveData.self, from: raw) else { continue }
 
-            let wasLegacy = peek.schemaVersion == 2 || peek.schemaVersion == 3
+            let wasLegacy = peek.schemaVersion < UsageArchiveData.currentSchema
             for (src, srcDays) in shard.sources {
                 let valid = srcDays.filter { AppDate.isValidDayKey($0.key) }
                 guard !valid.isEmpty else { continue }
@@ -74,18 +80,33 @@ final class UsageArchive {
         lock.withLock { UsageArchiveLogic.yearSeconds(data, year: year, sources: sources) }
     }
 
-    func mergeYearSeconds(_ days: [String: Int], for source: AgentSource = .antigravity) {
+    @discardableResult
+    func mergeYearSeconds(_ days: [String: Int], for source: AgentSource = .antigravity) -> Set<String> {
         lock.withLock {
             persistLocked(UsageArchiveLogic.mergeYearSeconds(days, into: &data, for: source))
         }
     }
 
-    func merge(daily: [DailyUsage]?, time: TimeData?, for source: AgentSource = .antigravity) {
+    @discardableResult
+    func merge(daily: [DailyUsage]?, time: TimeData?, for source: AgentSource = .antigravity) -> Set<String> {
         lock.withLock {
             let changed = UsageArchiveLogic.mergeDaily(daily, into: &data, for: source)
                 .union(UsageArchiveLogic.mergeTime(time, into: &data, for: source))
-            persistLocked(changed)
+            return persistLocked(changed)
         }
+    }
+
+    @discardableResult
+    func mergeEphemeralLocal(daily: [DailyUsage]?, time: TimeData?, for source: AgentSource = .antigravity) -> Set<String> {
+        lock.withLock {
+            let changed = UsageArchiveLogic.mergeDaily(daily, into: &ephemeralLocalData, for: source)
+                .union(UsageArchiveLogic.mergeTime(time, into: &ephemeralLocalData, for: source))
+            return monthKeys(from: changed)
+        }
+    }
+
+    func clearEphemeralLocal() {
+        lock.withLock { ephemeralLocalData = UsageArchiveData() }
     }
 
     func overlay(
@@ -98,7 +119,7 @@ final class UsageArchive {
         lock.withLock {
             let changed = UsageArchiveLogic.mergeDaily(daily, into: &data, for: source)
                 .union(UsageArchiveLogic.mergeTime(time, into: &data, for: source))
-            persistLocked(changed)
+            _ = persistLocked(changed)
             return (
                 UsageArchiveLogic.dailyBreakdown(data, yearMonth: yearMonth, sources: sources),
                 UsageArchiveLogic.timeDays(data, yearMonth: yearMonth, sources: sources)
@@ -115,9 +136,217 @@ final class UsageArchive {
         }
     }
 
+    // MARK: - Local-Only Export for Cloud Sync (NEVER Includes Remote Peer Data)
+
+    func allLocalMonthKeys(useDiskArchive: Bool = true) -> Set<String> {
+        lock.withLock {
+            allMonthKeysLocked(in: useDiskArchive ? data : ephemeralLocalData)
+        }
+    }
+
+    func exportMonthShards(_ months: Set<String>? = nil, useDiskArchive: Bool = true) -> [String: UsageArchiveData] {
+        lock.withLock {
+            let sourceArchive = useDiskArchive ? data : ephemeralLocalData
+            let targetMonths: Set<String>
+            if let requested = months {
+                targetMonths = Set(requested.filter(AppDate.isValidMonthKey))
+            } else {
+                targetMonths = allMonthKeysLocked(in: sourceArchive)
+            }
+            var out: [String: UsageArchiveData] = [:]
+            out.reserveCapacity(targetMonths.count)
+            for monthKey in targetMonths {
+                let prefix = monthKey + "-"
+                var monthSources: [AgentSource: [String: ArchivedDay]] = [:]
+                for (src, srcDays) in sourceArchive.sources {
+                    let filtered = srcDays.filter { AppDate.isValidDayKey($0.key) && $0.key.hasPrefix(prefix) }
+                    if !filtered.isEmpty { monthSources[src] = filtered }
+                }
+                if !monthSources.isEmpty {
+                    out[monthKey] = UsageArchiveData(schemaVersion: UsageArchiveData.currentSchema, sources: monthSources)
+                }
+            }
+            return out
+        }
+    }
+
+    // MARK: - Isolated Remote Peer Device Cache & Read-Time Unified Projections
+
+    var hasRemoteDeviceData: Bool {
+        lock.withLock { !remoteDevices.isEmpty }
+    }
+
+    func setRemoteDeviceShards(_ shards: [String: UsageArchiveData], excludingDeviceIds: Set<String> = []) {
+        lock.withLock {
+            var filtered: [String: UsageArchiveData] = [:]
+            filtered.reserveCapacity(shards.count)
+            for (deviceId, shard) in shards {
+                guard AGYLocator.isSafeDeviceId(deviceId),
+                      !excludingDeviceIds.contains(deviceId),
+                      !shard.isEmpty else { continue }
+                filtered[deviceId] = shard
+            }
+            remoteDevices = filtered
+        }
+    }
+
+    func removeRemoteDeviceShard(deviceId: String) {
+        lock.withLock {
+            _ = remoteDevices.removeValue(forKey: deviceId)
+        }
+    }
+
+    func clearRemoteDeviceShards() {
+        lock.withLock {
+            remoteDevices.removeAll()
+        }
+    }
+
+    func remoteDeviceShardsSnapshot() -> [String: UsageArchiveData] {
+        lock.withLock { remoteDevices }
+    }
+
+    func readUnifiedOverlay(
+        sources: Set<AgentSource>,
+        yearMonth: String,
+        includeLocalArchive: Bool = true,
+        excludingDeviceIds: Set<String> = []
+    ) -> (daily: [DailyUsage], timeDays: [String: DayTimeUsage]) {
+        lock.withLock {
+            let localData = includeLocalArchive ? data : UsageArchiveData()
+            return (
+                MultiDeviceArchiveLogic.dailyBreakdown(
+                    local: localData,
+                    remoteDevices: remoteDevices,
+                    yearMonth: yearMonth,
+                    sources: sources,
+                    excludingDeviceIds: excludingDeviceIds
+                ),
+                MultiDeviceArchiveLogic.timeDays(
+                    local: localData,
+                    remoteDevices: remoteDevices,
+                    yearMonth: yearMonth,
+                    sources: sources,
+                    excludingDeviceIds: excludingDeviceIds
+                )
+            )
+        }
+    }
+
+    func unifiedYearSeconds(
+        year: Int,
+        sources: Set<AgentSource> = [.antigravity],
+        includeLocalArchive: Bool = true,
+        excludingDeviceIds: Set<String> = []
+    ) -> [String: Int] {
+        lock.withLock {
+            let localData = includeLocalArchive ? data : UsageArchiveData()
+            return MultiDeviceArchiveLogic.yearSeconds(
+                local: localData,
+                remoteDevices: remoteDevices,
+                year: year,
+                sources: sources,
+                excludingDeviceIds: excludingDeviceIds
+            )
+        }
+    }
+
+    func overlayCurrentMonth(
+        localDaily: [DailyUsage]?,
+        localTime: TimeData?,
+        localToday: PeriodUsage,
+        localWeek: PeriodUsage,
+        localMonth: PeriodUsage,
+        yearMonth: String,
+        todayKey: String,
+        weekStartKey: String,
+        weekEndKey: String,
+        usageSources: Set<AgentSource>,
+        timeSources: Set<AgentSource>,
+        gapMinutes: Int = 10,
+        excludingDeviceIds: Set<String> = []
+    ) -> CurrentMonthBundle {
+        lock.withLock {
+            MultiDeviceArchiveLogic.overlayCurrentMonth(
+                localDaily: localDaily,
+                localTime: localTime,
+                localToday: localToday,
+                localWeek: localWeek,
+                localMonth: localMonth,
+                remoteDevices: remoteDevices,
+                yearMonth: yearMonth,
+                todayKey: todayKey,
+                weekStartKey: weekStartKey,
+                weekEndKey: weekEndKey,
+                usageSources: usageSources,
+                timeSources: timeSources,
+                gapMinutes: gapMinutes,
+                excludingDeviceIds: excludingDeviceIds
+            )
+        }
+    }
+
+    func combineHistoricalScanWithRemote(
+        localDaily: [DailyUsage]?,
+        localTime: TimeData?,
+        localMonth: PeriodUsage,
+        yearMonth: String,
+        usageSources: Set<AgentSource>,
+        timeSources: Set<AgentSource>,
+        gapMinutes: Int = 10,
+        excludingDeviceIds: Set<String> = []
+    ) -> (month: PeriodUsage, daily: [DailyUsage]?, time: TimeData?) {
+        lock.withLock {
+            guard !remoteDevices.isEmpty else {
+                return (localMonth, localDaily, localTime)
+            }
+            let unifiedMonth = MultiDeviceArchiveLogic.combineLocalAndRemotePeriod(
+                local: localMonth,
+                remoteDevices: remoteDevices,
+                yearMonth: yearMonth,
+                sources: usageSources,
+                excludingDeviceIds: excludingDeviceIds
+            )
+            let unifiedDaily = MultiDeviceArchiveLogic.combineLocalAndRemoteDaily(
+                local: localDaily,
+                remoteDevices: remoteDevices,
+                yearMonth: yearMonth,
+                sources: usageSources,
+                excludingDeviceIds: excludingDeviceIds
+            )
+            let unifiedTime = MultiDeviceArchiveLogic.combineLocalAndRemoteTime(
+                local: localTime,
+                remoteDevices: remoteDevices,
+                yearMonth: yearMonth,
+                sources: timeSources,
+                gapMinutes: gapMinutes,
+                excludingDeviceIds: excludingDeviceIds
+            )
+            return (unifiedMonth, unifiedDaily, unifiedTime)
+        }
+    }
+
+    func combineLocalYearDaysWithRemote(
+        localDays: [String: DayTimeUsage],
+        year: Int,
+        sources: Set<AgentSource>,
+        excludingDeviceIds: Set<String> = []
+    ) -> [String: Int] {
+        lock.withLock {
+            MultiDeviceArchiveLogic.combineLocalAndRemoteYearSeconds(
+                localDays: localDays,
+                remoteDevices: remoteDevices,
+                year: year,
+                sources: sources,
+                excludingDeviceIds: excludingDeviceIds
+            )
+        }
+    }
+
     func clear() {
         lock.withLock {
             data = UsageArchiveData()
+            ephemeralLocalData = UsageArchiveData()
             ioQueue.async { [shardDir] in
                 for file in (try? FileManager.default.contentsOfDirectory(at: shardDir, includingPropertiesForKeys: nil)) ?? []
                 where file.pathExtension == "json" {
@@ -127,9 +356,26 @@ final class UsageArchive {
         }
     }
 
-    private func persistLocked(_ changedDays: Set<String>) {
-        let months = Set(changedDays.filter(AppDate.isValidDayKey).map { String($0.prefix(7)) }.filter(AppDate.isValidMonthKey))
+    private func monthKeys(from changedDays: Set<String>) -> Set<String> {
+        Set(changedDays.filter(AppDate.isValidDayKey).map { String($0.prefix(7)) }.filter(AppDate.isValidMonthKey))
+    }
+
+    private func allMonthKeysLocked(in archiveData: UsageArchiveData) -> Set<String> {
+        var months = Set<String>()
+        for srcDays in archiveData.sources.values {
+            for dayKey in srcDays.keys where AppDate.isValidDayKey(dayKey) {
+                let ym = String(dayKey.prefix(7))
+                if AppDate.isValidMonthKey(ym) { months.insert(ym) }
+            }
+        }
+        return months
+    }
+
+    @discardableResult
+    private func persistLocked(_ changedDays: Set<String>) -> Set<String> {
+        let months = monthKeys(from: changedDays)
         persistMonthsLocked(months)
+        return months
     }
 
     private func persistMonthsLocked(_ months: Set<String>) {

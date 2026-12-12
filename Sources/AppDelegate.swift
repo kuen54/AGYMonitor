@@ -65,6 +65,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         store.refresh()
         store.startSessionMonitoring()
         store.startUpdateChecking()
+        store.startCloudSyncIfEnabled()
         dispatchBrainWatcher(.start(candidatePaths: candidateBrainWatchPaths(), now: Date()))
         scheduleIdleMemoryTrim(after: 4.0)
     }
@@ -155,7 +156,36 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                 guard let self = self else { return }
                 self.dispatchBrainWatcher(.reconcileWatchPaths(candidatePaths: self.candidateBrainWatchPaths(), now: Date()))
             },
+            Publishers.CombineLatest(
+                store.$isPanelVisible.removeDuplicates(),
+                store.$syncState.map(\.shouldAutoPromptMigration).removeDuplicates()
+            )
+            .receive(on: RunLoop.main)
+            .sink { [weak self] visible, shouldPrompt in
+                guard let self = self, visible, shouldPrompt else { return }
+                self.presentHardwareMigrationAlertIfNeeded()
+            },
         ]
+    }
+
+    private func presentHardwareMigrationAlertIfNeeded() {
+        guard store.isPanelVisible, NSApp.modalWindow == nil,
+              let migration = store.consumeAutoMigrationPromptIfNeeded() else { return }
+        let loc = Localizer(language: store.language)
+        let dismissPanel: () -> Void = { [weak self] in
+            guard let self = self else { return }
+            if self.panelState.isVisibleOrOpening {
+                self.closeMenuBarPanel(animated: false)
+            } else if self.presentation.surface == .notch, self.presentation.notchOpen {
+                self.notchController?.toggle()
+            }
+        }
+        CloudSyncAlertPresenter.presentHardwareMigration(
+            migration: migration,
+            store: store,
+            loc: loc,
+            dismissPanel: dismissPanel
+        )
     }
 
     // MARK: - Presentation & Floating Panel
@@ -465,6 +495,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         DistributedNotificationCenter.default().removeObserver(self)
         dispatchPresentation(.appWillTerminate)
         dispatchBrainWatcher(.terminate)
+        store.stopCloudSync()
         store.stopUpdateChecking()
         store.stopSessionMonitoring()
         MainActor.assumeIsolated { CraftEngine.shared.shutdown() }
@@ -473,6 +504,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     @objc private func onWake(_ note: Notification) {
         dispatchBrainWatcher(.wakeReceived)
         store.handleSystemWakeForUpdates()
+        store.handleSystemWakeForCloudSync()
     }
 
     @objc private func handleStatusItemClick() {

@@ -176,7 +176,7 @@ struct ExternalLedgerTests {
         }
         """
         var archive = try JSONDecoder().decode(UsageArchiveData.self, from: Data(legacyV3JSON.utf8))
-        #expect(archive.schemaVersion == 4)
+        #expect(archive.schemaVersion == UsageArchiveData.currentSchema)
         #expect(archive.days(for: .antigravity)["2026-12-01"]?.totalCost == 1.425)
         #expect(archive.days(for: .codex).isEmpty)
         #expect(archive.days(for: .claudeCode).isEmpty)

@@ -239,7 +239,149 @@ struct OptionsMenu: NSViewRepresentable {
             let count = store.archivedDayCount
             menu.addItem(makeItem(count > 0 ? String(format: loc("archiveCount"), count) : loc("archiveNote"), enabled: false))
             menu.addItem(makeItem(loc("archiveClear")) { [self] in confirmClearArchive() })
+            menu.addItem(.separator())
+            let syncTitle = store.pendingHardwareMigration != nil ? loc("cloudSyncMenuTitleAction") : loc("cloudSyncMenuTitle")
+            menu.addItem(makeSubmenuItem(syncTitle, makeCloudSyncSubmenu()))
             return menu
+        }
+
+        private func makeCloudSyncSubmenu() -> NSMenu {
+            let menu = makeMenu()
+            let syncState = store.syncState
+            menu.addItem(makeItem(loc("cloudSyncEnableToggle"), checked: store.isCloudSyncEnabled) { [self] in
+                store.setCloudSyncEnabled(!store.isCloudSyncEnabled)
+            })
+            let statusItem = makeItem(cloudSyncStatusText(syncState), enabled: false)
+            if let errMsg = syncState.phase.errorMessage, !errMsg.isEmpty {
+                statusItem.toolTip = errMsg
+            }
+            menu.addItem(statusItem)
+            if let migration = store.pendingHardwareMigration {
+                menu.addItem(makeItem(loc("cloudSyncResolveMigration")) { [self] in
+                    CloudSyncAlertPresenter.presentHardwareMigration(
+                        migration: migration,
+                        store: store,
+                        loc: loc,
+                        dismissPanel: { [self] in dismissPanelForModal() }
+                    )
+                })
+            }
+            menu.addItem(.separator())
+            menu.addItem(makeItem(loc("cloudSyncLocationHeader"), enabled: false))
+            let dest = store.syncDestination
+            menu.addItem(makeItem(loc("cloudSyncLocationICloud"), checked: dest.isICloudDrive) { [self] in
+                store.setCloudSyncDestination(.iCloudDrive)
+            })
+            let customTitle: String
+            if let customPath = dest.customFolderPath {
+                customTitle = String(format: loc("cloudSyncLocationCustomActiveFmt"), abbreviatedFolderLabel(customPath))
+            } else {
+                customTitle = loc("cloudSyncLocationCustom")
+            }
+            menu.addItem(makeItem(customTitle, checked: !dest.isICloudDrive) { [self] in
+                chooseCustomSyncFolder()
+            })
+            if store.isCloudSyncEnabled, let syncURL = store.syncFolderURL() {
+                menu.addItem(makeItem(loc("cloudSyncShowInFinder")) { [self] in
+                    dismissPanelForModal()
+                    DispatchQueue.main.async {
+                        if !NSWorkspace.shared.open(syncURL) {
+                            NSWorkspace.shared.activateFileViewerSelecting([syncURL])
+                        }
+                    }
+                })
+            }
+            menu.addItem(.separator())
+            if store.isCloudSyncEnabled {
+                let deviceCount = max(1, syncState.totalDeviceCount)
+                menu.addItem(makeSubmenuItem(
+                    String(format: loc("cloudSyncDevicesMenuFmt"), deviceCount),
+                    makeSyncedDevicesSubmenu()
+                ))
+            } else {
+                menu.addItem(makeItem(loc("cloudSyncDevicesMenuDisabled"), enabled: false))
+            }
+            menu.addItem(.separator())
+            menu.addItem(makeItem(
+                syncState.isSyncing ? loc("cloudSyncSyncingNow") : loc("cloudSyncSyncNow"),
+                enabled: syncState.canSyncNow
+            ) { [self] in
+                store.triggerCloudSyncNow()
+            })
+            return menu
+        }
+
+        private func makeSyncedDevicesSubmenu() -> NSMenu {
+            let menu = makeMenu()
+            menu.addItem(makeItem(String(format: loc("cloudSyncThisMacFmt"), store.localSyncDeviceName), enabled: false))
+            menu.addItem(.separator())
+            let remoteDevices = store.syncedRemoteDevices
+            if remoteDevices.isEmpty {
+                menu.addItem(makeItem(loc("cloudSyncNoOtherDevices"), enabled: false))
+            } else {
+                for device in remoteDevices {
+                    let title: String
+                    if device.lastSyncedAt > 0 {
+                        let ago = timeAgo(Date(timeIntervalSince1970: device.lastSyncedAt), loc)
+                        title = String(format: loc("cloudSyncRemoteDeviceFmt"), device.deviceName, ago)
+                    } else {
+                        title = device.deviceName
+                    }
+                    let deviceMenu = makeMenu()
+                    let versionTag = device.appVersion.isEmpty
+                        ? ""
+                        : (device.appVersion.hasPrefix("v") || device.appVersion.hasPrefix("V") ? device.appVersion : "v\(device.appVersion)")
+                    let detailParts = [device.hardwareModel, versionTag].filter { !$0.isEmpty }
+                    if !detailParts.isEmpty {
+                        deviceMenu.addItem(makeItem(detailParts.joined(separator: " · "), enabled: false))
+                        deviceMenu.addItem(.separator())
+                    }
+                    deviceMenu.addItem(makeItem(loc("cloudSyncRemoveDeviceAction")) { [self] in
+                        confirmRemoveSyncedDevice(device)
+                    })
+                    menu.addItem(makeSubmenuItem(title, deviceMenu))
+                }
+            }
+            return menu
+        }
+
+        private func cloudSyncStatusText(_ state: CloudSyncState) -> String {
+            switch state.phase {
+            case .disabled:
+                return loc("cloudSyncStatusDisabled")
+            case .idle:
+                return state.isResolvingIdentity ? loc("cloudSyncStatusSyncing") : loc("cloudSyncStatusIdle")
+            case .syncing:
+                return loc("cloudSyncStatusSyncing")
+            case .synced(let lastAt):
+                let ago = timeAgo(Date(timeIntervalSince1970: lastAt), loc)
+                let count = max(1, state.totalDeviceCount)
+                if count == 1 {
+                    return String(format: loc("cloudSyncStatusSyncedOneFmt"), ago)
+                }
+                return String(format: loc("cloudSyncStatusSyncedManyFmt"), ago, count)
+            case .awaitingMigrationDecision:
+                return loc("cloudSyncStatusMigrationNeeded")
+            case .error(let kind, _, _):
+                switch kind {
+                case .iCloudUnavailable: return loc("cloudSyncErrICloudUnavailable")
+                case .folderUnavailable: return loc("cloudSyncErrFolderUnavailable")
+                case .permissionDenied:  return loc("cloudSyncErrPermissionDenied")
+                case .ioFailure:         return loc("cloudSyncErrIOFailure")
+                }
+            }
+        }
+
+        private func abbreviatedFolderLabel(_ path: String) -> String {
+            let tilde = (path as NSString).abbreviatingWithTildeInPath
+            if tilde.count <= 34 { return tilde }
+            let url = URL(fileURLWithPath: path)
+            let leaf = url.lastPathComponent
+            let parent = url.deletingLastPathComponent().lastPathComponent
+            if !parent.isEmpty && parent != "/" && parent != leaf {
+                return "…/\(parent)/\(leaf)"
+            }
+            return leaf.isEmpty ? tilde : leaf
         }
 
         private func makeUpdatesSubmenu(_ state: UpdateCheckerState) -> NSMenu {
@@ -263,7 +405,7 @@ struct OptionsMenu: NSViewRepresentable {
             dismissPanelForModal()
             let targetStore = store, targetLoc = loc
             DispatchQueue.main.async {
-                if #available(macOS 14.0, *) { NSApp.activate() } else { NSApp.activate(ignoringOtherApps: true) }
+                NSApp.activateCompat()
                 let alert = NSAlert()
                 alert.messageText = targetLoc("archiveClearTitle")
                 alert.informativeText = targetLoc("archiveClearBody")
@@ -272,6 +414,93 @@ struct OptionsMenu: NSViewRepresentable {
                 alert.addButton(withTitle: targetLoc("archiveClearCancel"))
                 alert.window.collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary]
                 if alert.runModal() == .alertFirstButtonReturn { targetStore.clearArchive() }
+            }
+        }
+
+        private func chooseCustomSyncFolder() {
+            dismissPanelForModal()
+            let targetStore = store, targetLoc = loc
+            let initialPath = store.syncDestination.customFolderPath
+            DispatchQueue.main.async {
+                guard NSApp.modalWindow == nil else { return }
+                NSApp.activateCompat()
+                let panel = NSOpenPanel()
+                panel.title = targetLoc("cloudSyncFolderPickerTitle")
+                panel.message = targetLoc("cloudSyncFolderPickerMessage")
+                panel.prompt = targetLoc("cloudSyncFolderPickerPrompt")
+                panel.canChooseDirectories = true
+                panel.canChooseFiles = false
+                panel.canCreateDirectories = true
+                panel.allowsMultipleSelection = false
+                if let initialPath, FileManager.default.fileExists(atPath: initialPath) {
+                    panel.directoryURL = URL(fileURLWithPath: initialPath, isDirectory: true)
+                }
+                panel.level = .modalPanel
+                panel.collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary]
+                if panel.runModal() == .OK, let selectedURL = panel.url {
+                    targetStore.setCloudSyncDestination(.customFolder(path: selectedURL.path))
+                }
+            }
+        }
+
+        private func confirmRemoveSyncedDevice(_ device: SyncDeviceMeta) {
+            dismissPanelForModal()
+            let targetStore = store, targetLoc = loc
+            DispatchQueue.main.async {
+                guard NSApp.modalWindow == nil else { return }
+                NSApp.activateCompat()
+                let alert = NSAlert()
+                alert.messageText = String(format: targetLoc("cloudSyncRemoveDeviceTitleFmt"), device.deviceName)
+                alert.informativeText = String(format: targetLoc("cloudSyncRemoveDeviceBodyFmt"), device.deviceName)
+                alert.alertStyle = .warning
+                let removeBtn = alert.addButton(withTitle: targetLoc("cloudSyncRemoveDeviceConfirm"))
+                removeBtn.hasDestructiveAction = true
+                let cancelBtn = alert.addButton(withTitle: targetLoc("archiveClearCancel"))
+                cancelBtn.keyEquivalent = "\u{1b}"
+                alert.window.collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary]
+                if alert.runModal() == .alertFirstButtonReturn {
+                    targetStore.removeSyncedDevice(device.deviceId)
+                }
+            }
+        }
+    }
+}
+
+// MARK: - Cloud Sync Hardware Migration Prompt
+
+enum CloudSyncAlertPresenter {
+    static func presentHardwareMigration(
+        migration: PendingHardwareMigration,
+        store: UsageStore,
+        loc: Localizer,
+        dismissPanel: (() -> Void)? = nil
+    ) {
+        if Thread.isMainThread {
+            dismissPanel?()
+        } else {
+            DispatchQueue.main.async { dismissPanel?() }
+        }
+        DispatchQueue.main.async {
+            guard NSApp.modalWindow == nil,
+                  store.pendingHardwareMigration == migration else { return }
+            _ = store.consumeAutoMigrationPromptIfNeeded()
+            NSApp.activateCompat()
+            let alert = NSAlert()
+            alert.messageText = loc("cloudSyncMigrationTitle")
+            alert.informativeText = String(format: loc("cloudSyncMigrationBodyFmt"), migration.existingDeviceName)
+            alert.alertStyle = .informational
+            alert.addButton(withTitle: loc("cloudSyncMigrationReplace"))
+            alert.addButton(withTitle: loc("cloudSyncMigrationAddNew"))
+            let laterBtn = alert.addButton(withTitle: loc("cloudSyncMigrationLater"))
+            laterBtn.keyEquivalent = "\u{1b}"
+            alert.window.collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary]
+            switch alert.runModal() {
+            case .alertFirstButtonReturn:
+                store.resolveHardwareMigration(.replaceOldDevice)
+            case .alertSecondButtonReturn:
+                store.resolveHardwareMigration(.addAsNewDevice)
+            default:
+                store.deferHardwareMigrationPrompt()
             }
         }
     }
