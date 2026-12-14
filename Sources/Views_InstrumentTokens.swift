@@ -107,13 +107,6 @@ struct TokensInstrumentView: View, Equatable {
 
 // MARK: - Plate 02.1 — Folded Token Flow
 
-private let flowSRGBColorSpace: CGColorSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
-
-@inline(__always)
-private func withFlowAlpha(_ color: CGColor, _ factor: CGFloat) -> CGColor {
-    color.copy(alpha: color.alpha * factor) ?? color
-}
-
 @MainActor
 private final class TokenFlowFocusModel: ObservableObject {
     @Published private(set) var flowFocus: TokenFlowFocus<TokenChannel> = .none
@@ -442,7 +435,7 @@ struct FoldedTokenFlowChart: View, Equatable {
     @inline(__always)
     private static func lerpFlowColor2(_ s0: FlowRGBAStop, _ s1: FlowRGBAStop, at t: CGFloat) -> CGColor {
         let f = max(0, min(1, t))
-        return CGColor(colorSpace: flowSRGBColorSpace, components: [
+        return CGColor(colorSpace: agySRGBColorSpace, components: [
             s0.r + (s1.r - s0.r) * f,
             s0.g + (s1.g - s0.g) * f,
             s0.b + (s1.b - s0.b) * f,
@@ -495,8 +488,8 @@ struct FoldedTokenFlowChart: View, Equatable {
             let foldAlpha: CGFloat = isSpectrum ? (isDark ? 0.34 : 0.28) : (isDark ? 0.28 : 0.22)
             let fold0 = flowRGBAStop(isSpectrum ? src : dst, alphaScale: foldAlpha, loc: 0)
             let fold1 = flowRGBAStop(dst, alphaScale: foldAlpha, loc: 1)
-            let foldSolid: CGColor? = isSpectrum ? nil : withFlowAlpha(dst, foldAlpha)
-            let stippleCol = withFlowAlpha(isSpectrum ? src : dst, isSpectrum ? (isDark ? 0.44 : 0.36) : (isDark ? 0.36 : 0.28))
+            let foldSolid: CGColor? = isSpectrum ? nil : cgColorWithAlphaScale(dst, foldAlpha)
+            let stippleCol = cgColorWithAlphaScale(isSpectrum ? src : dst, isSpectrum ? (isDark ? 0.44 : 0.36) : (isDark ? 0.36 : 0.28))
             let outer0 = flowRGBAStop(src, alphaScale: isSpectrum ? (isDark ? 0.68 : 0.60) : (isDark ? 0.42 : 0.34), loc: 0)
             let outer1 = flowRGBAStop(dst, alphaScale: isSpectrum ? (isDark ? 0.68 : 0.60) : (isDark ? 0.60 : 0.52), loc: 1)
             return StyledRibbonSpec(
@@ -522,12 +515,12 @@ struct FoldedTokenFlowChart: View, Equatable {
             let fill1 = flowRGBAStop(dst, alphaScale: isSpectrum ? (isDark ? 0.22 : 0.15) : (isDark ? 0.18 : 0.12), loc: 1)
             let fold0 = flowRGBAStop(src, alphaScale: isDark ? 0.46 : 0.36, loc: 0)
             let fold1 = flowRGBAStop(dst, alphaScale: isDark ? 0.44 : 0.34, loc: 1)
-            let stippleCol = withFlowAlpha(src, isDark ? 0.58 : 0.48)
+            let stippleCol = cgColorWithAlphaScale(src, isDark ? 0.58 : 0.48)
             let outer0 = flowRGBAStop(src, alphaScale: isDark ? 0.96 : 0.91, loc: 0)
             let outer1 = flowRGBAStop(dst, alphaScale: isDark ? 0.94 : 0.89, loc: 1)
             let glow0: FlowRGBAStop? = isDark ? flowRGBAStop(src, alphaScale: 0.21, loc: 0) : nil
             let glow1: FlowRGBAStop? = isDark ? flowRGBAStop(dst, alphaScale: 0.19, loc: 1) : nil
-            let innerGlow: CGColor? = (isDark && tier == .dominant && !isSpectrum) ? withFlowAlpha(src, 0.22) : nil
+            let innerGlow: CGColor? = (isDark && tier == .dominant && !isSpectrum) ? cgColorWithAlphaScale(src, 0.22) : nil
             return StyledRibbonSpec(
                 group: group,
                 fill0: fill0,
@@ -743,7 +736,7 @@ struct FoldedTokenFlowChart: View, Equatable {
 
         // Center vertical dashed meridian
         ctx.saveGState()
-        ctx.setStrokeColor(withFlowAlpha(hairlineCG, 0.70))
+        ctx.setStrokeColor(cgColorWithAlphaScale(hairlineCG, 0.70))
         ctx.setLineWidth(0.65)
         ctx.setLineDash(phase: 0, lengths: [2, 3.5])
         ctx.move(to: CGPoint(x: midX, y: 3))
@@ -763,7 +756,7 @@ struct FoldedTokenFlowChart: View, Equatable {
             ticks.addLine(to: CGPoint(x: midX + 1.5, y: ty))
             ty += 16
         }
-        ctx.setStrokeColor(withFlowAlpha(accent2CG, isDark ? 0.42 : 0.36))
+        ctx.setStrokeColor(cgColorWithAlphaScale(accent2CG, isDark ? 0.42 : 0.36))
         ctx.setLineWidth(0.65)
         ctx.addPath(ticks)
         ctx.strokePath()
@@ -778,9 +771,9 @@ struct FoldedTokenFlowChart: View, Equatable {
             labelOffset: 4.2,
             fontSize: 6.0,
             labelWeight: .regular,
-            labelColor: withFlowAlpha(inkMutedCG, 0.80),
-            minorColor: withFlowAlpha(hairlineCG, 0.85),
-            majorColor: withFlowAlpha(hairlineStrongCG, 0.90)
+            labelColor: cgColorWithAlphaScale(inkMutedCG, 0.80),
+            minorColor: cgColorWithAlphaScale(hairlineCG, 0.85),
+            majorColor: cgColorWithAlphaScale(hairlineStrongCG, 0.90)
         )
 
         let xs = Self.ribbonBxNorm.map { x0 + spanX * $0 }
@@ -867,11 +860,11 @@ struct FoldedTokenFlowChart: View, Equatable {
         let leftRects = layout.leftNodes.map { Self.barRect(x: Self.leftBarX, y0: $0.y0, y1: $0.y1, height: h) }
         let rightRects = layout.rightNodes.map { Self.barRect(x: w - Self.barW, y0: $0.y0, y1: $0.y1, height: h) }
         if !leftRects.isEmpty {
-            ctx.setFillColor(withFlowAlpha(inkPrimaryCG, isDark ? 0.68 : 0.64))
+            ctx.setFillColor(cgColorWithAlphaScale(inkPrimaryCG, isDark ? 0.68 : 0.64))
             ctx.fill(leftRects)
         }
         if !rightRects.isEmpty {
-            ctx.setFillColor(withFlowAlpha(accent2CG, isDark ? 0.74 : 0.68))
+            ctx.setFillColor(cgColorWithAlphaScale(accent2CG, isDark ? 0.74 : 0.68))
             ctx.fill(rightRects)
         }
         if let dom {

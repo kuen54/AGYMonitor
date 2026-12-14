@@ -1098,10 +1098,10 @@ private struct YearHeatmapCAOverlayView: NSViewRepresentable {
         nsView.setInteractionEnabled(isPanelVisible)
     }
 
-    static func dismantleNSView(_ nsView: YearHeatmapCAOverlayNSView, coordinator: ()) { nsView.resetHover() }
+    static func dismantleNSView(_ nsView: YearHeatmapCAOverlayNSView, coordinator: ()) { nsView.handleHoverExit() }
 }
 
-private final class YearHeatmapCAOverlayNSView: TimeChartTrackingNSView {
+private final class YearHeatmapCAOverlayNSView: ChartTrackingOverlayNSView {
     private static let maxBadgeCacheEntries = 96
 
     private let outlineLayer = makeNoActionLayer()
@@ -1116,6 +1116,7 @@ private final class YearHeatmapCAOverlayNSView: TimeChartTrackingNSView {
     private var hoverRow = -1
 
     override func installLayers(into root: CALayer) {
+        enableHitTesting = false
         outlineLayer.borderWidth = 1
         outlineLayer.isHidden = true
         root.addSublayer(outlineLayer)
@@ -1136,7 +1137,7 @@ private final class YearHeatmapCAOverlayNSView: TimeChartTrackingNSView {
             self.channel = channel
         }
         guard token != self.token || cellSize != self.cellSize || stepSize != self.stepSize else { return }
-        resetHover()
+        handleHoverExit()
         self.token = token
         self.cellKeys = cellKeys
         self.cellSize = cellSize
@@ -1145,13 +1146,13 @@ private final class YearHeatmapCAOverlayNSView: TimeChartTrackingNSView {
         caWithoutActions { outlineLayer.borderColor = outlineColor }
     }
 
-    override func handleHover(at p: CGPoint) {
+    override func handlePointerMove(event: NSEvent, localPoint p: CGPoint) {
         guard stepSize > 0 else { return }
         let col = Int(floor(p.x / stepSize)), row = Int(floor(p.y / stepSize))
         // Hot path: same-cell sub-pixel moves return immediately.
         if col == hoverCol && row == hoverRow { return }
         guard (0..<53).contains(col), (0..<7).contains(row), cellKeys.indices.contains(row * 53 + col), let key = cellKeys[row * 53 + col] else {
-            resetHover()
+            handleHoverExit()
             return
         }
         hoverCol = col
@@ -1164,7 +1165,8 @@ private final class YearHeatmapCAOverlayNSView: TimeChartTrackingNSView {
         channel?.setHoverBadge(badge(for: key))
     }
 
-    override func resetHover() {
+    override func handleHoverExit() {
+        super.handleHoverExit()
         guard hoverCol >= 0 else { return }
         hoverCol = -1
         hoverRow = -1
