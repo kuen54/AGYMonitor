@@ -1,5 +1,6 @@
 import AppKit
 import Combine
+import QuartzCore
 import SwiftUI
 
 extension NSScreen {
@@ -39,8 +40,69 @@ final class NotchPanel: FloatingOverlayPanel {
     override var canBecomeKey: Bool { isInteractive }
 }
 
-final class FirstMouseHostingView<Content: View>: NSHostingView<Content> {
+final class FirstMouseHostingView<Content: View>: NSHostingView<Content>, NotchMaskHostView {
+    private var managesNotchMask = false
+    var notchMaskLayer: CAShapeLayer? {
+        didSet {
+            if notchMaskLayer != nil { managesNotchMask = true }
+            syncNotchMaskAttachment(previousMask: oldValue)
+            if notchMaskLayer == nil { managesNotchMask = false }
+        }
+    }
+    var onNotchHostLayout: ((_ bounds: CGRect, _ isGeometryFlipped: Bool, _ scale: CGFloat) -> Void)?
+
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    override func layout() {
+        super.layout()
+        guard managesNotchMask else { return }
+        syncNotchMaskAttachment(previousMask: nil)
+        notifyNotchHostLayout()
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        guard managesNotchMask else { return }
+        syncNotchMaskAttachment(previousMask: nil)
+        notifyNotchHostLayout()
+    }
+
+    override func viewDidChangeBackingProperties() {
+        super.viewDidChangeBackingProperties()
+        guard managesNotchMask else { return }
+        notifyNotchHostLayout()
+    }
+
+    func syncNotchMaskAttachment() {
+        syncNotchMaskAttachment(previousMask: nil)
+    }
+
+    private func syncNotchMaskAttachment(previousMask: CAShapeLayer?) {
+        guard let root = layer else { return }
+        if let mask = notchMaskLayer {
+            if root.mask !== mask {
+                caWithoutActions { root.mask = mask }
+            }
+        } else if let prev = previousMask, root.mask === prev {
+            caWithoutActions { root.mask = nil }
+        }
+    }
+
+    private func notifyNotchHostLayout() {
+        guard let onNotchHostLayout else { return }
+        let flipped = layer?.isGeometryFlipped ?? isFlipped
+        let scale = max(1.0, window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0)
+        onNotchHostLayout(bounds, flipped, scale)
+    }
+}
+
+struct NotchHitRects {
+    let screenFrame: NSRect
+    let hoverRect: NSRect
+    let contentRect: NSRect
+    let revealEdgeRect: NSRect
+    let revealBandRect: NSRect
+    let closedWingRect: NSRect
 }
 
 final class NotchInstance {
@@ -49,6 +111,7 @@ final class NotchInstance {
     let panel: NotchPanel
     var screen: NotchScreen
     var backingMode: NotchPanelBackingMode
+    var cachedHitRects: NotchHitRects?
     var openWork, closeWork, shrinkWork: DispatchWorkItem?
 
     init(displayId: CGDirectDisplayID, panel: NotchPanel, screen: NotchScreen, backingMode: NotchPanelBackingMode) {
@@ -73,6 +136,7 @@ final class NotchController: NSObject {
     private var wingState = NotchLiveWingState()
     private var waitingToolBySession: [String: String] = [:]
     private var sessionWingObserver: AnyCancellable?
+    private var activePanelActivity: NSObjectProtocol?
 
     init(store: UsageStore, onQuit: @escaping () -> Void, onOpenStateChanged: ((Bool) -> Void)? = nil) {
         self.store = store
@@ -81,7 +145,10 @@ final class NotchController: NSObject {
         super.init()
     }
 
-    deinit { stop() }
+    deinit {
+        stop()
+        endPanelActivity()
+    }
 
     func start() {
         guard NotchCoordinatorMachine.start(&coordinator) else { return }
@@ -96,6 +163,7 @@ final class NotchController: NSObject {
 
     func stop() {
         let removedIds = NotchCoordinatorMachine.stop(&coordinator)
+        endPanelActivity()
         guard !removedIds.isEmpty || !instances.isEmpty || globalMonitor != nil || localMonitor != nil else { return }
         NotificationCenter.default.removeObserver(self)
         NSWorkspace.shared.notificationCenter.removeObserver(self)
@@ -113,6 +181,7 @@ final class NotchController: NSObject {
     }
 
     @objc private func screenParametersChanged() {
+        for inst in instances.values { inst.cachedHitRects = nil }
         guard let gen = NotchCoordinatorMachine.scheduleRebuild(&coordinator) else { return }
         rebuildWork.schedule(after: NotchTiming.rebuildDebounce) { [weak self] in
             if let self = self, NotchCoordinatorMachine.isCurrentRebuild(self.coordinator, generation: gen) { self.reconcileScreens() }
@@ -130,6 +199,7 @@ final class NotchController: NSObject {
 
     private func syncScreenMetrics(_ inst: NotchInstance, _ ns: NotchScreen) {
         inst.screen = ns
+        inst.cachedHitRects = nil
         if inst.vm.closedNotchSize != ns.closedNotchSize { inst.vm.closedNotchSize = ns.closedNotchSize }
         if inst.vm.isSynthetic != ns.isSynthetic { inst.vm.isSynthetic = ns.isSynthetic }
         let maxH = expandedPanelFrame(for: ns).height
@@ -197,6 +267,7 @@ final class NotchController: NSObject {
         }
         inst.vm.onGeometryChanged = { [weak self, weak inst] in
             guard let self = self, let i = inst else { return }
+            i.cachedHitRects = nil
             self.syncCompactFrameIfNeeded(for: i)
             NotchCoordinatorMachine.invalidatePointerSample(&self.coordinator, displayId: i.displayId)
             self.applyPanelState()
@@ -288,14 +359,34 @@ final class NotchController: NSObject {
 
     private func state(for inst: NotchInstance) -> NotchState { coordinator.displays[inst.displayId] ?? NotchState() }
 
-    private func pointerSample(for inst: NotchInstance, mouse: NSPoint = NSEvent.mouseLocation) -> NotchPointerSample {
-        let f = inst.screen.screen.frame, onScreen = NSMouseInRect(mouse, f, false), band = max(inst.screen.closedNotchSize.height, 24)
+    private func hitRects(for inst: NotchInstance) -> NotchHitRects {
+        if let cached = inst.cachedHitRects { return cached }
+        let f = inst.screen.screen.frame
+        let band = max(inst.screen.closedNotchSize.height, 24)
+        let base = baseHoverRect(inst.screen, frame: f)
+        let wing = closedWingRect(inst, frame: f, base: base)
+        let built = NotchHitRects(
+            screenFrame: f,
+            hoverRect: hoverRect(inst, frame: f, base: base, wing: wing),
+            contentRect: contentRect(inst, frame: f, base: base),
+            revealEdgeRect: NSRect(x: f.minX, y: f.maxY - revealEdge, width: f.width, height: revealEdge),
+            revealBandRect: NSRect(x: f.minX, y: f.maxY - band, width: f.width, height: band),
+            closedWingRect: wing
+        )
+        inst.cachedHitRects = built
+        return built
+    }
+
+    private func pointerSample(for inst: NotchInstance, rects: NotchHitRects? = nil, mouse: NSPoint = NSEvent.mouseLocation) -> NotchPointerSample {
+        let r = rects ?? hitRects(for: inst)
+        guard NSMouseInRect(mouse, r.screenFrame, false) else { return .outside }
         return NotchPointerSample(
-            onScreen: onScreen, inHoverBand: onScreen && NSMouseInRect(mouse, hoverRect(inst), false),
-            inContentRect: onScreen && NSMouseInRect(mouse, contentRect(inst), false),
-            inRevealEdge: onScreen && NSMouseInRect(mouse, NSRect(x: f.minX, y: f.maxY - revealEdge, width: f.width, height: revealEdge), false),
-            inRevealBand: onScreen && NSMouseInRect(mouse, NSRect(x: f.minX, y: f.maxY - band, width: f.width, height: band), false),
-            inClickableWing: !state(for: inst).isOpen && inst.vm.activeWing != nil && onScreen && NSMouseInRect(mouse, closedWingRect(inst), false)
+            onScreen: true,
+            inHoverBand: NSMouseInRect(mouse, r.hoverRect, false),
+            inContentRect: NSMouseInRect(mouse, r.contentRect, false),
+            inRevealEdge: NSMouseInRect(mouse, r.revealEdgeRect, false),
+            inRevealBand: NSMouseInRect(mouse, r.revealBandRect, false),
+            inClickableWing: !state(for: inst).isOpen && inst.vm.activeWing != nil && NSMouseInRect(mouse, r.closedWingRect, false)
         )
     }
 
@@ -304,6 +395,7 @@ final class NotchController: NSObject {
         let wasOpen = cur.isOpen
         let effects = NotchMachine.reduce(&cur, event: event)
         coordinator.displays[inst.displayId] = cur
+        if wasOpen != cur.isOpen { inst.cachedHitRects = nil }
         guard !effects.isEmpty else { return }
 
         if cur.isOpen && (!wasOpen || inst.backingMode != .expanded) {
@@ -353,7 +445,28 @@ final class NotchController: NSObject {
 
     private func syncSessionMonitorActive() {
         let open = coordinator.anyOpen
+        syncPanelActivity(open: open)
         if let cb = onOpenStateChanged { cb(open) } else { store.setSessionMonitorActive(open) }
+    }
+
+    private func syncPanelActivity(open: Bool) {
+        if open {
+            if activePanelActivity == nil {
+                activePanelActivity = ProcessInfo.processInfo.beginActivity(
+                    options: [.userInitiatedAllowingIdleSystemSleep, .latencyCritical],
+                    reason: "AGYMonitor Notch panel active"
+                )
+            }
+        } else {
+            endPanelActivity()
+        }
+    }
+
+    private func endPanelActivity() {
+        if let token = activePanelActivity {
+            ProcessInfo.processInfo.endActivity(token)
+            activePanelActivity = nil
+        }
     }
 
     func reveal() { if let i = primaryInstance() { dispatch(i, event: .explicitReveal) } }
@@ -392,8 +505,31 @@ final class NotchController: NSObject {
         guard coordinator.isStarted else { return }
         let mouse = NSEvent.mouseLocation
         if type == .mouseMoved {
+            if coordinator.anyOpen {
+                MainActor.assumeIsolated { PointerWakeBus.shared.notifyPointerMoved() }
+            }
             for inst in instances.values {
-                let s = pointerSample(for: inst, mouse: mouse)
+                let r = hitRects(for: inst)
+                if let cur = coordinator.displays[inst.displayId] {
+                    if cur.phase == .open,
+                       !cur.isFullscreen,
+                       !cur.revealArmed,
+                       !cur.awaitingPointerEntry,
+                       inst.backingMode == .expanded,
+                       let prev = cur.lastPointerSample,
+                       prev.onScreen,
+                       prev.inContentRect,
+                       NSMouseInRect(mouse, r.screenFrame, false),
+                       NSMouseInRect(mouse, r.contentRect, false) {
+                        continue
+                    }
+                    if !cur.isOpen,
+                       cur.lastPointerSample == .outside,
+                       !NSMouseInRect(mouse, r.screenFrame, false) {
+                        continue
+                    }
+                }
+                let s = pointerSample(for: inst, rects: r, mouse: mouse)
                 dispatch(inst, event: .pointerMoved(s), pointer: s, mouse: mouse)
             }
         } else if coordinator.anyOpen && NSApp.modalWindow == nil {
@@ -404,15 +540,13 @@ final class NotchController: NSObject {
         }
     }
 
-    private func baseHoverRect(_ ns: NotchScreen) -> NSRect {
-        let f = ns.screen.frame, w = ns.closedNotchSize.width + 2 * hoverShoulder, h = ns.closedNotchSize.height
+    private func baseHoverRect(_ ns: NotchScreen, frame f: NSRect) -> NSRect {
+        let w = ns.closedNotchSize.width + 2 * hoverShoulder, h = ns.closedNotchSize.height
         return NSRect(x: f.midX - w / 2, y: f.maxY - h, width: w, height: h)
     }
 
-    private func hoverRect(_ inst: NotchInstance) -> NSRect {
-        let base = baseHoverRect(inst.screen)
+    private func hoverRect(_ inst: NotchInstance, frame f: NSRect, base: NSRect, wing pill: NSRect) -> NSRect {
         guard !state(for: inst).isOpen else { return base }
-        let pill = closedWingRect(inst), f = inst.screen.screen.frame
         if inst.vm.activeWing != nil {
             let minX = min(base.minX, pill.minX)
             return NSRect(x: minX, y: base.minY, width: max(40, f.midX + inst.screen.closedNotchSize.width / 2 + 8 - minX), height: base.height)
@@ -421,18 +555,17 @@ final class NotchController: NSObject {
         return NSRect(x: minX, y: base.minY, width: max(base.width, maxX - minX), height: base.height)
     }
 
-    private func closedWingRect(_ inst: NotchInstance) -> NSRect {
+    private func closedWingRect(_ inst: NotchInstance, frame f: NSRect, base: NSRect) -> NSRect {
         let m = inst.vm.geometry.contentSize(isOpen: false)
-        guard m.width > 1, m.height > 1 else { return baseHoverRect(inst.screen) }
-        let f = inst.screen.screen.frame, nw = max(8, inst.screen.closedNotchSize.width), ph = max(24, inst.screen.closedNotchSize.height)
+        guard m.width > 1, m.height > 1 else { return base }
+        let nw = max(8, inst.screen.closedNotchSize.width), ph = max(24, inst.screen.closedNotchSize.height)
         let lw = CGFloat(inst.vm.geometry.leftWingWidth), rw = CGFloat(inst.vm.geometry.rightWingWidth)
         return NSRect(x: f.midX - nw / 2 - lw, y: f.maxY - ph, width: lw + nw + rw, height: ph)
     }
 
-    private func contentRect(_ inst: NotchInstance) -> NSRect {
+    private func contentRect(_ inst: NotchInstance, frame f: NSRect, base: NSRect) -> NSRect {
         let sz = inst.vm.geometry.contentSize(isOpen: true)
-        guard sz.width > 1, sz.height > 1 else { return baseHoverRect(inst.screen) }
-        let f = inst.screen.screen.frame
+        guard sz.width > 1, sz.height > 1 else { return base }
         return NSRect(x: f.midX - CGFloat(sz.width) / 2, y: f.maxY - CGFloat(sz.height), width: CGFloat(sz.width), height: CGFloat(sz.height))
     }
 
@@ -483,6 +616,7 @@ final class NotchController: NSObject {
         for inst in instances.values where inst.vm.activeWing != wingState.activeWing || inst.vm.waitingToolName != toolName {
             inst.vm.activeWing = wingState.activeWing
             inst.vm.waitingToolName = toolName
+            inst.cachedHitRects = nil
             syncCompactFrameIfNeeded(for: inst)
             NotchCoordinatorMachine.invalidatePointerSample(&coordinator, displayId: inst.displayId)
             changed = true

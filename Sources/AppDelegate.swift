@@ -24,9 +24,12 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
     private let popoverHostMetrics = PopoverHostMetrics()
     private var panelState = MenuBarPanelState()
+    private var activePanelActivity: NSObjectProtocol?
     private var globalMouseMonitor: Any?
     private var panelDismissObservers: [NSObjectProtocol] = [], appObservers: [NSObjectProtocol] = []
     private var reduceMotion: Bool { NSWorkspace.shared.accessibilityDisplayShouldReduceMotion }
+
+    deinit { endMenuBarPanelActivity() }
 
     private struct PanelOpenContext {
         let hostDisplay: MenuBarDisplayDescriptor
@@ -288,9 +291,30 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         menuBarPanel?.alphaValue = 1
     }
 
+    private func syncMenuBarPanelActivity() {
+        if panelState.isVisibleOrOpening {
+            if activePanelActivity == nil {
+                activePanelActivity = ProcessInfo.processInfo.beginActivity(
+                    options: [.userInitiatedAllowingIdleSystemSleep, .latencyCritical],
+                    reason: "AGYMonitor MenuBar panel active"
+                )
+            }
+        } else if panelState.phase == .closed {
+            endMenuBarPanelActivity()
+        }
+    }
+
+    private func endMenuBarPanelActivity() {
+        if let token = activePanelActivity {
+            ProcessInfo.processInfo.endActivity(token)
+            activePanelActivity = nil
+        }
+    }
+
     private func dispatchPanel(_ event: MenuBarPanelEvent, openContext: PanelOpenContext? = nil) {
         let prevPhase = panelState.phase
         let effects = MenuBarPanelMachine.reduce(&panelState, event: event)
+        syncMenuBarPanelActivity()
         if panelState.isVisibleOrOpening { idleCacheTrimWork.cancelAndClear() }
         else if prevPhase != .closed && panelState.phase == .closed {
             if case .terminate = event { idleCacheTrimWork.cancelAndClear() }
@@ -489,6 +513,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         cancellables.forEach { $0.cancel() }
         cancellables.removeAll()
         dispatchPanel(.terminate)
+        endMenuBarPanelActivity()
         appObservers.forEach { NotificationCenter.default.removeObserver($0) }
         appObservers.removeAll()
         NSWorkspace.shared.notificationCenter.removeObserver(self)

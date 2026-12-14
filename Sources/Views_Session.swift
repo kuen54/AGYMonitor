@@ -31,6 +31,7 @@ struct SessionTabView: View {
     @Environment(\.craftHapticsEnabled) private var hapticsEnabled
 
     @State private var deck: SessionDeckState
+    @StateObject private var hoverBox = SessionHoverBox()
     @State private var hoveredFilter: SessionStatusFilter?
     @State private var hoveredMode: SessionDeckMode?
     @State private var monitorState = SessionMonitorState()
@@ -95,6 +96,14 @@ struct SessionTabView: View {
                 sessionStore.openBlackBox(preferredMissionId: preferred)
             }
         }
+        switch event {
+        case .setMode(.blackBox), .openBlackBox:
+            hoverBox.observable.endHover()
+        case .selectFilter(_, let visibleIds), .reconcileVisibleIds(let visibleIds):
+            hoverBox.observable.reconcile(visibleIds: Set(visibleIds))
+        default:
+            break
+        }
     }
 
     private func switchDeckMode(_ target: SessionDeckMode) {
@@ -131,10 +140,14 @@ struct SessionTabView: View {
             } else {
                 if visualMode == .instrument {
                     AgentTelemetryRadarView(
-                        sessions: allSessions, sessionStore: sessionStore, visibleSessionIds: Set(orderedVisibleSessionIds),
-                        selectedSessionId: deck.selectedSessionId, showSourceBadges: showSourceBadges,
-                        hoveredSessionId: Binding(get: { deck.hoveredSessionId }, set: { dispatchDeck(.setHoveredSession($0, visibleIds: orderedVisibleSessionIds)) })
+                        sessions: allSessions,
+                        sessionStore: sessionStore,
+                        visibleSessionIds: Set(orderedVisibleSessionIds),
+                        selectedSessionId: deck.selectedSessionId,
+                        showSourceBadges: showSourceBadges,
+                        hoverObservable: hoverBox.observable
                     )
+                    .equatable()
                     HairlineRule(showCrosshairs: true)
                 }
 
@@ -178,7 +191,10 @@ struct SessionTabView: View {
         .onChange(of: orderedVisibleSessionIds) { dispatchDeck(.reconcileVisibleIds($0)) }
         .onChange(of: deck.filter) { onFilterChange?($0) }
         .onChange(of: sessionStore.deckMode) { nextMode in
-            if nextMode == .blackBox { hoveredFilter = nil }
+            if nextMode == .blackBox {
+                hoveredFilter = nil
+                hoverBox.observable.endHover()
+            }
             if deck.mode != nextMode { _ = SessionDeckMachine.reduce(&deck, event: .setMode(nextMode)) }
         }
         .onChange(of: isActiveTab) { monitorState.isActiveTab = $0 }
@@ -187,7 +203,7 @@ struct SessionTabView: View {
             if !visible {
                 hoveredFilter = nil
                 hoveredMode = nil
-                dispatchDeck(.setHoveredSession(nil, visibleIds: orderedVisibleSessionIds))
+                hoverBox.observable.endHover()
             }
         }
         .onAppear {
@@ -203,6 +219,7 @@ struct SessionTabView: View {
                 keyMonitor = nil
             }
             monitorState.window = nil
+            hoverBox.observable.endHover()
         }
     }
 
@@ -319,9 +336,12 @@ struct SessionTabView: View {
         VStack(spacing: 0) {
             ForEach(Array(sessions.enumerated()), id: \.element.id) { idx, session in
                 SessionRow(
-                    session: session, sessionStore: sessionStore, rowIndex: idx + 1,
+                    session: session,
+                    sessionStore: sessionStore,
+                    rowIndex: idx + 1,
                     workspacePrefix: showWorkspace ? (sessionStore.labels[session.cwd] ?? SessionLogic.basename(session.cwd)) : nil,
-                    isSelected: deck.selectedSessionId == session.sessionId || deck.hoveredSessionId == session.sessionId,
+                    isKeyboardSelected: deck.selectedSessionId == session.sessionId,
+                    hoverObservable: hoverBox.observable,
                     showSourceBadge: showSourceBadges,
                     onOpenReplay: openSessionReplay
                 )
@@ -369,14 +389,17 @@ private struct SessionRow: View {
     @ObservedObject var sessionStore: SessionStore
     var rowIndex: Int? = nil
     var workspacePrefix: String? = nil
-    var isSelected: Bool = false
+    var isKeyboardSelected: Bool = false
+    let hoverObservable: SessionHoverObservable
     var showSourceBadge: Bool = false
     var onOpenReplay: ((String) -> Void)? = nil
 
     @Environment(\.localizer) private var loc
     @Environment(\.agyTheme) private var theme
+    @Environment(\.telemetryStaticRender) private var isStaticRender
     @State private var hovering = false
     @State private var hoveringReplay = false
+    @State private var isRadarHovered = false
 
     private var dotKind: SessionLogic.SessionDotKind {
         SessionLogic.dotKind(status: session.status, doneUnseen: sessionStore.doneUnseen.contains(session.sessionId))
@@ -407,6 +430,7 @@ private struct SessionRow: View {
     }
 
     var body: some View {
+        let isSelected = isKeyboardSelected || (!isStaticRender && isRadarHovered)
         let isWaiting = (dotKind == .waiting), active = hovering || isSelected
         let focusTint = isWaiting ? theme.signalAmber : (session.hasError ? theme.signalRed : theme.accent)
         let rawTitle = sessionStore.titles[session.sessionId], baseName = SessionLogic.basename(session.cwd)
@@ -489,6 +513,16 @@ private struct SessionRow: View {
         .background(active ? focusTint.opacity(theme.isDark ? 0.11 : 0.06) : Color.clear)
         .overlay(alignment: .leading) { if isSelected { Rectangle().fill(focusTint).frame(width: 1.5) } }
         .pointingCursor("session-row-\(session.sessionId)") { hovering = $0 }
+        .onAppear {
+            guard !isStaticRender else { return }
+            let next = (hoverObservable.hoveredSessionId == session.sessionId)
+            if isRadarHovered != next { isRadarHovered = next }
+        }
+        .onReceive(hoverObservable.$hoveredSessionId) { nextId in
+            guard !isStaticRender else { return }
+            let next = (nextId == session.sessionId)
+            if isRadarHovered != next { isRadarHovered = next }
+        }
         .onTapGesture { sessionStore.jump(session) }
         .contextMenu {
             Button(loc("contextMenuCopyCompact")) {

@@ -38,7 +38,7 @@ final class CraftEngine {
             switch effect {
             case .trigger(let kind):
                 let pat: NSHapticFeedbackManager.FeedbackPattern = kind == .alignment ? .alignment : (kind == .levelChange ? .levelChange : .generic)
-                NSHapticFeedbackManager.defaultPerformer.perform(pat, performanceTime: .now)
+                NSHapticFeedbackManager.defaultPerformer.perform(pat, performanceTime: .default)
             case .scheduleFollowUp(let gen, let pat, let delay):
                 pendingCadenceWork.schedule(after: delay) { [weak self] in
                     self?.pendingCadenceWork = nil

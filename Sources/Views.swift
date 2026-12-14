@@ -163,6 +163,7 @@ struct PopoverView: View {
     @State private var isReplayLoading: Bool
     @State private var latestContentHeights: [PanelHeightKey: CGFloat] = [:]
     @State private var reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+    @StateObject private var shortcutMonitor = PopoverKeyboardShortcutMonitor()
 
     private static let canonicalTabOrder: [DisplayTab] = [.cost, .tokens, .time, .session, .subscription]
 
@@ -245,7 +246,7 @@ struct PopoverView: View {
             HairlineRule(showCrosshairs: true)
             footer
         }
-        .overlay(keyboardShortcutsOverlay).frame(width: AGYTheme.panelWidth)
+        .frame(width: AGYTheme.panelWidth)
         .background(ZStack {
             isNotch ? Color.clear : theme.canvas
             ArchivalGrainOverlay()
@@ -293,6 +294,15 @@ struct PopoverView: View {
         .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification)) { _ in
             reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
         }
+        .onAppear {
+            shortcutMonitor.configure(store: store, onClose: onClose, active: !isStaticRender && store.isPanelVisible)
+        }
+        .onChange(of: store.isPanelVisible) { visible in
+            shortcutMonitor.configure(store: store, onClose: onClose, active: !isStaticRender && visible)
+        }
+        .onDisappear {
+            shortcutMonitor.uninstall()
+        }
         .environment(\.localizer, loc).environment(\.agyTheme, theme)
         .environment(\.telemetryPanelVisible, store.isPanelVisible).environment(\.telemetryReduceMotion, reduceMotion)
         .environment(\.craftHapticsEnabled, instrumentHapticsEnabled)
@@ -337,39 +347,42 @@ struct PopoverView: View {
 
     @ViewBuilder
     private func tabContent(for tab: DisplayTab, key: PanelHeightKey) -> some View {
-        switch tab {
-        case .time: TimeTabView(store: store)
-        default:
-            Group {
-                switch tab {
-                case .session:
-                    SessionTabView(
-                        sessionStore: store.sessionStore,
-                        visualMode: store.visualMode,
-                        isActiveTab: store.selectedTab == .session,
-                        showSourceBadges: store.dataSources.hasMultipleSources,
-                        onClose: onClose
-                    ) { f in
-                        guard activeLiveFilter != f else { return }
-                        activeLiveFilter = f
-                        if tabTransition.activeId == .session && sessionDeckMode == .live { applyPanelHeightSwitch(to: heightKey(sessionFilter: f)) }
+        Group {
+            switch tab {
+            case .time: TimeTabView(store: store)
+            default:
+                Group {
+                    switch tab {
+                    case .session:
+                        SessionTabView(
+                            sessionStore: store.sessionStore,
+                            visualMode: store.visualMode,
+                            isActiveTab: store.selectedTab == .session,
+                            showSourceBadges: store.dataSources.hasMultipleSources,
+                            onClose: onClose
+                        ) { f in
+                            guard activeLiveFilter != f else { return }
+                            activeLiveFilter = f
+                            if tabTransition.activeId == .session && sessionDeckMode == .live { applyPanelHeightSwitch(to: heightKey(sessionFilter: f)) }
+                        }
+                    case .subscription: SubscriptionView(store: store)
+                    case .cost, .tokens, .time:
+                        UsageOverviewSection(
+                            store: store,
+                            metricOverride: tab,
+                            gitOutcomes: store.workspaceGitOutcomes,
+                            drillDownPhase: store.costDrillDown.phase,
+                            onToggleDay: { store.toggleDayDrillDown(day: $0, daily: $1) },
+                            onToggleWorkspace: { store.toggleWorkspaceDrillDown($0) },
+                            onCollapseDrillDown: { store.collapseDrillDown() },
+                            onOpenReplay: { store.openDrillDownReplay(sessionId: $0) }
+                        )
                     }
-                case .subscription: SubscriptionView(store: store)
-                case .cost, .tokens, .time:
-                    UsageOverviewSection(
-                        store: store,
-                        metricOverride: tab,
-                        gitOutcomes: store.workspaceGitOutcomes,
-                        drillDownPhase: store.costDrillDown.phase,
-                        onToggleDay: { store.toggleDayDrillDown(day: $0, daily: $1) },
-                        onToggleWorkspace: { store.toggleWorkspaceDrillDown($0) },
-                        onCollapseDrillDown: { store.collapseDrillDown() },
-                        onOpenReplay: { store.openDrillDownReplay(sessionId: $0) }
-                    )
                 }
+                .background(GeometryReader { Color.clear.preference(key: ContentHeightsKey.self, value: [key: $0.size.height]) })
             }
-            .background(GeometryReader { Color.clear.preference(key: ContentHeightsKey.self, value: [key: $0.size.height]) })
         }
+        .environment(\.telemetryPanelVisible, store.isPanelVisible && store.selectedTab == tab)
     }
 
     private var header: some View {
@@ -459,32 +472,89 @@ struct PopoverView: View {
             monoText("· ⌘R · ⌘T · ⌘I · ⌘E", 8.5, weight: .medium, color: theme.inkMuted)
         }
     }
+}
 
-    private var keyboardShortcutsOverlay: some View {
-        Group {
-            Button("") { selectTab(0) }.keyboardShortcut("1", modifiers: .command)
-            Button("") { selectTab(1) }.keyboardShortcut("2", modifiers: .command)
-            Button("") { selectTab(2) }.keyboardShortcut("3", modifiers: .command)
-            Button("") { selectTab(3) }.keyboardShortcut("4", modifiers: .command)
-            Button("") { selectTab(4) }.keyboardShortcut("5", modifiers: .command)
-            Button("") { stepContext(-1) }.keyboardShortcut("[", modifiers: .command)
-            Button("") { stepContext(1) }.keyboardShortcut("]", modifiers: .command)
-            Button("") { store.refresh(force: true) }.keyboardShortcut("r", modifiers: .command)
-            Button("") { store.cycleThemePreset() }.keyboardShortcut("t", modifiers: .command)
-            Button("") { store.toggleVisualMode() }.keyboardShortcut("i", modifiers: .command)
-            Button("") {
-                onClose?()
-                SpecimenWindowController.shared.present(store: store)
-            }.keyboardShortcut("e", modifiers: .command)
-            Button("") {
-                if !store.dismissActiveDrillDownIfNeeded() { onClose?() }
-            }.keyboardShortcut(.escape, modifiers: [])
-        }
-        .frame(width: 0, height: 0).opacity(0).allowsHitTesting(false)
+// MARK: - Zero-Layer Local KeyDown Shortcut Monitor (Replaces 12 Hidden SwiftUI Buttons)
+
+private final class PopoverKeyboardShortcutMonitor: ObservableObject {
+    private static let canonicalTabOrder: [DisplayTab] = [.cost, .tokens, .time, .session, .subscription]
+    private static let significantModifiers: NSEvent.ModifierFlags = [.command, .option, .control, .shift]
+
+    private var monitor: Any?
+    private weak var store: UsageStore?
+    private var onClose: (() -> Void)?
+
+    deinit {
+        if let monitor { NSEvent.removeMonitor(monitor) }
     }
 
-    private func selectTab(_ idx: Int) { if idx < visibleTabs.count { store.selectedTab = visibleTabs[idx] } }
-    private func stepContext(_ offset: Int) {
+    func configure(store: UsageStore, onClose: (() -> Void)?, active: Bool) {
+        self.store = store
+        self.onClose = onClose
+        if active {
+            installIfNeeded()
+        } else {
+            uninstall()
+        }
+    }
+
+    func uninstall() {
+        if let monitor {
+            NSEvent.removeMonitor(monitor)
+            self.monitor = nil
+        }
+    }
+
+    private func installIfNeeded() {
+        guard monitor == nil else { return }
+        monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            guard let self else { return event }
+            let consumed = MainActor.assumeIsolated { self.handleKeyDown(event) }
+            return consumed ? nil : event
+        }
+    }
+
+    @MainActor
+    private func handleKeyDown(_ event: NSEvent) -> Bool {
+        guard let store, store.isPanelVisible else { return false }
+        guard NSApp.modalWindow == nil else { return false }
+        guard let window = event.window, window is FloatingOverlayPanel else { return false }
+        if let text = window.firstResponder as? NSText, text.isEditable { return false }
+
+        let mods = event.modifierFlags.intersection(Self.significantModifiers)
+
+        if mods.isEmpty && event.keyCode == 53 {
+            if !store.dismissActiveDrillDownIfNeeded() { onClose?() }
+            return true
+        }
+
+        guard mods == .command, let key = event.charactersIgnoringModifiers?.lowercased() else { return false }
+        switch key {
+        case "1": selectTab(0, store: store)
+        case "2": selectTab(1, store: store)
+        case "3": selectTab(2, store: store)
+        case "4": selectTab(3, store: store)
+        case "5": selectTab(4, store: store)
+        case "[": stepContext(-1, store: store)
+        case "]": stepContext(1, store: store)
+        case "r": store.refresh(force: true)
+        case "t": store.cycleThemePreset()
+        case "i": store.toggleVisualMode()
+        case "e":
+            onClose?()
+            SpecimenWindowController.shared.present(store: store)
+        default:
+            return false
+        }
+        return true
+    }
+
+    private func selectTab(_ idx: Int, store: UsageStore) {
+        let tabs: [DisplayTab] = store.hasPlanTabSurface ? Self.canonicalTabOrder : [.cost, .tokens, .time, .session]
+        if idx < tabs.count { store.selectedTab = tabs[idx] }
+    }
+
+    private func stepContext(_ offset: Int, store: UsageStore) {
         if store.selectedTab == .time && store.timeRange == .year { store.navigateTimeYear(offset: offset) }
         else if [.cost, .tokens, .time].contains(store.selectedTab) { store.navigateMonth(offset: offset) }
     }

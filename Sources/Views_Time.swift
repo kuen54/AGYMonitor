@@ -1,5 +1,6 @@
 import SwiftUI
 import AppKit
+import QuartzCore
 
 // Time tab + oscilloscope Week / Month / Year single-plane precision charts.
 
@@ -59,8 +60,8 @@ struct TimeTabView: View {
             } else { timeStateView }
         case .month:
             if let data = timeData {
-                if store.visualMode == .instrument { MonthElevationInstrumentChart(timeData: data, year: store.viewingYear, month: store.viewingMonth) }
-                else { MonthTimeChart(timeData: data, year: store.viewingYear, month: store.viewingMonth) }
+                if store.visualMode == .instrument { MonthElevationInstrumentChart(timeData: data, year: store.viewingYear, month: store.viewingMonth).equatable() }
+                else { MonthTimeChart(timeData: data, year: store.viewingYear, month: store.viewingMonth).equatable() }
             } else { timeStateView }
         case .year:
             if store.visualMode == .instrument { TopographicYearContourChart(store: store) } else { YearHeatmap(store: store) }
@@ -193,58 +194,221 @@ struct TimeKpiStrip: View {
     }
 }
 
-// MARK: - Classic Week & Month Oscilloscope Charts
+// MARK: - Classic Hover Isolation Models & Dedicated Row Artwork Cache
+
+@MainActor private let classicTimeRowArtworkCache = TelemetryArtworkCache(maxEntries: 20, observeMemoryPressure: true)
+
+@MainActor
+private final class TimeIntervalHoverModel<Scope: Equatable & Sendable>: ObservableObject {
+    @Published private(set) var inspection: ChartInspectionState<Scope, HoveredTimeInterval>
+
+    init(initialScope: Scope) {
+        self.inspection = ChartInspectionState(scope: initialScope)
+    }
+
+    @inline(__always)
+    func hovered(for scope: Scope) -> HoveredTimeInterval? {
+        inspection.scope == scope ? inspection.target : nil
+    }
+
+    func syncScope(_ scope: Scope) {
+        guard inspection.scope != scope else { return }
+        var next = inspection
+        next.syncScope(scope)
+        inspection = next
+    }
+
+    func setHovered(_ target: HoveredTimeInterval, scope: Scope) {
+        if inspection.scope == scope && inspection.target == target { return }
+        var next = inspection
+        next.syncScope(scope)
+        next.setTarget(target)
+        inspection = next
+    }
+
+    func clearIfDayMatches(_ predicate: (String) -> Bool, scope: Scope) {
+        guard inspection.scope == scope, let cur = inspection.target, predicate(cur.dayKey) else { return }
+        var next = inspection
+        next.reset()
+        inspection = next
+    }
+
+    func reset() {
+        guard inspection.target != nil else { return }
+        var next = inspection
+        next.reset()
+        inspection = next
+    }
+}
+
+/// Inert lifetime box owned via `@StateObject` so Classic Week/Month hover sweeps never re-evaluate outer KPIs or static rows.
+@MainActor
+private final class TimeIntervalHoverBox<Scope: Equatable & Sendable>: ObservableObject {
+    let model: TimeIntervalHoverModel<Scope>
+    init(initialScope: Scope) {
+        self.model = TimeIntervalHoverModel(initialScope: initialScope)
+    }
+}
+
+// MARK: - Classic Week Oscilloscope Chart
+
+private struct WeekTimeRowData: Equatable {
+    let index: Int
+    let dayKey: String
+    let inMonth: Bool
+    let isToday: Bool
+    let hasDay: Bool
+    let totalSeconds: Int
+    let intervals: [ActiveInterval]
+    let nowMin: Int
+    let nowFrac: CGFloat
+    let digest: Int
+}
+
+private struct WeekTimeChartData: Equatable {
+    let dayKeys: [String]
+    let rows: [WeekTimeRowData]
+    let weekTotal: Int
+    let avgTotal: Int
+    let longestSec: Int
+    let weekRangeLabel: String
+    let canDecrement: Bool
+    let canIncrement: Bool
+
+    static func build(
+        viewingYear: Int,
+        viewingMonth: Int,
+        resolvedWeekMonday: Date?,
+        timeData: TimeData
+    ) -> WeekTimeChartData {
+        let monthPrefix = String(format: "%04d-%02d-", viewingYear, viewingMonth)
+        let weeks = TimeLogic.weeksOfMonth(year: viewingYear, month: viewingMonth)
+        let idx = resolvedWeekMonday.flatMap { TimeLogic.weekIndex(of: $0, in: weeks) }
+        let dayKeys = resolvedWeekMonday.map(TimeLogic.weekDayKeys) ?? []
+        let now = Date()
+        let todayKey = AppDate.dayKey(now)
+        let rendered = TimeLogic.renderedDayKeys(dayKeys, monthPrefix: monthPrefix, days: timeData.days)
+        let weekTotal = TimeLogic.totalSeconds(in: timeData.days, dayKeys: rendered)
+        let avgTotal = weekTotal / TimeLogic.avgDivisor(dayKeys: dayKeys, todayKey: todayKey, renderedCount: rendered.count)
+        let longestSec = TimeLogic.longestIntervalSeconds(in: timeData.days, dayKeys: rendered)
+        let c = AppDate.gregorian.dateComponents([.hour, .minute], from: now)
+        let nowMin = min(max((c.hour ?? 0) * 60 + (c.minute ?? 0), 0), 1440)
+        let nowFrac = CGFloat(nowMin * 60) / 86400.0
+
+        let rows: [WeekTimeRowData] = dayKeys.enumerated().map { offset, key in
+            let inMonth = key.hasPrefix(monthPrefix)
+            let day = timeData.days[key]
+            let isToday = (key == todayKey)
+            let intervals = day?.intervals ?? []
+            var acc: UInt64 = 14695981039346656037
+            fnvMix(&acc, inMonth ? 1 : 0)
+            fnvMix(&acc, isToday ? nowMin : -1)
+            fnvMix(&acc, intervals.count)
+            for iv in intervals {
+                fnvMix(&acc, iv.startSec)
+                fnvMix(&acc, iv.endSec)
+                if let m = iv.model { fnvMix(&acc, m) }
+            }
+            return WeekTimeRowData(
+                index: offset,
+                dayKey: key,
+                inMonth: inMonth,
+                isToday: isToday,
+                hasDay: day != nil,
+                totalSeconds: day?.totalSeconds ?? 0,
+                intervals: intervals,
+                nowMin: isToday ? nowMin : -1,
+                nowFrac: nowFrac,
+                digest: Int(truncatingIfNeeded: acc)
+            )
+        }
+        return WeekTimeChartData(
+            dayKeys: dayKeys,
+            rows: rows,
+            weekTotal: weekTotal,
+            avgTotal: avgTotal,
+            longestSec: longestSec,
+            weekRangeLabel: "\(shortMonthDay(dayKeys.first ?? "")) – \(shortMonthDay(dayKeys.last ?? ""))",
+            canDecrement: (idx ?? 0) > 0,
+            canIncrement: idx.map { $0 < weeks.count - 1 } ?? false
+        )
+    }
+}
 
 struct WeekTimeChart: View {
     @ObservedObject var store: UsageStore
     let timeData: TimeData
+
+    @StateObject private var hoverBox = TimeIntervalHoverBox<[String]>(initialScope: [])
+
+    var body: some View {
+        let data = WeekTimeChartData.build(
+            viewingYear: store.viewingYear,
+            viewingMonth: store.viewingMonth,
+            resolvedWeekMonday: store.resolvedWeekMonday,
+            timeData: timeData
+        )
+        WeekTimeChartPlate(
+            data: data,
+            hoverBox: hoverBox,
+            onDecrement: { store.navigateTimeWeek(offset: -1) },
+            onIncrement: { store.navigateTimeWeek(offset: 1) }
+        )
+        .equatable()
+    }
+}
+
+private struct WeekTimeChartPlate: View, Equatable {
+    let data: WeekTimeChartData
+    let hoverBox: TimeIntervalHoverBox<[String]>
+    let onDecrement: () -> Void
+    let onIncrement: () -> Void
+
     @Environment(\.localizer) private var loc
     @Environment(\.agyTheme) private var theme
     @Environment(\.telemetryPanelVisible) private var isPanelVisible
-    @State private var inspection = ChartInspectionState<[String], HoveredTimeInterval>(scope: [])
 
-    private let gridHours = [0, 6, 12, 18, 24]
-    private var monthPrefix: String { String(format: "%04d-%02d-", store.viewingYear, store.viewingMonth) }
-    private var dayKeys: [String] { store.resolvedWeekMonday.map(TimeLogic.weekDayKeys) ?? [] }
-    private var hovered: HoveredTimeInterval? { inspection.scope == dayKeys ? inspection.target : nil }
+    fileprivate static let gridHours = [0, 6, 12, 18, 24]
+
+    static func == (lhs: WeekTimeChartPlate, rhs: WeekTimeChartPlate) -> Bool {
+        lhs.data == rhs.data && lhs.hoverBox === rhs.hoverBox
+    }
 
     var body: some View {
-        let weeks = TimeLogic.weeksOfMonth(year: store.viewingYear, month: store.viewingMonth)
-        let idx = store.resolvedWeekMonday.flatMap { TimeLogic.weekIndex(of: $0, in: weeks) }
-        let todayKey = AppDate.dayKey(Date()), rendered = TimeLogic.renderedDayKeys(dayKeys, monthPrefix: monthPrefix, days: timeData.days)
-        let weekTotal = TimeLogic.totalSeconds(in: timeData.days, dayKeys: rendered), symbols = mondayFirstWeekdaySymbols(loc)
-        let c = AppDate.gregorian.dateComponents([.hour, .minute], from: Date())
-        let nowFrac = CGFloat(min(max((c.hour ?? 0) * 3600 + (c.minute ?? 0) * 60, 0), 86400)) / 86400.0
+        let symbols = mondayFirstWeekdaySymbols(loc)
 
         VStack(alignment: .leading, spacing: 0) {
             TimeKpiStrip(items: [
-                (loc("timeWeekTotal"), TimeLogic.formatDurationShort(weekTotal)),
-                (loc("timeDailyAvg"), TimeLogic.formatDurationShort(weekTotal / TimeLogic.avgDivisor(dayKeys: dayKeys, todayKey: todayKey, renderedCount: rendered.count))),
-                (loc("timeLongest"), TimeLogic.formatDurationShort(TimeLogic.longestIntervalSeconds(in: timeData.days, dayKeys: rendered))),
+                (loc("timeWeekTotal"), TimeLogic.formatDurationShort(data.weekTotal)),
+                (loc("timeDailyAvg"), TimeLogic.formatDurationShort(data.avgTotal)),
+                (loc("timeLongest"), TimeLogic.formatDurationShort(data.longestSec)),
             ])
             VStack(alignment: .leading, spacing: 7) {
                 HStack {
-                    TelemetryStepper(label: "\(shortMonthDay(dayKeys.first ?? "")) – \(shortMonthDay(dayKeys.last ?? ""))",
-                                     canDecrement: (idx ?? 0) > 0, canIncrement: idx.map { $0 < weeks.count - 1 } ?? false,
-                                     onDecrement: { store.navigateTimeWeek(offset: -1) }, onIncrement: { store.navigateTimeWeek(offset: 1) })
+                    TelemetryStepper(
+                        label: data.weekRangeLabel,
+                        canDecrement: data.canDecrement,
+                        canIncrement: data.canIncrement,
+                        onDecrement: onDecrement,
+                        onIncrement: onIncrement
+                    )
                     Spacer()
-                    HStack(spacing: 5) {
-                        if let h = hovered {
-                            Rectangle().fill(theme.modelColor(h.interval.model)).frame(width: 5, height: 5)
-                            monoText(shortMonthDay(h.dayKey), 9.5, color: theme.inkSecondary)
-                            monoText("\(TimeLogic.formatClock(h.interval.startSec))–\(TimeLogic.formatClock(h.interval.endSec))", 9.5, weight: .bold, color: theme.inkPrimary)
-                            monoText(TimeLogic.formatDurationShort(h.interval.durationSeconds).uppercased(), 9.5, color: theme.accent)
-                        }
-                    }
-                    .frame(height: 14)
+                    WeekTimeHoverReadout(scope: data.dayKeys, hoverModel: hoverBox.model)
                 }
                 VStack(spacing: 2) {
-                    ForEach(Array(dayKeys.enumerated()), id: \.element) { weekRow(index: $0.offset, dayKey: $0.element, todayKey: todayKey, nowFrac: nowFrac, symbols: symbols) }
+                    ForEach(data.rows, id: \.dayKey) { row in
+                        WeekTimeRowView(
+                            row: row,
+                            scope: data.dayKeys,
+                            symbol: symbols.indices.contains(row.index) ? symbols[row.index].uppercased() : "",
+                            hoverBox: hoverBox
+                        )
+                    }
                 }
                 .background(DotGraticuleBackground(spacing: 12))
                 alignedChartAxis { w in
                     ZStack(alignment: .leading) {
-                        ForEach(gridHours, id: \.self) { h in
+                        ForEach(Self.gridHours, id: \.self) { h in
                             monoText(String(format: "%02d", h), 8, color: theme.inkMuted).position(x: min(max(w * CGFloat(h) / 24.0, 6), w - 8), y: 5)
                         }
                     }
@@ -252,165 +416,567 @@ struct WeekTimeChart: View {
             }
             .padding(.horizontal, 12).padding(.vertical, 9)
         }
-        .syncInspection($inspection, scope: dayKeys, panelVisible: isPanelVisible)
-    }
-
-    private func weekRow(index: Int, dayKey: String, todayKey: String, nowFrac: CGFloat, symbols: [String]) -> some View {
-        let inMonth = dayKey.hasPrefix(monthPrefix), day = timeData.days[dayKey]
-        let total = day?.totalSeconds ?? 0, isToday = (dayKey == todayKey), intervals = day?.intervals ?? []
-
-        return HStack(spacing: 6) {
-            monoText((symbols.indices.contains(index) ? symbols[index] : "").uppercased(), 8.5,
-                     weight: isToday ? .bold : .medium, color: isToday ? theme.accent : theme.inkSecondary).frame(width: 32, alignment: .leading)
-            GeometryReader { geo in
-                Canvas { ctx, sz in
-                    if !inMonth { ctx.fillRect(CGRect(x: 1, y: 1, width: max(0, sz.width - 2), height: sz.height - 2), color: theme.hairline.opacity(0.4)) }
-                    var grid = Path()
-                    for h in gridHours {
-                        let gx = min(sz.width - 1, sz.width * CGFloat(h) / 24.0)
-                        grid.addSegment(CGPoint(x: gx, y: 0), CGPoint(x: gx, y: sz.height))
-                    }
-                    grid.addSegment(CGPoint(x: 0, y: sz.height * 0.5), CGPoint(x: sz.width, y: sz.height * 0.5))
-                    ctx.stroke(grid, with: .color(theme.hairline), lineWidth: 1)
-                    if isToday { ctx.fillRect(CGRect(x: min(sz.width - 1.2, sz.width * nowFrac), y: 0, width: 1.2, height: sz.height), color: theme.accent) }
-                    let midY = sz.height * 0.5
-                    for iv in intervals {
-                        let bw = max(3, sz.width * CGFloat(max(iv.durationSeconds, 120)) / 86400.0)
-                        let x = min(max(0, sz.width * CGFloat(iv.startSec) / 86400.0), max(0, sz.width - bw))
-                        let col = theme.modelColor(iv.model), isH = (hovered == HoveredTimeInterval(dayKey: dayKey, interval: iv))
-                        let capH: CGFloat = isH ? 10 : 8, barH: CGFloat = isH ? 5.5 : 4
-                        ctx.fillRect(CGRect(x: x, y: midY - capH * 0.5, width: 1, height: capH), color: col)
-                        ctx.fillRect(CGRect(x: x + 1, y: midY - barH * 0.5, width: max(1, bw - 2), height: barH), color: col.opacity(isH ? 1.0 : 0.92))
-                        ctx.fillRect(CGRect(x: x + bw - 1, y: midY - capH * 0.5, width: 1, height: capH), color: col)
-                    }
-                }
-                .contentShape(Rectangle())
-                .onContinuousHover(coordinateSpace: .local) { phase in
-                    if case .active(let pt) = phase {
-                        inspection.syncScope(dayKeys)
-                        if let hit = hitTestTimeInterval(x: pt.x, innerX0: 0, innerW: geo.size.width, minBarW: 3, tolerance: 3, intervals: intervals) {
-                            inspection.setTarget(HoveredTimeInterval(dayKey: dayKey, interval: hit))
-                        } else if hovered?.dayKey == dayKey { inspection.reset() }
-                    } else if hovered?.dayKey == dayKey { inspection.reset() }
-                }
-            }
-            .frame(height: 21)
-            monoText(inMonth || day != nil ? TimeLogic.formatDurationShort(total).uppercased() : "", 9,
-                     weight: total > 0 ? .semibold : .regular, color: total > 0 ? theme.inkPrimary : theme.inkMuted).frame(width: 44, alignment: .trailing)
-        }
-        .padding(.vertical, 1).background(isToday ? theme.accentSoft : Color.clear)
+        .onAppear { hoverBox.model.syncScope(data.dayKeys) }
+        .onChange(of: data.dayKeys) { hoverBox.model.syncScope($0) }
+        .onChange(of: isPanelVisible) { if !$0 { hoverBox.model.reset() } }
+        .onDisappear { hoverBox.model.reset() }
     }
 }
 
-struct MonthTimeChart: View {
+private struct WeekTimeHoverReadout: View {
+    let scope: [String]
+    @ObservedObject var hoverModel: TimeIntervalHoverModel<[String]>
+
+    @Environment(\.agyTheme) private var theme
+    @Environment(\.telemetryStaticRender) private var isStaticRender
+
+    var body: some View {
+        let hovered = isStaticRender ? nil : hoverModel.hovered(for: scope)
+        HStack(spacing: 5) {
+            if let h = hovered {
+                Rectangle().fill(theme.modelColor(h.interval.model)).frame(width: 5, height: 5)
+                monoText(shortMonthDay(h.dayKey), 9.5, color: theme.inkSecondary).lineLimit(1)
+                monoText("\(TimeLogic.formatClock(h.interval.startSec))–\(TimeLogic.formatClock(h.interval.endSec))", 9.5, weight: .bold, color: theme.inkPrimary, tabular: true).lineLimit(1)
+                monoText(TimeLogic.formatDurationShort(h.interval.durationSeconds).uppercased(), 9.5, color: theme.accent, tabular: true).lineLimit(1)
+            }
+        }
+        .frame(height: 12)
+    }
+}
+
+private struct WeekTimeRowView: View {
+    let row: WeekTimeRowData
+    let scope: [String]
+    let symbol: String
+    let hoverBox: TimeIntervalHoverBox<[String]>
+
+    @Environment(\.agyTheme) private var theme
+
+    var body: some View {
+        let currentTheme = theme
+        let artKey = TelemetryArtKey(
+            "classicWeekRowCG",
+            ints: [row.inMonth ? 1 : 0, row.nowMin, row.digest],
+            strings: [row.dayKey],
+            theme: currentTheme.cacheKey
+        )
+
+        HStack(spacing: 6) {
+            monoText(symbol, 8.5, weight: row.isToday ? .bold : .medium, color: row.isToday ? theme.accent : theme.inkSecondary)
+                .frame(width: 32, alignment: .leading)
+            GeometryReader { geo in
+                ZStack {
+                    CachedCGTelemetryArtwork(
+                        key: artKey,
+                        width: geo.size.width,
+                        height: geo.size.height,
+                        cache: classicTimeRowArtworkCache
+                    ) { ctx, sz in
+                        Self.drawCGStaticRow(in: ctx, size: sz, row: row, theme: currentTheme)
+                    }
+                    .allowsHitTesting(false)
+
+                    WeekTimeRowInteractiveLayer(
+                        row: row,
+                        scope: scope,
+                        rowWidth: geo.size.width,
+                        hoverModel: hoverBox.model
+                    )
+                }
+            }
+            .frame(height: 21)
+            monoText(row.inMonth || row.hasDay ? TimeLogic.formatDurationShort(row.totalSeconds).uppercased() : "", 9,
+                     weight: row.totalSeconds > 0 ? .semibold : .regular, color: row.totalSeconds > 0 ? theme.inkPrimary : theme.inkMuted)
+                .frame(width: 44, alignment: .trailing)
+        }
+        .padding(.vertical, 1).background(row.isToday ? theme.accentSoft : Color.clear)
+    }
+
+    private static func drawCGStaticRow(in ctx: CGContext, size sz: CGSize, row: WeekTimeRowData, theme: AGYTheme) {
+        let isDark = theme.isDark
+        if !row.inMonth {
+            ctx.setFillColor(resolveCGColor(theme.hairline.opacity(0.4), isDark: isDark))
+            ctx.fill(CGRect(x: 1, y: 1, width: max(0, sz.width - 2), height: sz.height - 2))
+        }
+        let grid = CGMutablePath()
+        for h in WeekTimeChartPlate.gridHours {
+            let gx = min(sz.width - 1, sz.width * CGFloat(h) / 24.0)
+            grid.move(to: CGPoint(x: gx, y: 0))
+            grid.addLine(to: CGPoint(x: gx, y: sz.height))
+        }
+        let midY = sz.height * 0.5
+        grid.move(to: CGPoint(x: 0, y: midY))
+        grid.addLine(to: CGPoint(x: sz.width, y: midY))
+        ctx.setStrokeColor(resolveCGColor(theme.hairline, isDark: isDark))
+        ctx.setLineWidth(1)
+        ctx.addPath(grid)
+        ctx.strokePath()
+
+        if row.isToday {
+            ctx.setFillColor(resolveCGColor(theme.accent, isDark: isDark))
+            ctx.fill(CGRect(x: min(sz.width - 1.2, sz.width * row.nowFrac), y: 0, width: 1.2, height: sz.height))
+        }
+
+        for iv in row.intervals {
+            let bw = max(3, sz.width * CGFloat(max(iv.durationSeconds, 120)) / 86400.0)
+            let x = min(max(0, sz.width * CGFloat(iv.startSec) / 86400.0), max(0, sz.width - bw))
+            let col = theme.modelColor(iv.model)
+            let capH: CGFloat = 8, barH: CGFloat = 4
+            let capCG = resolveCGColor(col, isDark: isDark)
+            ctx.setFillColor(capCG)
+            ctx.fill([
+                CGRect(x: x, y: midY - capH * 0.5, width: 1, height: capH),
+                CGRect(x: x + bw - 1, y: midY - capH * 0.5, width: 1, height: capH),
+            ])
+            ctx.setFillColor(resolveCGColor(col.opacity(0.92), isDark: isDark))
+            ctx.fill(CGRect(x: x + 1, y: midY - barH * 0.5, width: max(1, bw - 2), height: barH))
+        }
+    }
+}
+
+private struct WeekTimeRowInteractiveLayer: View {
+    let row: WeekTimeRowData
+    let scope: [String]
+    let rowWidth: CGFloat
+    @ObservedObject var hoverModel: TimeIntervalHoverModel<[String]>
+
+    @Environment(\.agyTheme) private var theme
+    @Environment(\.telemetryStaticRender) private var isStaticRender
+
+    var body: some View {
+        let hovered = isStaticRender ? nil : hoverModel.hovered(for: scope)
+        let activeInterval: ActiveInterval? = (hovered?.dayKey == row.dayKey) ? hovered?.interval : nil
+
+        ZStack {
+            Canvas { ctx, sz in
+                guard let iv = activeInterval else { return }
+                let midY = sz.height * 0.5
+                let bw = max(3, sz.width * CGFloat(max(iv.durationSeconds, 120)) / 86400.0)
+                let x = min(max(0, sz.width * CGFloat(iv.startSec) / 86400.0), max(0, sz.width - bw))
+                let col = theme.modelColor(iv.model)
+                let capH: CGFloat = 10, barH: CGFloat = 5.5
+                ctx.fillRect(CGRect(x: x, y: midY - capH * 0.5, width: 1, height: capH), color: col)
+                ctx.fillRect(CGRect(x: x + 1, y: midY - barH * 0.5, width: max(1, bw - 2), height: barH), color: col)
+                ctx.fillRect(CGRect(x: x + bw - 1, y: midY - capH * 0.5, width: 1, height: capH), color: col)
+            }
+            .allowsHitTesting(false)
+
+            Color.clear.contentShape(Rectangle())
+                .onContinuousHover(coordinateSpace: .local) { phase in
+                    if case .active(let pt) = phase {
+                        if let hit = hitTestTimeInterval(x: pt.x, innerX0: 0, innerW: rowWidth, minBarW: 3, tolerance: 3, intervals: row.intervals) {
+                            hoverModel.setHovered(HoveredTimeInterval(dayKey: row.dayKey, interval: hit), scope: scope)
+                        } else {
+                            hoverModel.clearIfDayMatches({ $0 == row.dayKey }, scope: scope)
+                        }
+                    } else {
+                        hoverModel.clearIfDayMatches({ $0 == row.dayKey }, scope: scope)
+                    }
+                }
+        }
+    }
+}
+
+// MARK: - Classic Month Oscilloscope Chart
+
+private struct MonthDayCellData: Equatable {
+    let dayKey: String
+    let inMonth: Bool
+    let isToday: Bool
+    let dayNumberText: String?
+    let intervals: [ActiveInterval]
+}
+
+private struct MonthWeekRowData: Equatable {
+    let weekIndex: Int
+    let dayKeys: [String]
+    let dayKeySet: Set<String>
+    let firstDayLabel: String
+    let weekTotal: Int
+    let cells: [MonthDayCellData]
+    let digest: Int
+}
+
+struct MonthTimeChart: View, Equatable {
     let timeData: TimeData, year: Int, month: Int
+    private let todayKey: String
+
+    init(timeData: TimeData, year: Int, month: Int) {
+        self.timeData = timeData
+        self.year = year
+        self.month = month
+        self.todayKey = AppDate.dayKey(Date())
+    }
+
+    static func == (lhs: MonthTimeChart, rhs: MonthTimeChart) -> Bool {
+        lhs.year == rhs.year && lhs.month == rhs.month && lhs.todayKey == rhs.todayKey && lhs.timeData == rhs.timeData
+    }
+
+    var body: some View {
+        MonthTimePlateContent(timeData: timeData, year: year, month: month, todayKey: todayKey)
+    }
+}
+
+private struct MonthTimePlateContent: View {
+    let timeData: TimeData, year: Int, month: Int
+
     @Environment(\.localizer) private var loc
     @Environment(\.agyTheme) private var theme
     @Environment(\.telemetryPanelVisible) private var isPanelVisible
-    @State private var inspection = ChartInspectionState<String, HoveredTimeInterval>(scope: "")
+    @StateObject private var hoverBox = TimeIntervalHoverBox<String>(initialScope: "")
 
-    private var monthPrefix: String { String(format: "%04d-%02d-", year, month) }
-    private var hovered: HoveredTimeInterval? { inspection.scope == monthPrefix ? inspection.target : nil }
+    private let monthPrefix: String
+    private let monthTotal: Int
+    private let avgSec: Int
+    private let longestSec: Int
+    private let weekRows: [MonthWeekRowData]
+
+    init(timeData: TimeData, year: Int, month: Int, todayKey: String) {
+        self.timeData = timeData
+        self.year = year
+        self.month = month
+        let prefix = String(format: "%04d-%02d-", year, month)
+        self.monthPrefix = prefix
+        let cal = AppDate.gregorian
+
+        let monthKeys = timeData.days.keys.filter { $0.hasPrefix(prefix) }
+        let total = TimeLogic.totalSeconds(in: timeData.days, dayKeys: monthKeys)
+        let activeDays = monthKeys.filter { (timeData.days[$0]?.totalSeconds ?? 0) > 0 }.count
+        self.monthTotal = total
+        self.avgSec = activeDays > 0 ? total / activeDays : 0
+        self.longestSec = TimeLogic.longestIntervalSeconds(in: timeData.days, dayKeys: monthKeys)
+
+        let rawWeeks = TimeLogic.weeksOfMonth(year: year, month: month).map(TimeLogic.weekDayKeys)
+        self.weekRows = rawWeeks.enumerated().map { wIdx, keys in
+            let wTotal = TimeLogic.totalSeconds(in: timeData.days, dayKeys: keys.filter { $0.hasPrefix(prefix) })
+            var acc: UInt64 = 14695981039346656037
+            let cells: [MonthDayCellData] = keys.map { key in
+                let inM = key.hasPrefix(prefix)
+                let isT = (key == todayKey)
+                let dayNumText: String? = inM ? TimeLogic.date(fromDayKey: key).map { String(format: "%02d", cal.component(.day, from: $0)) } : nil
+                let ivs = inM ? (timeData.days[key]?.intervals ?? []) : []
+                fnvMix(&acc, key)
+                fnvMix(&acc, inM ? 1 : 0)
+                fnvMix(&acc, isT ? 1 : 0)
+                fnvMix(&acc, ivs.count)
+                for iv in ivs {
+                    fnvMix(&acc, iv.startSec)
+                    fnvMix(&acc, iv.endSec)
+                    if let m = iv.model { fnvMix(&acc, m) }
+                }
+                return MonthDayCellData(dayKey: key, inMonth: inM, isToday: isT, dayNumberText: dayNumText, intervals: ivs)
+            }
+            return MonthWeekRowData(
+                weekIndex: wIdx,
+                dayKeys: keys,
+                dayKeySet: Set(keys),
+                firstDayLabel: shortMonthDay(keys.first ?? ""),
+                weekTotal: wTotal,
+                cells: cells,
+                digest: Int(truncatingIfNeeded: acc)
+            )
+        }
+    }
 
     var body: some View {
-        let weeks = TimeLogic.weeksOfMonth(year: year, month: month).map(TimeLogic.weekDayKeys)
-        let monthKeys = timeData.days.keys.filter { $0.hasPrefix(monthPrefix) }, monthTotal = TimeLogic.totalSeconds(in: timeData.days, dayKeys: monthKeys)
-        let activeDays = monthKeys.filter { (timeData.days[$0]?.totalSeconds ?? 0) > 0 }.count
-        let symbols = mondayFirstWeekdaySymbols(loc), todayKey = AppDate.dayKey(Date())
+        let symbols = mondayFirstWeekdaySymbols(loc)
 
         VStack(alignment: .leading, spacing: 0) {
             TimeKpiStrip(items: [
                 (loc("timeMonthTotal"), TimeLogic.formatDurationShort(monthTotal)),
-                (loc("timeDailyAvg"), TimeLogic.formatDurationShort(activeDays > 0 ? monthTotal / activeDays : 0)),
-                (loc("timeLongest"), TimeLogic.formatDurationShort(TimeLogic.longestIntervalSeconds(in: timeData.days, dayKeys: monthKeys))),
+                (loc("timeDailyAvg"), TimeLogic.formatDurationShort(avgSec)),
+                (loc("timeLongest"), TimeLogic.formatDurationShort(longestSec)),
             ])
             VStack(alignment: .leading, spacing: 6) {
-                HStack {
-                    if let h = hovered {
-                        Rectangle().fill(theme.modelColor(h.interval.model)).frame(width: 5, height: 5)
-                        monoText("\(shortMonthDay(h.dayKey)) · \(TimeLogic.formatClock(h.interval.startSec))–\(TimeLogic.formatClock(h.interval.endSec))", 9, weight: .medium, color: theme.inkPrimary)
-                        monoText(TimeLogic.formatDurationShort(h.interval.durationSeconds).uppercased(), 9, color: theme.accent)
-                    }
-                    Spacer()
-                }
-                .frame(height: 12)
+                MonthTimeHoverReadout(scope: monthPrefix, hoverModel: hoverBox.model)
                 alignedChartAxis { w in
                     ZStack(alignment: .leading) {
-                        ForEach(0..<7, id: \.self) { i in monoText(symbols[i].uppercased(), 7.5, color: theme.inkMuted, tracking: 0.6).position(x: (w / 7) * (CGFloat(i) + 0.5), y: 5) }
+                        ForEach(0..<7, id: \.self) { i in
+                            monoText(symbols[i].uppercased(), 7.5, color: theme.inkMuted, tracking: 0.6).position(x: (w / 7) * (CGFloat(i) + 0.5), y: 5)
+                        }
                     }
                 }
                 VStack(spacing: 2) {
-                    ForEach(Array(weeks.enumerated()), id: \.offset) { weekRow(dayKeys: $0.element, todayKey: todayKey) }
+                    ForEach(weekRows, id: \.weekIndex) { row in
+                        MonthTimeWeekRowView(row: row, monthPrefix: monthPrefix, year: year, month: month, hoverBox: hoverBox)
+                    }
                 }
             }
             .padding(.horizontal, 12).padding(.vertical, 8)
         }
-        .syncInspection($inspection, scope: monthPrefix, panelVisible: isPanelVisible)
-    }
-
-    private func weekRow(dayKeys: [String], todayKey: String) -> some View {
-        let total = TimeLogic.totalSeconds(in: timeData.days, dayKeys: dayKeys.filter { $0.hasPrefix(monthPrefix) })
-        return HStack(spacing: 6) {
-            monoText(shortMonthDay(dayKeys.first ?? ""), 8.5, color: theme.inkMuted, tabular: true).frame(width: 32, alignment: .leading)
-            GeometryReader { geo in
-                let dayW = geo.size.width / 7
-                Canvas { ctx, sz in
-                    for (i, key) in dayKeys.enumerated() {
-                        let inM = key.hasPrefix(monthPrefix), isT = (key == todayKey)
-                        let rect = CGRect(x: dayW * CGFloat(i) + 1, y: 1, width: max(0, dayW - 2), height: sz.height - 2)
-                        ctx.fillRect(rect, color: !inM ? theme.hairline.opacity(0.40) : (isT ? theme.accentSoft : theme.surface.opacity(0.75)))
-                        ctx.strokeRect(rect.insetBy(dx: 0.5, dy: 0.5), color: isT ? theme.accent : theme.hairline.opacity(inM ? 0.55 : 0.25))
-                        if inM, let date = TimeLogic.date(fromDayKey: key) {
-                            ctx.drawMono(String(format: "%02d", AppDate.gregorian.component(.day, from: date)), size: 7, weight: isT ? .medium : .regular,
-                                         color: isT ? theme.accent : theme.inkMuted, at: CGPoint(x: rect.minX + 3, y: 6.5), anchor: .leading)
-                        }
-                        if inM, let day = timeData.days[key] {
-                            let innerW = max(1, dayW - 4)
-                            for iv in day.intervals {
-                                let cw = max(2, innerW * CGFloat(max(iv.durationSeconds, 120)) / 86400.0)
-                                let bx = dayW * CGFloat(i) + 2 + min(max(0, innerW * CGFloat(iv.startSec) / 86400.0), max(0, innerW - cw))
-                                let isH = (hovered == HoveredTimeInterval(dayKey: key, interval: iv)), h: CGFloat = isH ? 5 : 3.5
-                                ctx.fillRect(CGRect(x: bx, y: sz.height * 0.5 + 5.5 - h * 0.5, width: cw, height: h), color: theme.modelColor(iv.model).opacity(isH ? 1.0 : 0.92))
-                            }
-                        }
-                    }
-                }
-                .contentShape(Rectangle())
-                .onContinuousHover(coordinateSpace: .local) { phase in
-                    if case .active(let pt) = phase, dayW > 0 {
-                        inspection.syncScope(monthPrefix)
-                        let idx = min(dayKeys.count - 1, max(0, Int(floor(pt.x / dayW)))), key = dayKeys[idx]
-                        if key.hasPrefix(monthPrefix), let day = timeData.days[key],
-                           let hit = hitTestTimeInterval(x: pt.x, innerX0: dayW * CGFloat(idx) + 2, innerW: max(1, dayW - 4), minBarW: 2, tolerance: 2.5, intervals: day.intervals) {
-                            inspection.setTarget(HoveredTimeInterval(dayKey: key, interval: hit))
-                        } else if let h = hovered, dayKeys.contains(h.dayKey) { inspection.reset() }
-                    } else if let h = hovered, dayKeys.contains(h.dayKey) { inspection.reset() }
-                }
-            }
-            .frame(height: 25)
-            monoText(TimeLogic.formatDurationShort(total).uppercased(), 8.5, weight: total > 0 ? .medium : .regular,
-                     color: total > 0 ? theme.inkPrimary : theme.inkMuted, tabular: true).frame(width: 44, alignment: .trailing)
-        }
-        .padding(.vertical, 1)
+        .onAppear { hoverBox.model.syncScope(monthPrefix) }
+        .onChange(of: monthPrefix) { hoverBox.model.syncScope($0) }
+        .onChange(of: isPanelVisible) { if !$0 { hoverBox.model.reset() } }
+        .onDisappear { hoverBox.model.reset() }
     }
 }
 
-// MARK: - Classic Year View (Single-Canvas 53x7 Matrix Heatmap)
+private struct MonthTimeHoverReadout: View {
+    let scope: String
+    @ObservedObject var hoverModel: TimeIntervalHoverModel<String>
+
+    @Environment(\.agyTheme) private var theme
+    @Environment(\.telemetryStaticRender) private var isStaticRender
+
+    var body: some View {
+        let hovered = isStaticRender ? nil : hoverModel.hovered(for: scope)
+        HStack {
+            if let h = hovered {
+                Rectangle().fill(theme.modelColor(h.interval.model)).frame(width: 5, height: 5)
+                monoText("\(shortMonthDay(h.dayKey)) · \(TimeLogic.formatClock(h.interval.startSec))–\(TimeLogic.formatClock(h.interval.endSec))", 9, weight: .medium, color: theme.inkPrimary, tabular: true).lineLimit(1)
+                monoText(TimeLogic.formatDurationShort(h.interval.durationSeconds).uppercased(), 9, color: theme.accent, tabular: true).lineLimit(1)
+            }
+            Spacer()
+        }
+        .frame(height: 12)
+    }
+}
+
+private struct MonthTimeWeekRowView: View {
+    let row: MonthWeekRowData
+    let monthPrefix: String
+    let year: Int
+    let month: Int
+    let hoverBox: TimeIntervalHoverBox<String>
+
+    @Environment(\.agyTheme) private var theme
+
+    var body: some View {
+        let currentTheme = theme
+        let artKey = TelemetryArtKey(
+            "classicMonthRowCG",
+            ints: [year, month, row.weekIndex, row.digest],
+            theme: currentTheme.cacheKey
+        )
+
+        HStack(spacing: 6) {
+            monoText(row.firstDayLabel, 8.5, color: theme.inkMuted, tabular: true).frame(width: 32, alignment: .leading)
+            GeometryReader { geo in
+                ZStack {
+                    CachedCGTelemetryArtwork(
+                        key: artKey,
+                        width: geo.size.width,
+                        height: geo.size.height,
+                        cache: classicTimeRowArtworkCache
+                    ) { ctx, sz in
+                        Self.drawCGStaticMonthRow(in: ctx, size: sz, cells: row.cells, theme: currentTheme)
+                    }
+                    .allowsHitTesting(false)
+
+                    MonthTimeRowInteractiveLayer(
+                        row: row,
+                        monthPrefix: monthPrefix,
+                        rowWidth: geo.size.width,
+                        hoverModel: hoverBox.model
+                    )
+                }
+            }
+            .frame(height: 25)
+            monoText(TimeLogic.formatDurationShort(row.weekTotal).uppercased(), 8.5, weight: row.weekTotal > 0 ? .medium : .regular,
+                     color: row.weekTotal > 0 ? theme.inkPrimary : theme.inkMuted, tabular: true)
+                .frame(width: 44, alignment: .trailing)
+        }
+        .padding(.vertical, 1)
+    }
+
+    private static func drawCGStaticMonthRow(in ctx: CGContext, size sz: CGSize, cells: [MonthDayCellData], theme: AGYTheme) {
+        let isDark = theme.isDark
+        let dayW = sz.width / 7.0
+        let outFill = resolveCGColor(theme.hairline.opacity(0.40), isDark: isDark)
+        let todayFill = resolveCGColor(theme.accentSoft, isDark: isDark)
+        let inFill = resolveCGColor(theme.surface.opacity(0.75), isDark: isDark)
+        let accentCG = resolveCGColor(theme.accent, isDark: isDark)
+        let strokeIn = resolveCGColor(theme.hairline.opacity(0.55), isDark: isDark)
+        let strokeOut = resolveCGColor(theme.hairline.opacity(0.25), isDark: isDark)
+        let mutedCG = resolveCGColor(theme.inkMuted, isDark: isDark)
+
+        for (i, cell) in cells.enumerated() {
+            let rect = CGRect(x: dayW * CGFloat(i) + 1, y: 1, width: max(0, dayW - 2), height: sz.height - 2)
+            ctx.setFillColor(!cell.inMonth ? outFill : (cell.isToday ? todayFill : inFill))
+            ctx.fill(rect)
+
+            let inset = rect.insetBy(dx: 0.5, dy: 0.5)
+            if !inset.isNull && inset.width >= 0 && inset.height >= 0 {
+                ctx.setStrokeColor(cell.isToday ? accentCG : (cell.inMonth ? strokeIn : strokeOut))
+                ctx.setLineWidth(1)
+                ctx.stroke(inset)
+            }
+
+            if let dayText = cell.dayNumberText {
+                drawCGMonoText(
+                    in: ctx,
+                    text: dayText,
+                    size: 7,
+                    weight: cell.isToday ? .medium : .regular,
+                    color: cell.isToday ? accentCG : mutedCG,
+                    at: CGPoint(x: rect.minX + 3, y: 6.5),
+                    anchor: .leading
+                )
+            }
+
+            if !cell.intervals.isEmpty {
+                let innerW = max(1, dayW - 4)
+                let h: CGFloat = 3.5
+                let barY = sz.height * 0.5 + 5.5 - h * 0.5
+                for iv in cell.intervals {
+                    let cw = max(2, innerW * CGFloat(max(iv.durationSeconds, 120)) / 86400.0)
+                    let bx = dayW * CGFloat(i) + 2 + min(max(0, innerW * CGFloat(iv.startSec) / 86400.0), max(0, innerW - cw))
+                    ctx.setFillColor(resolveCGColor(theme.modelColor(iv.model).opacity(0.92), isDark: isDark))
+                    ctx.fill(CGRect(x: bx, y: barY, width: cw, height: h))
+                }
+            }
+        }
+    }
+}
+
+private struct MonthTimeRowInteractiveLayer: View {
+    let row: MonthWeekRowData
+    let monthPrefix: String
+    let rowWidth: CGFloat
+    @ObservedObject var hoverModel: TimeIntervalHoverModel<String>
+
+    @Environment(\.agyTheme) private var theme
+    @Environment(\.telemetryStaticRender) private var isStaticRender
+
+    var body: some View {
+        let hovered = isStaticRender ? nil : hoverModel.hovered(for: monthPrefix)
+        let activeMatch: (colIdx: Int, interval: ActiveInterval)? = hovered.flatMap { h in
+            row.dayKeys.firstIndex(of: h.dayKey).map { ($0, h.interval) }
+        }
+
+        ZStack {
+            Canvas { ctx, sz in
+                guard let match = activeMatch else { return }
+                let dayW = sz.width / 7.0
+                let innerW = max(1, dayW - 4)
+                let iv = match.interval
+                let cw = max(2, innerW * CGFloat(max(iv.durationSeconds, 120)) / 86400.0)
+                let bx = dayW * CGFloat(match.colIdx) + 2 + min(max(0, innerW * CGFloat(iv.startSec) / 86400.0), max(0, innerW - cw))
+                let h: CGFloat = 5.0
+                ctx.fillRect(CGRect(x: bx, y: sz.height * 0.5 + 5.5 - h * 0.5, width: cw, height: h), color: theme.modelColor(iv.model))
+            }
+            .allowsHitTesting(false)
+
+            Color.clear.contentShape(Rectangle())
+                .onContinuousHover(coordinateSpace: .local) { phase in
+                    let dayW = rowWidth / 7.0
+                    if case .active(let pt) = phase, dayW > 0, !row.cells.isEmpty {
+                        let idx = min(row.cells.count - 1, max(0, Int(floor(pt.x / dayW))))
+                        let cell = row.cells[idx]
+                        if cell.inMonth,
+                           let hit = hitTestTimeInterval(x: pt.x, innerX0: dayW * CGFloat(idx) + 2, innerW: max(1, dayW - 4), minBarW: 2, tolerance: 2.5, intervals: cell.intervals) {
+                            hoverModel.setHovered(HoveredTimeInterval(dayKey: cell.dayKey, interval: hit), scope: monthPrefix)
+                        } else {
+                            hoverModel.clearIfDayMatches({ row.dayKeySet.contains($0) }, scope: monthPrefix)
+                        }
+                    } else {
+                        hoverModel.clearIfDayMatches({ row.dayKeySet.contains($0) }, scope: monthPrefix)
+                    }
+                }
+        }
+    }
+}
+
+// MARK: - Classic Year View (Cached CGContext 53x7 Matrix Heatmap + Pure GPU CALayer Hover Outline)
+
+/// Inert lifetime box owned via `@StateObject` (ZERO `@Published`) so 365-cell hover sweeps never re-evaluate summary,
+/// static grid, or footer SwiftUI — the footer readout is a direct `CALayer.contents` badge channel.
+@MainActor
+private final class YearHeatmapHoverBox: ObservableObject {
+    let channel = DirectHeaderBadgeChannel()
+}
 
 struct YearHeatmap: View {
     @ObservedObject var store: UsageStore
-    @Environment(\.localizer) private var loc
-    @Environment(\.agyTheme) private var theme
-    @Environment(\.telemetryPanelVisible) private var isPanelVisible
-    @State private var inspection = ChartInspectionState<Int, String>(scope: 0)
-    private var hoveredKey: String? { inspection.scope == store.viewingTimeYear ? inspection.target : nil }
 
     var body: some View {
         YearPhaseContainer(store: store) { days in
-            let year = store.viewingTimeYear, summary = TimeLogic.yearSummary(days: days, year: year), months = TimeLogic.monthLabelColumns(year: year)
-            let cell: CGFloat = 5.9, gap: CGFloat = 1.1, step = cell + gap, axisW: CGFloat = 14, gridW = 53 * cell + 52 * gap, gridH = 7 * cell + 6 * gap
-            let startMonday = TimeLogic.yearGridStartMonday(year: year), yearPrefix = String(format: "%04d-", year)
+            YearHeatmapFirewall(days: days, year: store.viewingTimeYear).equatable()
+        }
+    }
+}
 
+private struct YearHeatmapFirewall: View, Equatable {
+    let days: [String: Int]
+    let year: Int
+
+    static func == (lhs: YearHeatmapFirewall, rhs: YearHeatmapFirewall) -> Bool {
+        lhs.year == rhs.year && lhs.days == rhs.days
+    }
+
+    var body: some View {
+        YearHeatmapPlate(days: days, year: year)
+    }
+}
+
+private struct YearHeatmapPlate: View {
+    let days: [String: Int]
+    let year: Int
+
+    @Environment(\.localizer) private var loc
+    @Environment(\.agyTheme) private var theme
+    @Environment(\.telemetryStaticRender) private var isStaticRender
+    @StateObject private var hoverBox = YearHeatmapHoverBox()
+
+    private let summary: TimeLogic.YearTimeSummary
+    private let months: [(month: Int, col: Int)]
+    private let cellKeys: [String?]
+    private let cellLevels: [UInt8]
+    private let artDigestLo: Int
+    private let artDigestHi: Int
+    private let dataDigest: Int
+
+    private static let cellSize: CGFloat = 5.9
+    private static let gapSize: CGFloat = 1.1
+    private static let stepSize: CGFloat = cellSize + gapSize
+    private static let axisW: CGFloat = 14
+    private static let gridW: CGFloat = 53 * cellSize + 52 * gapSize
+    private static let gridH: CGFloat = 7 * cellSize + 6 * gapSize
+
+    init(days: [String: Int], year: Int) {
+        self.days = days
+        self.year = year
+        self.summary = TimeLogic.yearSummary(days: days, year: year)
+        self.months = TimeLogic.monthLabelColumns(year: year)
+
+        var keys = [String?](repeating: nil, count: 53 * 7)
+        var levels = [UInt8](repeating: 255, count: 53 * 7)
+        var acc: UInt64 = 14695981039346656037
+        var dataAcc: UInt64 = 14695981039346656037
+        fnvMix(&acc, year)
+        fnvMix(&dataAcc, year)
+
+        if let startMonday = TimeLogic.yearGridStartMonday(year: year) {
+            let yearPrefix = String(format: "%04d-", year)
+            for row in 0..<7 {
+                for col in 0..<53 {
+                    let idx = row * 53 + col
+                    if let key = TimeLogic.dayKey(col: col, row: row, startMonday: startMonday), key.hasPrefix(yearPrefix) {
+                        keys[idx] = key
+                        let secs = days[key] ?? 0
+                        let lvl = UInt8(min(4, max(0, TimeLogic.heatLevel(secs))))
+                        levels[idx] = lvl
+                        fnvMix(&acc, Int(lvl))
+                        fnvMix(&dataAcc, secs)
+                    } else {
+                        fnvMix(&acc, 255)
+                    }
+                }
+            }
+        }
+        self.cellKeys = keys
+        self.cellLevels = levels
+        self.artDigestLo = Int(truncatingIfNeeded: acc & 0xFFFF_FFFF)
+        self.artDigestHi = Int(truncatingIfNeeded: (acc >> 32) & 0xFFFF_FFFF)
+        self.dataDigest = Int(truncatingIfNeeded: dataAcc)
+    }
+
+    var body: some View {
+        let currentTheme = theme
+        let artKey = TelemetryArtKey("yearHeatmapCG", ints: [year, artDigestLo, artDigestHi], theme: currentTheme.cacheKey)
+        let levels = cellLevels
+
+        VStack(alignment: .leading, spacing: 0) {
             TimeKpiStrip(items: [
                 (loc("timeYearTotal"), TimeLogic.formatDurationShort(summary.totalSeconds)),
                 (loc("timeActiveDays"), String(format: loc("daysUnitFmt"), summary.activeDays)),
@@ -418,59 +984,199 @@ struct YearHeatmap: View {
             ])
             VStack(alignment: .leading, spacing: 6) {
                 HStack(spacing: 4) {
-                    Color.clear.frame(width: axisW, height: 1)
+                    Color.clear.frame(width: Self.axisW, height: 1)
                     ZStack(alignment: .leading) {
-                        ForEach(months, id: \.month) { monoText(shortMonthNames[$0.month - 1], 7.5, weight: .medium, color: theme.inkMuted).offset(x: CGFloat($0.col) * step) }
+                        ForEach(months, id: \.month) { monoText(shortMonthNames[$0.month - 1], 7.5, weight: .medium, color: theme.inkMuted).offset(x: CGFloat($0.col) * Self.stepSize) }
                     }
-                    .frame(width: gridW, height: 10, alignment: .leading)
+                    .frame(width: Self.gridW, height: 10, alignment: .leading)
                 }
                 HStack(alignment: .top, spacing: 4) {
-                    VStack(spacing: gap) {
+                    VStack(spacing: Self.gapSize) {
                         ForEach(0..<7, id: \.self) { r in
-                            monoText(r == 0 ? "M" : (r == 2 ? "W" : (r == 4 ? "F" : "")), 7.5, weight: .medium, color: theme.inkMuted).frame(width: axisW, height: cell, alignment: .trailing)
+                            monoText(r == 0 ? "M" : (r == 2 ? "W" : (r == 4 ? "F" : "")), 7.5, weight: .medium, color: theme.inkMuted)
+                                .frame(width: Self.axisW, height: Self.cellSize, alignment: .trailing)
                         }
                     }
-                    Canvas { ctx, _ in
-                        guard let startMonday else { return }
-                        var byLevel = Array(repeating: Path(), count: 5), hoverRect: CGRect?
-                        for row in 0..<7 {
-                            for col in 0..<53 {
-                                guard let key = TimeLogic.dayKey(col: col, row: row, startMonday: startMonday), key.hasPrefix(yearPrefix) else { continue }
-                                let rect = CGRect(x: CGFloat(col) * step, y: CGFloat(row) * step, width: cell, height: cell)
-                                byLevel[min(4, max(0, TimeLogic.heatLevel(days[key] ?? 0)))].addRect(rect)
-                                if key == hoveredKey { hoverRect = rect }
-                            }
+                    ZStack {
+                        CachedCGTelemetryArtwork(key: artKey, width: Self.gridW, height: Self.gridH) { ctx, _ in
+                            Self.drawCGHeatmapMatrix(in: ctx, cellLevels: levels, theme: currentTheme)
                         }
-                        for lvl in 0..<5 { ctx.fillIfNonEmpty(byLevel[lvl], color: theme.heatmapColor(level: lvl)) }
-                        if let hr = hoverRect { ctx.strokeRect(hr.insetBy(dx: 0.5, dy: 0.5), color: theme.inkPrimary) }
+                        .allowsHitTesting(false)
+
+                        if !isStaticRender {
+                            YearHeatmapCAOverlayView(
+                                days: days,
+                                year: year,
+                                dataDigest: dataDigest,
+                                cellKeys: cellKeys,
+                                cellSize: Self.cellSize,
+                                stepSize: Self.stepSize,
+                                channel: hoverBox.channel
+                            )
+                        }
                     }
-                    .frame(width: gridW, height: gridH).contentShape(Rectangle())
-                    .onContinuousHover(coordinateSpace: .local) { phase in
-                        if case .active(let pt) = phase, let startMonday,
-                           let col = (0..<53).contains(Int(floor(pt.x / step))) ? Int(floor(pt.x / step)) : nil,
-                           let row = (0..<7).contains(Int(floor(pt.y / step))) ? Int(floor(pt.y / step)) : nil,
-                           let key = TimeLogic.dayKey(col: col, row: row, startMonday: startMonday), key.hasPrefix(yearPrefix) {
-                            inspection.syncScope(year)
-                            if inspection.target != key { inspection.setTarget(key) }
-                        } else if hoveredKey != nil { inspection.reset() }
-                    }
+                    .frame(width: Self.gridW, height: Self.gridH)
                 }
-                HStack {
-                    if let key = hoveredKey {
-                        monoText("+ \(TimeDateFormatters.displayDate(key, languageCode: loc.language.rawValue)) · \(TimeLogic.formatDurationShort(days[key] ?? 0).uppercased())",
-                                 9, weight: .semibold, color: theme.inkPrimary)
+                HStack(spacing: 4) {
+                    // Static render: hover never active, so the footer readout stays empty while preserving right-aligned legend.
+                    DirectHeaderBadgeView(channel: hoverBox.channel, restingBadge: nil, height: 12, alignment: .leading) {
+                        Color.clear.frame(maxWidth: .infinity)
                     }
-                    Spacer()
                     HStack(spacing: 2.5) {
                         monoText(loc("timeLess").uppercased(), 7.5, color: theme.inkMuted)
-                        ForEach(0..<5, id: \.self) { Rectangle().fill(theme.heatmapColor(level: $0)).frame(width: cell, height: cell) }
+                        ForEach(0..<5, id: \.self) { Rectangle().fill(theme.heatmapColor(level: $0)).frame(width: Self.cellSize, height: Self.cellSize) }
                         monoText(loc("timeMore").uppercased(), 7.5, color: theme.inkMuted)
                     }
+                    .fixedSize()
                 }
                 .frame(height: 12)
             }
             .padding(.horizontal, 12).padding(.vertical, 9)
         }
-        .syncInspection($inspection, scope: store.viewingTimeYear, panelVisible: isPanelVisible)
+    }
+
+    private static func drawCGHeatmapMatrix(in ctx: CGContext, cellLevels: [UInt8], theme: AGYTheme) {
+        let isDark = theme.isDark
+        var batches = Array(repeating: [CGRect](), count: 5)
+        for row in 0..<7 {
+            let y = CGFloat(row) * stepSize
+            let rowBase = row * 53
+            for col in 0..<53 {
+                let lvl = Int(cellLevels[rowBase + col])
+                guard lvl < 5 else { continue }
+                batches[lvl].append(CGRect(x: CGFloat(col) * stepSize, y: y, width: cellSize, height: cellSize))
+            }
+        }
+        for lvl in 0..<5 where !batches[lvl].isEmpty {
+            ctx.setFillColor(resolveCGColor(theme.heatmapColor(level: lvl), isDark: isDark))
+            ctx.fill(batches[lvl])
+        }
+    }
+}
+
+private struct YearHeatmapCAToken: Hashable {
+    let year: Int
+    let dataDigest: Int
+    let theme: AGYTheme.CacheKey
+    let language: String
+}
+
+/// Pure AppKit `NSTrackingArea` + single GPU `CALayer` 1pt outline box moved to `(col * step, row * step)`.
+/// ZERO `@Published` updates, ZERO SwiftUI `Canvas` redraws, ZERO footer SwiftUI invalidation during 365-cell sweeps.
+private struct YearHeatmapCAOverlayView: NSViewRepresentable {
+    let days: [String: Int]
+    let year: Int
+    let dataDigest: Int
+    let cellKeys: [String?]
+    let cellSize: CGFloat
+    let stepSize: CGFloat
+    let channel: DirectHeaderBadgeChannel
+
+    @Environment(\.agyTheme) private var theme
+    @Environment(\.localizer) private var loc
+    @Environment(\.telemetryPanelVisible) private var isPanelVisible
+
+    func makeNSView(context: Context) -> YearHeatmapCAOverlayNSView { YearHeatmapCAOverlayNSView(frame: .zero) }
+
+    func updateNSView(_ nsView: YearHeatmapCAOverlayNSView, context: Context) {
+        let isDark = theme.isDark
+        let ink = resolveCGColor(theme.inkPrimary, isDark: isDark)
+        let lang = loc.language.rawValue
+        let days = self.days
+        nsView.configure(
+            token: YearHeatmapCAToken(year: year, dataDigest: dataDigest, theme: theme.cacheKey, language: lang),
+            cellKeys: cellKeys,
+            cellSize: cellSize,
+            stepSize: stepSize,
+            outlineColor: ink,
+            channel: channel,
+            makeBadge: { key in
+                let text = "+ \(TimeDateFormatters.displayDate(key, languageCode: lang)) · \(TimeLogic.formatDurationShort(days[key] ?? 0).uppercased())"
+                return rasterizeCGMonoLineBadge(runs: [CGBadgeTextRun(text, size: 9, weight: .semibold, color: ink)], height: 12)
+            }
+        )
+        nsView.setInteractionEnabled(isPanelVisible)
+    }
+
+    static func dismantleNSView(_ nsView: YearHeatmapCAOverlayNSView, coordinator: ()) { nsView.resetHover() }
+}
+
+private final class YearHeatmapCAOverlayNSView: TimeChartTrackingNSView {
+    private static let maxBadgeCacheEntries = 96
+
+    private let outlineLayer = makeNoActionLayer()
+    private var token: YearHeatmapCAToken?
+    private var cellKeys: [String?] = []
+    private var cellSize: CGFloat = 5.9
+    private var stepSize: CGFloat = 7
+    private weak var channel: DirectHeaderBadgeChannel?
+    private var makeBadge: ((String) -> CGRasterizedBadge?)?
+    private var badgeCache: [String: CGRasterizedBadge] = [:]
+    private var hoverCol = -1
+    private var hoverRow = -1
+
+    override func installLayers(into root: CALayer) {
+        outlineLayer.borderWidth = 1
+        outlineLayer.isHidden = true
+        root.addSublayer(outlineLayer)
+    }
+
+    func configure(
+        token: YearHeatmapCAToken,
+        cellKeys: [String?],
+        cellSize: CGFloat,
+        stepSize: CGFloat,
+        outlineColor: CGColor,
+        channel: DirectHeaderBadgeChannel,
+        makeBadge: @escaping (String) -> CGRasterizedBadge?
+    ) {
+        self.makeBadge = makeBadge
+        if self.channel !== channel {
+            self.channel?.setHoverBadge(nil)
+            self.channel = channel
+        }
+        guard token != self.token || cellSize != self.cellSize || stepSize != self.stepSize else { return }
+        resetHover()
+        self.token = token
+        self.cellKeys = cellKeys
+        self.cellSize = cellSize
+        self.stepSize = stepSize
+        badgeCache.removeAll(keepingCapacity: true)
+        caWithoutActions { outlineLayer.borderColor = outlineColor }
+    }
+
+    override func handleHover(at p: CGPoint) {
+        guard stepSize > 0 else { return }
+        let col = Int(floor(p.x / stepSize)), row = Int(floor(p.y / stepSize))
+        // Hot path: same-cell sub-pixel moves return immediately.
+        if col == hoverCol && row == hoverRow { return }
+        guard (0..<53).contains(col), (0..<7).contains(row), cellKeys.indices.contains(row * 53 + col), let key = cellKeys[row * 53 + col] else {
+            resetHover()
+            return
+        }
+        hoverCol = col
+        hoverRow = row
+        caWithoutActions {
+            // CALayer borders are drawn inside bounds: a 1pt border on the cell rect == the old inset-0.5 1pt stroke.
+            outlineLayer.frame = CGRect(x: CGFloat(col) * stepSize, y: CGFloat(row) * stepSize, width: cellSize, height: cellSize)
+            outlineLayer.isHidden = false
+        }
+        channel?.setHoverBadge(badge(for: key))
+    }
+
+    override func resetHover() {
+        guard hoverCol >= 0 else { return }
+        hoverCol = -1
+        hoverRow = -1
+        caWithoutActions { outlineLayer.isHidden = true }
+        channel?.setHoverBadge(nil)
+    }
+
+    private func badge(for key: String) -> CGRasterizedBadge? {
+        if let hit = badgeCache[key] { return hit }
+        guard let built = makeBadge?(key) else { return nil }
+        if badgeCache.count >= Self.maxBadgeCacheEntries { badgeCache.removeAll(keepingCapacity: true) }
+        badgeCache[key] = built
+        return built
     }
 }

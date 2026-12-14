@@ -3,13 +3,84 @@ import AppKit
 
 // Live Sessions Instrument Visualization: 04.1 Agent Telemetry Radar.
 
-struct AgentTelemetryRadarView: View {
+@MainActor
+final class SessionHoverObservable: ObservableObject {
+    static let radarCursorToken = "session-radar"
+
+    @Published private(set) var hoveredSessionId: String? = nil
+    private var activeCursorToken: String? = nil
+
+    private func setRadarCursor(_ active: Bool) {
+        if active {
+            guard activeCursorToken != Self.radarCursorToken else { return }
+            activeCursorToken = Self.radarCursorToken
+            PointingCursorCoordinator.shared.setPointing(true, token: Self.radarCursorToken)
+        } else if let tok = activeCursorToken {
+            activeCursorToken = nil
+            PointingCursorCoordinator.shared.setPointing(false, token: tok)
+        }
+    }
+
+    /// Updates radar hover target and syncs pointing cursor only on transitions.
+    /// Returns true iff the effective hovered session id actually changed.
+    @discardableResult
+    func setRadarHover(_ hitId: String?, visibleIds: Set<String>?, isLiveMode: Bool = true) -> Bool {
+        let resolved: String? = {
+            guard isLiveMode, let hitId else { return nil }
+            if let visibleIds, !visibleIds.contains(hitId) { return nil }
+            return hitId
+        }()
+        let wantsCursor = (resolved != nil)
+        if hoveredSessionId == resolved && (activeCursorToken != nil) == wantsCursor {
+            return false
+        }
+        let changed = (hoveredSessionId != resolved)
+        if changed { hoveredSessionId = resolved }
+        setRadarCursor(wantsCursor)
+        return changed
+    }
+
+    func reconcile(visibleIds: Set<String>) {
+        if let cur = hoveredSessionId, !visibleIds.contains(cur) {
+            hoveredSessionId = nil
+            setRadarCursor(false)
+        }
+    }
+
+    func endHover() {
+        setRadarCursor(false)
+        if hoveredSessionId != nil { hoveredSessionId = nil }
+    }
+}
+
+/// Inert lifetime box owned via `@StateObject` on `SessionTabView` (or standalone `AgentTelemetryRadarView`).
+/// Never publishes on itself so outer `SessionTabView.body` and `AgentTelemetryRadarView.body`
+/// (along with layout computation, FNV-1a key hashing, and static radar artwork) are never re-evaluated on hover.
+@MainActor
+final class SessionHoverBox: ObservableObject {
+    let observable = SessionHoverObservable()
+}
+
+struct AgentTelemetryRadarView: View, Equatable {
     let sessions: [SessionInfo]
-    @ObservedObject var sessionStore: SessionStore
-    var visibleSessionIds: Set<String>? = nil
-    var selectedSessionId: String? = nil
-    var showSourceBadges: Bool = false
-    @Binding var hoveredSessionId: String?
+    let sessionStore: SessionStore
+    let visibleSessionIds: Set<String>?
+    let selectedSessionId: String?
+    let showSourceBadges: Bool
+
+    private let externalHoverObservable: SessionHoverObservable?
+    private let externalHoverBinding: Binding<String?>?
+    private let externalHoveredSnapshot: String?
+    private let labels: [String: String]
+    private let doneUnseen: Set<String>
+    private let layout: SessionRadarLayout
+    private let nodesById: [String: RadarNode]
+    private let interactiveNodes: [RadarNode]
+    private let busyTargetsBase: [(pos: Point2D, dimmed: Bool)]
+    private let anyBusy: Bool
+    private let artHash: Int
+
+    @StateObject private var fallbackHoverBox = SessionHoverBox()
 
     @Environment(\.localizer) private var loc
     @Environment(\.agyTheme) private var theme
@@ -18,74 +89,78 @@ struct AgentTelemetryRadarView: View {
     @Environment(\.telemetryReduceMotion) private var reduceMotion
     @Environment(\.craftHapticsEnabled) private var hapticsEnabled
 
-    private var anyBusy: Bool { sessions.contains { $0.status == .busy } }
-
-    var body: some View {
-        let layout = InstrumentMath.buildSessionRadarLayout(sessions: sessions, labels: sessionStore.labels)
-        VStack(alignment: .leading, spacing: 6) {
-            headerRow(layout: layout)
-            radarStage(layout: layout)
-                .frame(height: 152)
-                .background(theme.surface.opacity(theme.isDark ? 0.88 : 0.65))
-                .overlay(Rectangle().stroke(theme.hairline, lineWidth: 0.85).allowsHitTesting(false))
-                .overlay(CornerReticleOverlay(color: theme.reticle.opacity(0.65), length: 6, lineWidth: 0.85))
-        }
-        .padding(.horizontal, 14).padding(.vertical, 10)
-        .onChange(of: selectedSessionId) { nextId in
-            guard let id = nextId, hoveredSessionId != id, let m = sessions.first(where: { $0.sessionId == id }) else { return }
-            CraftEngine.shared.perform(m.status == .waiting ? .radarAlertLock : .radarBeaconLock, enabled: hapticsEnabled)
-        }
+    init(
+        sessions: [SessionInfo],
+        sessionStore: SessionStore,
+        visibleSessionIds: Set<String>? = nil,
+        selectedSessionId: String? = nil,
+        showSourceBadges: Bool = false,
+        hoverObservable: SessionHoverObservable? = nil
+    ) {
+        self.init(
+            sessions: sessions,
+            sessionStore: sessionStore,
+            visibleSessionIds: visibleSessionIds,
+            selectedSessionId: selectedSessionId,
+            showSourceBadges: showSourceBadges,
+            externalHoverObservable: hoverObservable,
+            externalHoverBinding: nil
+        )
     }
 
-    private func headerRow(layout: SessionRadarLayout) -> some View {
-        let tps = sessionStore.liveTPS
-        return PlateHeaderRow(index: "04.1", title: loc("agentRadarTitle")) {
-            if tps.isWorking {
-                HStack(spacing: 4) {
-                    TPSSparklineCanvas(samples: tps.sparkline, accent: theme.accent,
-                                       baselineColor: theme.hairline.opacity(theme.isDark ? 0.72 : 0.60), isDark: theme.isDark)
-                        .equatable().frame(width: 36, height: 12)
-                    monoText(tps.isPrefillThinking ? "THINK" : LiveTPSTracker.formatCompactTPS(tps.currentTPS),
-                             8, weight: .semibold, color: theme.accent, tabular: true)
-                }
-                .help(liveTPSTooltip(tps)).fixedSize()
-                Rectangle().fill(theme.hairlineStrong.opacity(0.75)).frame(width: 0.75, height: 8)
-            }
-            if let hid = hoveredSessionId, let node = layout.nodes.first(where: { $0.id == hid }) {
-                let srcPrefix = showSourceBadges ? "\(node.session.source.badgeCode) · " : ""
-                monoText("\(srcPrefix)PID \(node.session.pid) · \(node.workspaceLabel.uppercased())\(node.surfaceCode.map { " · \($0)" } ?? "") ↗",
-                         8, weight: .semibold, color: node.session.status == .waiting ? theme.signalAmber : theme.accent, tabular: true)
-                    .lineLimit(1).truncationMode(.tail)
-            } else {
-                monoText(String(format: "%02d HUBS · %02d NODES", layout.hubs.count, layout.nodes.count),
-                         8, color: theme.inkMuted, tabular: true).fixedSize()
-            }
-        }
+    init(
+        sessions: [SessionInfo],
+        sessionStore: SessionStore,
+        visibleSessionIds: Set<String>? = nil,
+        selectedSessionId: String? = nil,
+        showSourceBadges: Bool = false,
+        hoveredSessionId: Binding<String?>
+    ) {
+        self.init(
+            sessions: sessions,
+            sessionStore: sessionStore,
+            visibleSessionIds: visibleSessionIds,
+            selectedSessionId: selectedSessionId,
+            showSourceBadges: showSourceBadges,
+            externalHoverObservable: nil,
+            externalHoverBinding: hoveredSessionId
+        )
     }
 
-    private func liveTPSTooltip(_ s: LiveTPSSnapshot) -> String {
-        let cur = s.isPrefillThinking ? "THINK" : LiveTPSTracker.formatCompactTPS(s.currentTPS)
-        let peak = LiveTPSTracker.formatCompactTPS(s.peakTPS)
-        var parts = [loc("liveTpsHelp"), s.peakTPS >= 0.5 ? "\(cur) (\(loc("peakTag")) \(peak))" : cur]
-        if s.thinkingSessionCount > 0 {
-            parts.append(s.thinkingSessionCount == 1 ? "THINK" : "THINK ×\(s.thinkingSessionCount)")
-        }
-        if s.activeSubagentCount > 0 {
-            parts.append(s.activeSubagentCount == 1 ? loc("liveTpsSubagentSuffixOne") : String(format: loc("liveTpsSubagentSuffixFmt"), s.activeSubagentCount))
-        }
-        return parts.joined(separator: " · ")
-    }
+    private init(
+        sessions: [SessionInfo],
+        sessionStore: SessionStore,
+        visibleSessionIds: Set<String>?,
+        selectedSessionId: String?,
+        showSourceBadges: Bool,
+        externalHoverObservable: SessionHoverObservable?,
+        externalHoverBinding: Binding<String?>?
+    ) {
+        self.sessions = sessions
+        self.sessionStore = sessionStore
+        self.visibleSessionIds = visibleSessionIds
+        self.selectedSessionId = selectedSessionId
+        self.showSourceBadges = showSourceBadges
+        self.externalHoverObservable = externalHoverObservable
+        self.externalHoverBinding = externalHoverBinding
+        self.externalHoveredSnapshot = externalHoverBinding?.wrappedValue
 
-    private func radarStage(layout: SessionRadarLayout) -> some View {
-        let animateBusy = TelemetryAnimationGate.shouldAnimate(active: anyBusy, panelVisible: isPanelVisible, reduceMotion: reduceMotion, staticRender: isStaticRender)
-        let interactive = visibleSessionIds.map { set in layout.nodes.filter { set.contains($0.id) } } ?? layout.nodes
-        let busyTargets: [(pos: Point2D, dimmed: Bool)] = animateBusy
-            ? layout.nodes.compactMap { n in n.session.status == .busy ? (n.pos, visibleSessionIds.map { !$0.contains(n.id) } ?? false) : nil }
-            : []
-        let confirmTag = loc("badgeConfirm"), inputTag = loc("badgeInput"), doneTag = loc("badgeDone")
-        let showStaticBusy = anyBusy && !animateBusy
+        let labelsSnapshot = sessionStore.labels
+        let doneSnapshot = sessionStore.doneUnseen
+        self.labels = labelsSnapshot
+        self.doneUnseen = doneSnapshot
+
+        let computedLayout = InstrumentMath.buildSessionRadarLayout(sessions: sessions, labels: labelsSnapshot)
+        self.layout = computedLayout
+        self.nodesById = Dictionary(computedLayout.nodes.map { ($0.id, $0) }, uniquingKeysWith: { _, l in l })
+        self.interactiveNodes = visibleSessionIds.map { set in computedLayout.nodes.filter { set.contains($0.id) } } ?? computedLayout.nodes
+        self.anyBusy = sessions.contains { $0.status == .busy }
+        self.busyTargetsBase = computedLayout.nodes.compactMap { n in
+            n.session.status == .busy ? (n.pos, visibleSessionIds.map { !$0.contains(n.id) } ?? false) : nil
+        }
+
         var acc: UInt64 = 14695981039346656037
-        for n in layout.nodes {
+        for n in computedLayout.nodes {
             fnvMix(&acc, n.id)
             fnvMix(&acc, n.session.status.rawValue)
             fnvMix(&acc, n.session.source.rawValue)
@@ -98,15 +173,75 @@ struct AgentTelemetryRadarView: View {
             fnvMix(&acc, Int((n.pos.y * 1000).rounded()))
         }
         for id in (visibleSessionIds?.sorted() ?? ["*"]) { fnvMix(&acc, id) }
-        for id in sessionStore.doneUnseen.sorted() { fnvMix(&acc, id) }
-        let artKey = TelemetryArtKey("liveRadar", ints: [layout.nodes.count, showStaticBusy ? 1 : 0, showSourceBadges ? 1 : 0, Int(truncatingIfNeeded: acc)],
-                                     strings: [confirmTag, inputTag, doneTag], theme: theme.cacheKey)
+        for id in doneSnapshot.sorted() { fnvMix(&acc, id) }
+        self.artHash = Int(truncatingIfNeeded: acc)
+    }
+
+    static func == (lhs: AgentTelemetryRadarView, rhs: AgentTelemetryRadarView) -> Bool {
+        lhs.sessions == rhs.sessions
+            && lhs.sessionStore === rhs.sessionStore
+            && lhs.labels == rhs.labels
+            && lhs.doneUnseen == rhs.doneUnseen
+            && lhs.visibleSessionIds == rhs.visibleSessionIds
+            && lhs.selectedSessionId == rhs.selectedSessionId
+            && lhs.showSourceBadges == rhs.showSourceBadges
+            && lhs.externalHoverObservable === rhs.externalHoverObservable
+            && (lhs.externalHoverBinding != nil) == (rhs.externalHoverBinding != nil)
+            && lhs.externalHoveredSnapshot == rhs.externalHoveredSnapshot
+    }
+
+    private var activeHoverObservable: SessionHoverObservable {
+        externalHoverObservable ?? fallbackHoverBox.observable
+    }
+
+    var body: some View {
+        let hoverObs = activeHoverObservable
+        VStack(alignment: .leading, spacing: 6) {
+            PlateHeaderRow(index: "04.1", title: loc("agentRadarTitle")) {
+                AgentRadarTPSBadge(sessionStore: sessionStore)
+                AgentRadarHeaderTrailing(
+                    nodesById: nodesById,
+                    hubCount: layout.hubs.count,
+                    nodeCount: layout.nodes.count,
+                    showSourceBadges: showSourceBadges,
+                    useExternalBinding: externalHoverBinding != nil,
+                    externalHoveredId: externalHoveredSnapshot,
+                    hoverObservable: hoverObs
+                )
+            }
+            .frame(height: 12)
+            radarStage(hoverObservable: hoverObs)
+                .frame(height: 152)
+                .background(theme.surface.opacity(theme.isDark ? 0.88 : 0.65))
+                .overlay(Rectangle().stroke(theme.hairline, lineWidth: 0.85).allowsHitTesting(false))
+                .overlay(CornerReticleOverlay(color: theme.reticle.opacity(0.65), length: 6, lineWidth: 0.85))
+        }
+        .padding(.horizontal, 14).padding(.vertical, 10)
+        .onChange(of: selectedSessionId) { nextId in
+            let currentHovered = externalHoverBinding?.wrappedValue ?? hoverObs.hoveredSessionId
+            guard let id = nextId, currentHovered != id, let m = sessions.first(where: { $0.sessionId == id }) else { return }
+            CraftEngine.shared.perform(m.status == .waiting ? .radarAlertLock : .radarBeaconLock, enabled: hapticsEnabled)
+        }
+    }
+
+    private func radarStage(hoverObservable: SessionHoverObservable) -> some View {
+        let animateBusy = TelemetryAnimationGate.shouldAnimate(active: anyBusy, panelVisible: isPanelVisible, reduceMotion: reduceMotion, staticRender: isStaticRender)
+        let busyTargets = animateBusy ? busyTargetsBase : []
+        let confirmTag = loc("badgeConfirm"), inputTag = loc("badgeInput"), doneTag = loc("badgeDone")
+        let showStaticBusy = anyBusy && !animateBusy
+        let artKey = TelemetryArtKey(
+            "liveRadar",
+            ints: [layout.nodes.count, showStaticBusy ? 1 : 0, showSourceBadges ? 1 : 0, artHash],
+            strings: [confirmTag, inputTag, doneTag],
+            theme: theme.cacheKey
+        )
+        let doneSnapshot = doneUnseen
 
         return GeometryReader { geo in
             let (w, h) = (geo.size.width, geo.size.height)
             ZStack(alignment: .topLeading) {
                 CachedTelemetryArtwork(key: artKey, width: w, height: h) {
-                    radarStaticCanvas(layout: layout, confirmTag: confirmTag, inputTag: inputTag, doneTag: doneTag, showStaticBusyRing: showStaticBusy)
+                    radarStaticCanvas(layout: layout, confirmTag: confirmTag, inputTag: inputTag, doneTag: doneTag, showStaticBusyRing: showStaticBusy, doneUnseen: doneSnapshot)
                 }
                 .allowsHitTesting(false)
 
@@ -133,43 +268,32 @@ struct AgentTelemetryRadarView: View {
                     .allowsHitTesting(false)
                 }
 
-                if let activeId = hoveredSessionId ?? selectedSessionId, let activeNode = layout.nodes.first(where: { $0.id == activeId }) {
-                    radarActiveOverlay(node: activeNode).allowsHitTesting(false)
-                }
+                AgentRadarActiveOverlay(
+                    nodesById: nodesById,
+                    selectedSessionId: selectedSessionId,
+                    useExternalBinding: externalHoverBinding != nil,
+                    externalHoveredId: externalHoveredSnapshot,
+                    hoverObservable: hoverObservable
+                )
+                .allowsHitTesting(false)
 
-                Color.clear.frame(width: w, height: h).contentShape(Rectangle())
-                    .onContinuousHover(coordinateSpace: .local) { phase in
-                        if case .active(let pt) = phase {
-                            let hit = InstrumentMath.hitTestRadarNode(x: Double(pt.x), y: Double(pt.y), width: Double(w), height: Double(h), nodes: interactive, maxRadius: 20)
-                            if hoveredSessionId != hit?.id {
-                                hoveredSessionId = hit?.id
-                                if let hit { CraftEngine.shared.perform(hit.session.status == .waiting ? .radarAlertLock : .radarBeaconLock, enabled: hapticsEnabled) }
-                            }
-                            PointingCursorCoordinator.shared.setPointing(hit != nil, token: "session-radar")
-                        } else {
-                            hoveredSessionId = nil
-                            PointingCursorCoordinator.shared.setPointing(false, token: "session-radar")
-                        }
-                    }
-                    .onTapGesture(coordinateSpace: .local) { pt in
-                        if let hit = InstrumentMath.hitTestRadarNode(x: Double(pt.x), y: Double(pt.y), width: Double(w), height: Double(h), nodes: interactive, maxRadius: 20) {
-                            CraftEngine.shared.perform(.radarJumpEngage, enabled: hapticsEnabled)
-                            sessionStore.jump(hit.session)
-                        }
-                    }
-                    .onDisappear {
-                        PointingCursorCoordinator.shared.setPointing(false, token: "session-radar")
-                        hoveredSessionId = nil
-                    }
+                AgentRadarHitLayer(
+                    width: w,
+                    height: h,
+                    interactiveNodes: interactiveNodes,
+                    visibleSessionIds: visibleSessionIds,
+                    sessionStore: sessionStore,
+                    hoverObservable: hoverObservable,
+                    externalHoverBinding: externalHoverBinding
+                )
             }
         }
     }
 
     private func radarStaticCanvas(
-        layout: SessionRadarLayout, confirmTag: String, inputTag: String, doneTag: String, showStaticBusyRing: Bool
+        layout: SessionRadarLayout, confirmTag: String, inputTag: String, doneTag: String, showStaticBusyRing: Bool, doneUnseen: Set<String>
     ) -> some View {
-        let doneUnseen = sessionStore.doneUnseen
-        return Canvas { context, size in
+        Canvas { context, size in
             var ctx = context
             drawRadarStatic(in: &ctx, size: size, layout: layout, confirmTag: confirmTag, inputTag: inputTag, doneTag: doneTag, showStaticBusyRing: showStaticBusyRing, doneUnseen: doneUnseen)
         }
@@ -346,19 +470,184 @@ struct AgentTelemetryRadarView: View {
         ctx.stroke(ch, with: .color(color.opacity(crossAlpha * alpha)), lineWidth: 0.6)
     }
 
-    private func radarActiveOverlay(node: RadarNode) -> some View {
-        Canvas { ctx, size in
-            let np = CGPoint(x: CGFloat(node.pos.x) * size.width, y: CGFloat(node.pos.y) * size.height)
-            let hp = CGPoint(x: CGFloat(node.hubPos.x) * size.width, y: CGFloat(node.hubPos.y) * size.height)
-            let isWait = (node.session.status == .waiting), col = isWait ? theme.signalAmber : theme.accent, lockR: CGFloat = isWait ? 13.5 : 10.5
-            if theme.isDark { ctx.strokeLine(CGPoint(x: 4, y: np.y), CGPoint(x: size.width - 4, y: np.y), color: col.opacity(0.18), lineWidth: 0.5) }
-            ctx.fillCircle(at: np, radius: lockR + 5.0, color: col.opacity(theme.isDark ? 0.11 : 0.055))
-            ctx.fillCircle(at: np, radius: lockR + 1.5, color: col.opacity(theme.isDark ? 0.16 : 0.08))
-            ctx.strokeLine(hp, np, color: col.opacity(0.88), lineWidth: 1.1)
-            var hairs = Path()
-            hairs.addCrosshair(at: np, inner: lockR + 1.5, outer: lockR + 14.0, in: CGRect(x: 2, y: 2, width: size.width - 4, height: size.height - 4))
-            ctx.stroke(hairs, with: .color(col.opacity(0.60)), lineWidth: 0.65)
-            ctx.strokeReticle(at: np, radius: lockR, arm: 3.8, color: col, lineWidth: 0.95)
+}
+
+// MARK: - Isolated Narrow Radar Subviews (Zero Outer-Body Hover Invalidation)
+
+private struct AgentRadarTPSBadge: View {
+    @ObservedObject var sessionStore: SessionStore
+    @Environment(\.localizer) private var loc
+    @Environment(\.agyTheme) private var theme
+
+    var body: some View {
+        let tps = sessionStore.liveTPS
+        if tps.isWorking {
+            HStack(spacing: 4) {
+                TPSSparklineCanvas(
+                    samples: tps.sparkline,
+                    accent: theme.accent,
+                    baselineColor: theme.hairline.opacity(theme.isDark ? 0.72 : 0.60),
+                    isDark: theme.isDark
+                )
+                .equatable().frame(width: 36, height: 12)
+                monoText(
+                    tps.isPrefillThinking ? "THINK" : LiveTPSTracker.formatCompactTPS(tps.currentTPS),
+                    8, weight: .semibold, color: theme.accent, tabular: true
+                )
+            }
+            .help(liveTPSTooltip(tps)).fixedSize()
+            Rectangle().fill(theme.hairlineStrong.opacity(0.75)).frame(width: 0.75, height: 8)
         }
+    }
+
+    private func liveTPSTooltip(_ s: LiveTPSSnapshot) -> String {
+        let cur = s.isPrefillThinking ? "THINK" : LiveTPSTracker.formatCompactTPS(s.currentTPS)
+        let peak = LiveTPSTracker.formatCompactTPS(s.peakTPS)
+        var parts = [loc("liveTpsHelp"), s.peakTPS >= 0.5 ? "\(cur) (\(loc("peakTag")) \(peak))" : cur]
+        if s.thinkingSessionCount > 0 {
+            parts.append(s.thinkingSessionCount == 1 ? "THINK" : "THINK ×\(s.thinkingSessionCount)")
+        }
+        if s.activeSubagentCount > 0 {
+            parts.append(s.activeSubagentCount == 1 ? loc("liveTpsSubagentSuffixOne") : String(format: loc("liveTpsSubagentSuffixFmt"), s.activeSubagentCount))
+        }
+        return parts.joined(separator: " · ")
+    }
+}
+
+private struct AgentRadarHeaderTrailing: View {
+    let nodesById: [String: RadarNode]
+    let hubCount: Int
+    let nodeCount: Int
+    let showSourceBadges: Bool
+    let useExternalBinding: Bool
+    let externalHoveredId: String?
+    @ObservedObject var hoverObservable: SessionHoverObservable
+
+    @Environment(\.agyTheme) private var theme
+    @Environment(\.telemetryStaticRender) private var isStaticRender
+
+    var body: some View {
+        let hid: String? = isStaticRender ? nil : (useExternalBinding ? externalHoveredId : hoverObservable.hoveredSessionId)
+        Group {
+            if let hid, let node = nodesById[hid] {
+                let srcPrefix = showSourceBadges ? "\(node.session.source.badgeCode) · " : ""
+                monoText(
+                    "\(srcPrefix)PID \(node.session.pid) · \(node.workspaceLabel.uppercased())\(node.surfaceCode.map { " · \($0)" } ?? "") ↗",
+                    8, weight: .semibold, color: node.session.status == .waiting ? theme.signalAmber : theme.accent, tabular: true
+                )
+                .lineLimit(1).truncationMode(.tail)
+            } else {
+                monoText(
+                    String(format: "%02d HUBS · %02d NODES", hubCount, nodeCount),
+                    8, color: theme.inkMuted, tabular: true
+                )
+                .fixedSize()
+            }
+        }
+        .frame(height: 12)
+    }
+}
+
+private struct AgentRadarActiveOverlay: View {
+    let nodesById: [String: RadarNode]
+    let selectedSessionId: String?
+    let useExternalBinding: Bool
+    let externalHoveredId: String?
+    @ObservedObject var hoverObservable: SessionHoverObservable
+
+    @Environment(\.agyTheme) private var theme
+    @Environment(\.telemetryStaticRender) private var isStaticRender
+
+    var body: some View {
+        let hoveredId: String? = isStaticRender ? nil : (useExternalBinding ? externalHoveredId : hoverObservable.hoveredSessionId)
+        if let activeId = hoveredId ?? selectedSessionId, let node = nodesById[activeId] {
+            Canvas { ctx, size in
+                let np = CGPoint(x: CGFloat(node.pos.x) * size.width, y: CGFloat(node.pos.y) * size.height)
+                let hp = CGPoint(x: CGFloat(node.hubPos.x) * size.width, y: CGFloat(node.hubPos.y) * size.height)
+                let isWait = (node.session.status == .waiting), col = isWait ? theme.signalAmber : theme.accent, lockR: CGFloat = isWait ? 13.5 : 10.5
+                if theme.isDark { ctx.strokeLine(CGPoint(x: 4, y: np.y), CGPoint(x: size.width - 4, y: np.y), color: col.opacity(0.18), lineWidth: 0.5) }
+                ctx.fillCircle(at: np, radius: lockR + 5.0, color: col.opacity(theme.isDark ? 0.11 : 0.055))
+                ctx.fillCircle(at: np, radius: lockR + 1.5, color: col.opacity(theme.isDark ? 0.16 : 0.08))
+                ctx.strokeLine(hp, np, color: col.opacity(0.88), lineWidth: 1.1)
+                var hairs = Path()
+                hairs.addCrosshair(at: np, inner: lockR + 1.5, outer: lockR + 14.0, in: CGRect(x: 2, y: 2, width: size.width - 4, height: size.height - 4))
+                ctx.stroke(hairs, with: .color(col.opacity(0.60)), lineWidth: 0.65)
+                ctx.strokeReticle(at: np, radius: lockR, arm: 3.8, color: col, lineWidth: 0.95)
+            }
+        }
+    }
+}
+
+private struct AgentRadarHitLayer: View {
+    let width: CGFloat
+    let height: CGFloat
+    let interactiveNodes: [RadarNode]
+    let visibleSessionIds: Set<String>?
+    let sessionStore: SessionStore
+    let hoverObservable: SessionHoverObservable
+    let externalHoverBinding: Binding<String?>?
+
+    @Environment(\.telemetryPanelVisible) private var isPanelVisible
+    @Environment(\.telemetryStaticRender) private var isStaticRender
+    @Environment(\.craftHapticsEnabled) private var hapticsEnabled
+
+    private var interactiveNodeIds: Set<String> {
+        Set(interactiveNodes.map(\.id))
+    }
+
+    var body: some View {
+        Color.clear.frame(width: width, height: height).contentShape(Rectangle())
+            .onContinuousHover(coordinateSpace: .local) { phase in
+                if case .active(let pt) = phase {
+                    let hit = InstrumentMath.hitTestRadarNode(
+                        x: Double(pt.x), y: Double(pt.y),
+                        width: Double(width), height: Double(height),
+                        nodes: interactiveNodes, maxRadius: 20
+                    )
+                    let changed = hoverObservable.setRadarHover(hit?.id, visibleIds: visibleSessionIds)
+                    if let binding = externalHoverBinding {
+                        let resolved = hoverObservable.hoveredSessionId
+                        if binding.wrappedValue != resolved { binding.wrappedValue = resolved }
+                    }
+                    if changed, let hit {
+                        CraftEngine.shared.perform(hit.session.status == .waiting ? .radarAlertLock : .radarBeaconLock, enabled: hapticsEnabled && !isStaticRender)
+                    }
+                } else {
+                    hoverObservable.endHover()
+                    if let binding = externalHoverBinding, binding.wrappedValue != nil {
+                        binding.wrappedValue = nil
+                    }
+                }
+            }
+            .onTapGesture(coordinateSpace: .local) { pt in
+                if let hit = InstrumentMath.hitTestRadarNode(
+                    x: Double(pt.x), y: Double(pt.y),
+                    width: Double(width), height: Double(height),
+                    nodes: interactiveNodes, maxRadius: 20
+                ) {
+                    CraftEngine.shared.perform(.radarJumpEngage, enabled: hapticsEnabled && !isStaticRender)
+                    sessionStore.jump(hit.session)
+                }
+            }
+            .onChange(of: interactiveNodeIds) { nextIds in
+                hoverObservable.reconcile(visibleIds: nextIds)
+                if let binding = externalHoverBinding, let cur = binding.wrappedValue, !nextIds.contains(cur) {
+                    binding.wrappedValue = nil
+                }
+            }
+            .onChange(of: isPanelVisible) { visible in
+                if !visible {
+                    hoverObservable.endHover()
+                    if let binding = externalHoverBinding, binding.wrappedValue != nil {
+                        binding.wrappedValue = nil
+                    }
+                }
+            }
+            .onDisappear {
+                hoverObservable.endHover()
+                if let binding = externalHoverBinding, binding.wrappedValue != nil {
+                    binding.wrappedValue = nil
+                }
+            }
     }
 }

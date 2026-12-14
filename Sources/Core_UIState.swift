@@ -271,6 +271,7 @@ public struct BoundedLRUState<Key: Hashable, Value> {
     private var order: [Key] = []
     public init(maxEntries: Int) { self.maxEntries = max(1, maxEntries) }
     public var count: Int { entries.count }
+    public var keysInLRUOrder: [Key] { order }
 
     public mutating func get(_ key: Key) -> Value? {
         guard let hit = entries[key] else { return nil }
@@ -287,21 +288,43 @@ public struct BoundedLRUState<Key: Hashable, Value> {
         while order.count > maxEntries { entries.removeValue(forKey: order.removeFirst()) }
     }
     public mutating func trim(to maxCount: Int) {
+        trim(to: maxCount, keeping: [])
+    }
+    public mutating func trim(to maxCount: Int, keeping protectedKeys: Set<Key>) {
         let target = max(0, maxCount)
-        guard target > 0 else {
-            removeAll()
+        if protectedKeys.isEmpty {
+            guard target > 0 else {
+                removeAll()
+                return
+            }
+            guard order.count > target else { return }
+            let n = order.count - target
+            for key in order.prefix(n) { entries.removeValue(forKey: key) }
+            order.removeFirst(n)
             return
         }
         guard order.count > target else { return }
-        let n = order.count - target
-        for key in order.prefix(n) { entries.removeValue(forKey: key) }
-        order.removeFirst(n)
+        var remaining = order.count
+        var kept: [Key] = []
+        kept.reserveCapacity(max(target, min(order.count, protectedKeys.count)))
+        for key in order {
+            if remaining > target && !protectedKeys.contains(key) {
+                entries.removeValue(forKey: key)
+                remaining -= 1
+            } else {
+                kept.append(key)
+            }
+        }
+        order = kept
     }
     public mutating func removeAll() {
         entries.removeAll()
         order.removeAll()
     }
 }
+
+extension BoundedLRUState: Equatable where Value: Equatable {}
+extension BoundedLRUState: Sendable where Key: Sendable, Value: Sendable {}
 
 public enum TelemetryAnimationGate {
     public static func shouldAnimate(active: Bool = true, panelVisible: Bool, reduceMotion: Bool, staticRender: Bool) -> Bool {

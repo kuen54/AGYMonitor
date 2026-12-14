@@ -363,6 +363,70 @@ struct UIStateTests {
         #expect(lru.get("g") == 7)
     }
 
+    @Test("BoundedLRUState.trim(to:keeping:) protects pinned keys while evicting oldest unprotected entries in LRU order")
+    func boundedLRUProtectedTrimBehavior() {
+        var lru = BoundedLRUState<String, Int>(maxEntries: 8)
+        for (idx, k) in ["a", "b", "c", "d", "e", "f"].enumerated() {
+            lru.set(idx + 1, for: k)
+        }
+        // Order oldest -> newest: ["a", "b", "c", "d", "e", "f"]
+        // Protect oldest "a" and middle "c"; trim to 3 -> must evict oldest unprotected ("b", "d", "e"), keeping ["a", "c", "f"]
+        lru.trim(to: 3, keeping: ["a", "c"])
+        #expect(lru.count == 3)
+        #expect(lru.keysInLRUOrder == ["a", "c", "f"])
+        #expect(lru.get("b") == nil)
+        #expect(lru.get("d") == nil)
+        #expect(lru.get("e") == nil)
+        #expect(lru.get("a") == 1)
+        #expect(lru.get("c") == 3)
+        #expect(lru.get("f") == 6)
+
+        // When more present keys are protected than maxCount, all present protected keys stay and unprotected keys are evicted
+        lru.set(7, for: "g")
+        lru.set(8, for: "h")
+        // Order: ["a", "c", "f", "g", "h"]
+        lru.trim(to: 2, keeping: ["a", "c", "f", "missing"])
+        #expect(lru.count == 3)
+        #expect(lru.keysInLRUOrder == ["a", "c", "f"])
+        #expect(lru.get("g") == nil)
+        #expect(lru.get("h") == nil)
+
+        // trim(to: 0, keeping: non-empty) evicts unprotected entries while keeping present protected keys
+        lru.set(9, for: "i")
+        lru.trim(to: 0, keeping: ["c", "missing"])
+        #expect(lru.count == 1)
+        #expect(lru.keysInLRUOrder == ["c"])
+        #expect(lru.get("c") == 3)
+
+        // trim(to: 0, keeping: absent-only) empties completely
+        lru.trim(to: 0, keeping: ["not-present"])
+        #expect(lru.count == 0)
+        #expect(lru.keysInLRUOrder.isEmpty)
+
+        // removeAll() clears everything unconditionally
+        lru.set(10, for: "j")
+        lru.removeAll()
+        #expect(lru.count == 0)
+    }
+
+    @Test("BoundedLRUState conforms to Equatable and Sendable when Key and Value do")
+    func boundedLRUEquatableAndSendable() {
+        func assertSendable<T: Sendable>(_: T) {}
+        var a = BoundedLRUState<String, Int>(maxEntries: 4)
+        var b = BoundedLRUState<String, Int>(maxEntries: 4)
+        a.set(1, for: "x")
+        a.set(2, for: "y")
+        b.set(1, for: "x")
+        b.set(2, for: "y")
+        #expect(a == b)
+        // Reordering via get changes LRU order and therefore state equality
+        _ = a.get("x")
+        #expect(a != b)
+        _ = b.get("x")
+        #expect(a == b)
+        assertSendable(a)
+    }
+
     @Test("TelemetryAnimationGate enforces 0Hz when hidden, reduced-motion, static, or inactive")
     func animationGateMatrix() {
         #expect(TelemetryAnimationGate.shouldAnimate(active: true, panelVisible: true, reduceMotion: false, staticRender: false))
@@ -636,5 +700,172 @@ struct UIStateTests {
         // 5. Degenerate / non-finite heights fall back cleanly without trapping
         #expect(PanelHeightBudget.maxContentHeight(hostAvailableHeight: .nan, isNotch: true) >= PanelHeightBudget.minContentHeight)
         #expect(PanelHeightBudget.maxContentHeight(hostAvailableHeight: 120, isNotch: true) == PanelHeightBudget.minContentHeight)
+    }
+
+    @Test("ChartInspectionState preserves target on same-scope sync, deduplicates identical targets, and preserves scope on reset")
+    func chartInspectionScopeSyncDeduplicationAndReset() {
+        var insp = ChartInspectionState<String, String>(scope: "mission-A")
+        #expect(insp.scope == "mission-A")
+        #expect(insp.target == nil)
+
+        // Same-scope sync returns false even when target is nil
+        #expect(insp.syncScope("mission-A") == false)
+
+        // Setting a target and re-setting the identical target preserves strict value equality (dedup invariant)
+        insp.setTarget("worker-1")
+        let snapshot = insp
+        insp.setTarget("worker-1")
+        #expect(insp == snapshot)
+        #expect(insp.target == "worker-1")
+
+        // Same-scope sync while hovering MUST NOT drop the active target
+        #expect(insp.syncScope("mission-A") == false)
+        #expect(insp.target == "worker-1")
+
+        // Switching target within same scope updates target while preserving scope
+        insp.setTarget("worker-2")
+        #expect(insp != snapshot)
+        #expect(insp.scope == "mission-A")
+        #expect(insp.target == "worker-2")
+
+        // reset() clears target only and preserves scope; repeated reset() is idempotent
+        insp.reset()
+        #expect(insp.scope == "mission-A")
+        #expect(insp.target == nil)
+        let afterReset = insp
+        insp.reset()
+        #expect(insp == afterReset)
+
+        // Scope change returns true even when target is already nil, and atomically clears non-nil target
+        #expect(insp.syncScope("mission-B") == true)
+        #expect(insp.scope == "mission-B")
+        #expect(insp.target == nil)
+
+        insp.setTarget("worker-9")
+        #expect(insp.syncScope("mission-C") == true)
+        #expect(insp.scope == "mission-C")
+        #expect(insp.target == nil)
+    }
+
+    @Test("ModelFocusState enforces dual-axis precedence, selective reconcile per axis, and atomic reset")
+    func modelFocusDualAxisArbitrationEdgeCases() {
+        var focus = ModelFocusState()
+        #expect(focus.columnHoveredId == nil)
+        #expect(focus.rowHoveredId == nil)
+        #expect(focus.effectiveFocusedId == nil)
+
+        // Row hover sets effective focus; switching rows ignores stale exit from previous row
+        focus.setRowHover("carbon", inside: true)
+        #expect(focus.effectiveFocusedId == "carbon")
+        focus.setRowHover("argon", inside: true)
+        #expect(focus.rowHoveredId == "argon")
+        #expect(focus.effectiveFocusedId == "argon")
+        focus.setRowHover("carbon", inside: false)
+        #expect(focus.rowHoveredId == "argon")
+
+        // Column hover overrides row hover; updating row while column is active does not steal focus
+        focus.setColumnHover("neon")
+        #expect(focus.effectiveFocusedId == "neon")
+        focus.setRowHover("flash", inside: true)
+        #expect(focus.rowHoveredId == "flash")
+        #expect(focus.effectiveFocusedId == "neon")
+
+        // Reconciling out ONLY the column model falls back cleanly to surviving row focus
+        focus.reconcile(validIds: ["flash", "claude"])
+        #expect(focus.columnHoveredId == nil)
+        #expect(focus.rowHoveredId == "flash")
+        #expect(focus.effectiveFocusedId == "flash")
+
+        // Reconciling out ONLY the row model preserves surviving column focus
+        focus.setColumnHover("claude")
+        #expect(focus.effectiveFocusedId == "claude")
+        focus.reconcile(validIds: ["claude", "carbon"])
+        #expect(focus.columnHoveredId == "claude")
+        #expect(focus.rowHoveredId == nil)
+        #expect(focus.effectiveFocusedId == "claude")
+
+        // Passing nil to setRowHover(..., inside: false) does not clobber active row; inside: true clears row
+        focus.setRowHover("carbon", inside: true)
+        focus.setRowHover(nil, inside: false)
+        #expect(focus.rowHoveredId == "carbon")
+        focus.setRowHover(nil, inside: true)
+        #expect(focus.rowHoveredId == nil)
+
+        // Empty validIds clears everything; reset() clears both populated axes atomically
+        focus.setRowHover("carbon", inside: true)
+        focus.reconcile(validIds: [])
+        #expect(focus.columnHoveredId == nil && focus.rowHoveredId == nil && focus.effectiveFocusedId == nil)
+
+        focus.setColumnHover("carbon")
+        focus.setRowHover("argon", inside: true)
+        focus.reset()
+        #expect(focus == ModelFocusState())
+    }
+
+    @Test("BoundedLRUState enforces active-key protection, recency promotion on get/set, and unconditional removeAll")
+    func boundedLRUActiveProtectionAndRecencyEdgeCases() {
+        // maxEntries <= 0 clamps cleanly to capacity 1
+        var single = BoundedLRUState<String, Int>(maxEntries: 0)
+        #expect(single.maxEntries == 1)
+        single.set(10, for: "a")
+        single.set(20, for: "b")
+        #expect(single.count == 1)
+        #expect(single.keysInLRUOrder == ["b"])
+        #expect(single.get("a") == nil)
+        #expect(single.get("b") == 20)
+
+        // Repeated access & in-place value overwrite promote recency without duplicating keys
+        var lru = BoundedLRUState<String, Int>(maxEntries: 6)
+        for (idx, k) in ["k1", "k2", "k3", "k4", "k5"].enumerated() {
+            lru.set(idx + 1, for: k)
+        }
+        // Missing key lookup must not disturb order
+        #expect(lru.get("missing") == nil)
+        #expect(lru.keysInLRUOrder == ["k1", "k2", "k3", "k4", "k5"])
+
+        // Repeated get on k1 promotes it to MRU; repeated get when already MRU is a stable no-op
+        #expect(lru.get("k1") == 1)
+        #expect(lru.get("k1") == 1)
+        #expect(lru.keysInLRUOrder == ["k2", "k3", "k4", "k5", "k1"])
+
+        // Overwriting existing key k2 updates value, promotes to MRU, and keeps count == 5
+        lru.set(200, for: "k2")
+        #expect(lru.count == 5)
+        #expect(lru.keysInLRUOrder == ["k3", "k4", "k5", "k1", "k2"])
+        #expect(lru.get("k2") == 200)
+
+        // Protected trim with maxCount == 0 keeps ONLY present protected keys in exact relative LRU order
+        lru.trim(to: 0, keeping: ["k3", "k1", "absent"])
+        #expect(lru.count == 2)
+        #expect(lru.keysInLRUOrder == ["k3", "k1"])
+        #expect(lru.get("k4") == nil && lru.get("k5") == nil && lru.get("k2") == nil)
+
+        // protectedKeys.count > maxCount when all protected keys are present: all protected survive, unprotected evicted oldest-first
+        lru.set(6, for: "k6")
+        lru.set(7, for: "k7")
+        // Order: ["k3", "k1", "k6", "k7"]
+        lru.trim(to: 1, keeping: ["k3", "k1", "k7"])
+        #expect(lru.count == 3)
+        #expect(lru.keysInLRUOrder == ["k3", "k1", "k7"])
+        #expect(lru.get("k6") == nil)
+
+        // protectedKeys.count > maxCount when only 1 protected key is actually present -> target maxCount is respected
+        lru.set(8, for: "k8")
+        lru.set(9, for: "k9")
+        // Order: ["k3", "k1", "k7", "k8", "k9"]
+        lru.trim(to: 2, keeping: ["k3", "missingA", "missingB", "missingC"])
+        #expect(lru.count == 2)
+        #expect(lru.keysInLRUOrder == ["k3", "k9"])
+        #expect(lru.get("k1") == nil && lru.get("k7") == nil && lru.get("k8") == nil)
+
+        // removeAll clears everything unconditionally even after protected trims, and cache remains reusable
+        lru.removeAll()
+        #expect(lru.count == 0)
+        #expect(lru.keysInLRUOrder.isEmpty)
+        #expect(lru.get("k3") == nil && lru.get("k9") == nil)
+        lru.trim(to: 0, keeping: ["k3"])
+        #expect(lru.count == 0)
+        lru.set(42, for: "fresh")
+        #expect(lru.count == 1 && lru.get("fresh") == 42)
     }
 }
