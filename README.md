@@ -5,7 +5,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/kuen54/AGYMonitor/releases/tag/v3.2.1"><img src="https://img.shields.io/badge/release-v3.2.1-1D4ED8?style=flat-square" alt="Release v3.2.1"/></a>
+  <a href="https://github.com/kuen54/AGYMonitor/releases/tag/v3.3.0"><img src="https://img.shields.io/badge/release-v3.3.0-1D4ED8?style=flat-square" alt="Release v3.3.0"/></a>
   <img src="https://img.shields.io/badge/macOS-13%2B%20Universal-111111?style=flat-square" alt="macOS 13+ Universal"/>
   <img src="https://img.shields.io/badge/runtime-Zero%20Python-0F766E?style=flat-square" alt="Zero Python Native Binary"/>
   <img src="https://img.shields.io/badge/tokens-0%20extra-0F766E?style=flat-square" alt="Zero Extra Tokens"/>
@@ -14,7 +14,7 @@
 </p>
 
 <p align="center">
-  <a href="#english">English</a> · <a href="#中文">中文</a> · <a href="https://github.com/kuen54/AGYMonitor/releases/tag/v3.2.1">Download v3.2.1</a>
+  <a href="#english">English</a> · <a href="#中文">中文</a> · <a href="https://github.com/kuen54/AGYMonitor/releases/tag/v3.3.0">Download v3.3.0</a>
 </p>
 
 <p align="center">
@@ -73,11 +73,12 @@ Antigravity runs across multiple surfaces — the `agy` CLI in your terminal, An
 
 `AGYMonitor` aggregates every Antigravity surface on disk into one lightweight native macOS status item (or notch pill).
 
-### What's new in v3.2.1
+### What's new in v3.3.0
 
-- **120Hz ProMotion Continuous Ridge Glide & Pure GPU Hover Engine** — Replaced SwiftUI `.onContinuousHover` / per-frame `Canvas` redraws across **Cost**, **Tokens**, **Classic Daily**, **Month Elevation**, **Year Contour**, and **Year Heatmap** with native AppKit `NSTrackingArea` + CoreAnimation GPU layers and lazily cached `@2x CGImage` HUD/header badges (`0` SwiftUI `body` evaluations during sweeps, `1–17 µs/frame` GPU updates). Cost & Tokens plots now glide continuously pixel-by-pixel along the Hermite ridge spline at **120.0Hz** via an on-demand `CADisplayLink` (`preferredFrameRateRange: 80...120`, auto-pausing to `0%` CPU after `120ms` stillness), backed by `.latencyCritical` activity shields so passive Notch hover stays 120Hz even while AGYMonitor remains in the background.
+- **120Hz ProMotion Continuous Ridge Glide & Pure GPU Hover Engine** — Replaced SwiftUI `.onContinuousHover` / per-frame `Canvas` redraws across **Cost**, **Tokens**, **Classic Daily**, **Month Elevation**, **Year Contour**, and **Year Heatmap** with native AppKit `NSTrackingArea` + CoreAnimation GPU layers and lazily cached `@2x CGImage` HUD/header badges (`0` SwiftUI `body` evaluations during sweeps, `1–24 µs/frame` GPU updates). Cost & Tokens plots now glide continuously pixel-by-pixel along the Hermite ridge spline at **120.0Hz** via an on-demand `CADisplayLink` (`preferredFrameRateRange: 80...120`, auto-pausing to `0%` CPU after `120ms` stillness), backed by `.latencyCritical` activity shields so passive Notch hover stays 120Hz even while AGYMonitor remains in the background.
 - **High-Speed CoreGraphics Rasterization & Global `.equatable()` Firewalls** — Ported heavy stipple, contour, sankey ribbon, lithology, and heatmap static backdrops from synchronous `ImageRenderer` to direct CoreGraphics `CGContext` rendering (`3.6×–7.8×` faster cold draws, all `<= 2.9 ms` `@2x`), added active-tab LRU retention across idle trims, isolated `focusedModelId` and `UsageStore` broadcasts with strict `.equatable()` boundaries (including midnight rollover protection), and staggered non-critical panel-open refreshes by `160ms`.
 - **Notch Compositing & Window Efficiency** — Replaced SwiftUI `.clipShape(NotchShape)` with an `Animatable` single root `CAShapeLayer` mask (`73 → 1` WindowServer mask layers), replaced 12 hidden SwiftUI shortcut buttons with a native local `NSEvent` key monitor (`12 → 0` focus proxies, `-70` total layers), switched the footer refresh spinner from 20fps `TimelineView` to pure GPU CoreAnimation, aligned Force Touch haptics to `.default`, and added zero-allocation `NotchController` `.mouseMoved` fast paths.
+- **Modular `GPUChartEngine` & Single-Source View Architecture** — Consolidated all CoreAnimation/CoreGraphics rasterization, bounded `CTLine` text caching, and the unified `ChartTrackingOverlayNSView` base class into `GPUChartEngine.swift`, split monolithic view files into dedicated focused modules (`Views_SignalPlot.swift`, `Views_DailyChart.swift`, `Views_TimePolar.swift`, `Views_TimeElevation.swift`), and unified live GPU + static `SpecimenExporter` overlay geometry.
 
 ### What's new in v3.2.0
 
@@ -283,11 +284,12 @@ Antigravity 同时运行在多个入口：终端里的 `agy` CLI、Antigravity 2
 
 `AGYMonitor` 将本机所有 Antigravity 数据源汇总到一个轻量的菜单栏图标（或屏幕刘海悬浮条）中。
 
-### v3.2.1 核心升级
+### v3.3.0 核心升级
 
-- **120Hz ProMotion 连续贴脊滑行与纯 GPU CoreAnimation 交互引擎**：将 **费用**、**Tokens**、**经典柱状图**、**月度海拔**、**年度等高线** 与 **经典年热力图** 的高频悬停全面从 SwiftUI `.onContinuousHover` / 每帧 `Canvas` 重绘迁移至原生 AppKit `NSTrackingArea` + GPU `CALayer` + 懒缓存 `@2x CGImage` 读数徽章（横扫期间 SwiftUI `body` 重求值 `0` 次，单帧 `1–17 µs`）。Cost / Tokens 曲线通过按需 `CADisplayLink`（`80–120Hz`，静止 `120ms` 自动休眠至 `0%` CPU）沿 Hermite 山脊样条逐像素 **120.0Hz 连续丝滑滑行**，并结合面板展开态 `.latencyCritical` 护航，即使后台未激活态直接划开刘海同样满血 120Hz 跟手。
+- **120Hz ProMotion 连续贴脊滑行与纯 GPU CoreAnimation 交互引擎**：将 **费用**、**Tokens**、**经典柱状图**、**月度海拔**、**年度等高线** 与 **经典年热力图** 的高频悬停全面从 SwiftUI `.onContinuousHover` / 每帧 `Canvas` 重绘迁移至原生 AppKit `NSTrackingArea` + GPU `CALayer` + 懒缓存 `@2x CGImage` 读数徽章（横扫期间 SwiftUI `body` 重求值 `0` 次，单帧 `1–24 µs`）。Cost / Tokens 曲线通过按需 `CADisplayLink`（`80–120Hz`，静止 `120ms` 自动休眠至 `0%` CPU）沿 Hermite 山脊样条逐像素 **120.0Hz 连续丝滑滑行**，并结合面板展开态 `.latencyCritical` 护航，即使后台未激活态直接划开刘海同样满血 120Hz 跟手。
 - **CoreGraphics 高速底图光栅化与全量 `.equatable()` 状态防火墙**：将点阵、等高线、桑基流向、岩性柱与热力矩阵底图由同步 `ImageRenderer` 升级为直接 `CGContext` 渲染（冷渲染提速 `3.6×–7.8×`，全图表 `<= 2.9 ms`），空闲裁剪优先保留当前可见页缓存；为各图表板补齐 `.equatable()` 防火墙与 `focusedModelId` 叶子隔离（含跨午夜刷新保护），并对开窗非关键后台任务做 `160ms` 错峰。
 - **刘海全窗合成减负**：以单根 `Animatable` `CAShapeLayer` 遮罩取代 SwiftUI `.clipShape`（WindowServer 遮罩从 **`73 → 1`**），以原生本地键盘事件监听取代 12 个隐形快捷键按钮（消除 `12` 个焦点代理与 `70` 个多余图层），底部刷新图标改用纯 GPU CoreAnimation 旋转，触感反馈改用 `.default` 帧对齐，并优化 `NotchController` 展开态鼠标快速短路。
+- **模块化 `GPUChartEngine` 与单源视图架构重构**：将全部 CoreAnimation/CoreGraphics 光栅化、有界 `CTLine` 文本缓存与统一 `ChartTrackingOverlayNSView` 追踪基类抽离至 `GPUChartEngine.swift`，将超长图表视图拆分为高内聚独立模块（`Views_SignalPlot.swift`、`Views_DailyChart.swift`、`Views_TimePolar.swift`、`Views_TimeElevation.swift`），并统一实时 GPU 叠层与静态标本导出渲染源。
 
 ### v3.2.0 核心升级
 
