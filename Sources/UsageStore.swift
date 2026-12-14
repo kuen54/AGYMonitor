@@ -62,9 +62,18 @@ class UsageStore: ObservableObject {
     @Published var isPanelVisible = false {
         didSet {
             panelVisibleBox.set(isPanelVisible ? 1 : 0)
-            if isPanelVisible && !oldValue {
-                if selectedTab == .cost { refreshGitOutcomesIfNeeded(force: true) }
-                handlePanelOpenedForCloudSync()
+            guard isPanelVisible != oldValue else { return }
+            panelOpenStaggerWorkItem?.cancel()
+            panelOpenStaggerWorkItem = nil
+            if isPanelVisible {
+                let work = DispatchWorkItem { [weak self] in
+                    guard let self, self.isPanelVisible else { return }
+                    self.panelOpenStaggerWorkItem = nil
+                    if self.selectedTab == .cost { self.refreshGitOutcomesIfNeeded(force: true) }
+                    self.handlePanelOpenedForCloudSync()
+                }
+                panelOpenStaggerWorkItem = work
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.16, execute: work)
             }
         }
     }
@@ -102,6 +111,7 @@ class UsageStore: ObservableObject {
     private var lastGitOutcomeRequestKey: String?
     private var lastGitOutcomeRangeKey: String?
     private var currentWeekStartKey: String?
+    private var panelOpenStaggerWorkItem: DispatchWorkItem?
     private let scannerQueue = DispatchQueue(label: "com.kuen54.AGYMonitor.scanner", qos: .utility)
 
     private final class AtomicIntBox: @unchecked Sendable {
@@ -339,6 +349,10 @@ class UsageStore: ObservableObject {
         }
     }
 
+    deinit {
+        panelOpenStaggerWorkItem?.cancel()
+    }
+
     private func syncViewingNavIfNeeded() {
         guard !isSyncingMonthNav else { return }
         monthNav.setViewing(year: viewingYear, month: viewingMonth)
@@ -349,10 +363,10 @@ class UsageStore: ObservableObject {
 
     private func syncMonthNavToPublished() {
         isSyncingMonthNav = true
-        viewingYear = monthNav.viewingYear
-        viewingMonth = monthNav.viewingMonth
+        assign(\.viewingYear, monthNav.viewingYear)
+        assign(\.viewingMonth, monthNav.viewingMonth)
         isSyncingMonthNav = false
-        selectedWeekMonday = nil
+        assign(\.selectedWeekMonday, nil)
         historicalLoadGate.invalidate()
         syncCostDrillDownScope()
         if selectedTab == .cost { refreshGitOutcomesIfNeeded() }
@@ -594,11 +608,11 @@ class UsageStore: ObservableObject {
     private func reconcileDisabledSourceState(enabled: Set<AgentSource>) {
         for src in AgentSource.allCases where src != .antigravity && !enabled.contains(src) {
             sourceQuotaFetchGens[src, default: QuotaFetchGenerationState()].invalidate()
-            sourceQuotaStates.removeValue(forKey: src)
+            if sourceQuotaStates[src] != nil { sourceQuotaStates.removeValue(forKey: src) }
             lastLiveQuotaEmailBySource.removeValue(forKey: src)
             clearBurnTracks(for: src)
             perSourceCurrentMonth.removeValue(forKey: src)
-            sourceHasLocalData.removeValue(forKey: src)
+            if sourceHasLocalData[src] != nil { sourceHasLocalData.removeValue(forKey: src) }
         }
         for src in dataSources.orderedEnabledSources where src != .antigravity && sourceQuotaStates[src] == nil {
             applyQuotaEvent(.tokenPresenceChanged(SubscriptionQuotaService.shared.hasQuotaCredential(for: src)), for: src)
@@ -1013,11 +1027,16 @@ class UsageStore: ObservableObject {
                 }
             case .restoreDesktop(let path):
                 let exists = WallpaperGenerator.fileExists(atPath: path), ok = exists && WallpaperGenerator.applyDesktopImage(at: URL(fileURLWithPath: path))
-                if ok { craftPreferences.dailyWallpaperEnabled = false }
+                if ok && craftPreferences.dailyWallpaperEnabled { craftPreferences.dailyWallpaperEnabled = false }
                 dispatchWallpaperEvent(.restoreCompleted(succeeded: ok, fileMissing: !exists))
             case .persistPreferences:
-                craftPreferences.lastWallpaperDateKey = wallpaperState.lastAppliedDateKey
-                craftPreferences.previousWallpaperPath = wallpaperState.previousWallpaperPath
+                if craftPreferences.lastWallpaperDateKey != wallpaperState.lastAppliedDateKey
+                    || craftPreferences.previousWallpaperPath != wallpaperState.previousWallpaperPath {
+                    var nextCraft = craftPreferences
+                    nextCraft.lastWallpaperDateKey = wallpaperState.lastAppliedDateKey
+                    nextCraft.previousWallpaperPath = wallpaperState.previousWallpaperPath
+                    craftPreferences = nextCraft
+                }
                 persistCraft()
             }
         }
@@ -1276,16 +1295,16 @@ class UsageStore: ObservableObject {
     }
 
     private func applyLoadedYearDays(_ days: [String: Int]) {
-        yearTimeDays = days
-        yearLoadPhase = .loaded(days)
+        assign(\.yearTimeDays, days)
+        assign(\.yearLoadPhase, .loaded(days))
         syncActiveLoadingFlag()
     }
 
     private func resetYearAndArchive() {
         archiveSweepGate.reset()
         invalidateYearCache()
-        yearTimeDays = nil
-        yearLoadPhase = .idle
+        assign(\.yearTimeDays, nil)
+        assign(\.yearLoadPhase, .idle)
         syncActiveLoadingFlag()
     }
 
@@ -1448,15 +1467,15 @@ class UsageStore: ObservableObject {
     }
 
     private func setDisplayedMonthFields(today t: PeriodUsage?, week w: PeriodUsage?, month m: PeriodUsage?, daily: [DailyUsage]?, time: TimeData?) {
-        today = t
-        week = w
-        month = m
-        dailyBreakdown = daily
-        viewingTimeData = time
+        assign(\.today, t)
+        assign(\.week, w)
+        assign(\.month, m)
+        assign(\.dailyBreakdown, daily)
+        assign(\.viewingTimeData, time)
     }
 
     private func applyHistoricalPhase(_ phase: LoadPhase<HistoricalMonthBundle>) {
-        historicalMonthLoadPhase = phase
+        assign(\.historicalMonthLoadPhase, phase)
         setDisplayedMonthFields(today: nil, week: nil, month: phase.value?.month, daily: phase.value?.dailyBreakdown, time: phase.value?.time)
         syncActiveLoadingFlag()
         if selectedTab == .cost && isPanelVisible { refreshGitOutcomesIfNeeded() }
@@ -1561,8 +1580,8 @@ class UsageStore: ObservableObject {
         }
 
         guard let gen = historicalLoadGate.beginLoad(yearMonth: ym, force: force) else { return }
-        if !force { viewingTimeData = nil }
-        historicalMonthLoadPhase = force ? historicalMonthLoadPhase.transitioningToLoading() : .loading(cached: nil)
+        if !force { assign(\.viewingTimeData, nil) }
+        assign(\.historicalMonthLoadPhase, force ? historicalMonthLoadPhase.transitioningToLoading() : .loading(cached: nil))
         syncActiveLoadingFlag()
         let rangeSpec = AppDate.monthDateRange(year: y, month: m)
         scannerQueue.async { [weak self] in
@@ -1623,7 +1642,7 @@ class UsageStore: ObservableObject {
         if isCurrentMonth {
             if today == nil { loadCacheForCurrentMonth() }
             if currentMonthLoadPhase.value == nil || force {
-                currentMonthLoadPhase = currentMonthLoadPhase.transitioningToLoading()
+                assign(\.currentMonthLoadPhase, currentMonthLoadPhase.transitioningToLoading())
                 syncActiveLoadingFlag()
             }
         } else if force || historicalMonthLoadPhase == .idle { loadHistoricalMonth(force: force) }
@@ -1691,9 +1710,9 @@ class UsageStore: ObservableObject {
             scriptSucceeded: true,
             cached: nil
         )
-        currentMonthData = monthVal
-        currentTimeData = timeVal
-        currentMonthLoadPhase = applyIntermediateLoading ? refreshQueue.phaseForIntermediateResult(phase) : phase
+        assign(\.currentMonthData, monthVal)
+        assign(\.currentTimeData, timeVal)
+        assign(\.currentMonthLoadPhase, applyIntermediateLoading ? refreshQueue.phaseForIntermediateResult(phase) : phase)
         recomputeTimeToday(now: now)
         if isCurrentMonth {
             setDisplayedMonthFields(today: todayVal, week: weekVal, month: monthVal, daily: dailyVal, time: timeVal)
@@ -1738,7 +1757,7 @@ class UsageStore: ObservableObject {
                 saveCache(year: fetchedYear, month: fetchedMonth, data: agy.month, daily: agy.daily, week: agy.week, weekStart: weekStart, time: agy.time)
             }
         }
-        lastUpdate = applyNow
+        assign(\.lastUpdate, applyNow)
         if let ws = weekStart { currentWeekStartKey = ws }
         projectCurrentMonthFromMemory(now: applyNow, applyIntermediateLoading: true, persistRefreshGit: persist)
         completeRefreshQueueAndCheckFollowUp()
@@ -1849,7 +1868,7 @@ class UsageStore: ObservableObject {
                 DispatchQueue.main.async {
                     let c = self.currentMonthLoadPhase.value
                     let failed = UsageStateLogic.classifyCurrentMonth(today: c?.today, week: c?.week, month: nil, dailyBreakdown: c?.dailyBreakdown, time: c?.time, scriptSucceeded: false, cached: c)
-                    self.currentMonthLoadPhase = self.refreshQueue.phaseForIntermediateResult(failed)
+                    self.assign(\.currentMonthLoadPhase, self.refreshQueue.phaseForIntermediateResult(failed))
                     self.completeRefreshQueueAndCheckFollowUp()
                 }
                 return
@@ -1870,7 +1889,7 @@ class UsageStore: ObservableObject {
     private func completeRefreshQueueAndCheckFollowUp() {
         switch refreshQueue.completeAction() {
         case .runFollowUp(let force):
-            currentMonthLoadPhase = currentMonthLoadPhase.transitioningToLoading()
+            assign(\.currentMonthLoadPhase, currentMonthLoadPhase.transitioningToLoading())
             syncActiveLoadingFlag()
             startCurrentMonthScanRefresh(force: force)
         case .idle:
@@ -1900,9 +1919,9 @@ class UsageStore: ObservableObject {
     func loadCacheForCurrentMonth() {
         let now = Date(), y = calYear(now), m = AppDate.gregorian.component(.month, from: now)
         guard let snap = loadCacheSnapshot(year: y, month: m) else {
-            currentTimeData = nil
+            assign(\.currentTimeData, nil)
             setDisplayedMonthFields(today: nil, week: nil, month: nil, daily: nil, time: nil)
-            currentMonthLoadPhase = .loading(cached: nil)
+            assign(\.currentMonthLoadPhase, .loading(cached: nil))
             recomputeTimeToday()
             syncActiveLoadingFlag()
             return
@@ -1916,7 +1935,7 @@ class UsageStore: ObservableObject {
             return d
         }()
         perSourceCurrentMonth[.antigravity] = ScanResults(today: rToday, week: rWeek, month: snap.data, daily: daily, time: snap.time)
-        lastUpdate = snap.lastUpdated
+        assign(\.lastUpdate, snap.lastUpdated)
         if let ws = snap.weekStart { currentWeekStartKey = ws }
         projectCurrentMonthFromMemory(now: now, applyIntermediateLoading: false, persistRefreshGit: false)
         syncActiveLoadingFlag()
@@ -1999,14 +2018,14 @@ class UsageStore: ObservableObject {
 
     func loadYearTime(_ year: Int, force: Bool = false) {
         let clamped = SnapshotFreshnessPolicy.clampedYear(year)
-        viewingTimeYear = clamped
+        assign(\.viewingTimeYear, clamped)
         let cached = yearTimeCache[clamped]
         guard let gen = yearLoadGate.beginLoad(year: clamped, force: force, hasCachedValue: cached != nil) else {
             if let cached = cached { applyLoadedYearDays(cached) }
             return
         }
-        if !force { yearTimeDays = nil }
-        yearLoadPhase = .loading(cached: force ? cached : nil)
+        if !force { assign(\.yearTimeDays, nil) }
+        assign(\.yearLoadPhase, .loading(cached: force ? cached : nil))
         syncActiveLoadingFlag()
         fetchYearTimeOffMain(year: clamped) { [weak self] res in
             guard let self = self else { return }
@@ -2016,8 +2035,8 @@ class UsageStore: ObservableObject {
                 self.storeYearTimeCache(days, for: clamped)
                 self.applyLoadedYearDays(days)
             } else {
-                self.yearLoadPhase = res.scanFailed ? .failed(.scriptFailed, cached: self.yearTimeCache[clamped]) : .loaded([:])
-                self.yearTimeDays = self.yearLoadPhase.value
+                self.assign(\.yearLoadPhase, res.scanFailed ? .failed(.scriptFailed, cached: self.yearTimeCache[clamped]) : .loaded([:]))
+                self.assign(\.yearTimeDays, self.yearLoadPhase.value)
                 self.syncActiveLoadingFlag()
             }
             let now = Date(), curYear = self.calYear(now)
@@ -2038,7 +2057,7 @@ class UsageStore: ObservableObject {
         let weeks = TimeLogic.weeksOfMonth(year: viewingYear, month: viewingMonth)
         guard !weeks.isEmpty else { return }
         let idx = resolvedWeekMonday.flatMap { TimeLogic.weekIndex(of: $0, in: weeks) } ?? 0
-        selectedWeekMonday = weeks[min(max(idx + offset, 0), weeks.count - 1)]
+        assign(\.selectedWeekMonday, weeks[min(max(idx + offset, 0), weeks.count - 1)])
     }
 
     private func fetchMonthData(_ range: String, yearMonth: String, now: Date = Date()) -> (PeriodUsage?, [DailyUsage]?, TimeData?) {

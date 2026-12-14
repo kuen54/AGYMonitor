@@ -822,4 +822,111 @@ struct InstrumentTests {
         #expect(peak?.dayKey == "2026-11-30")
         #expect(peak?.interval.durationSeconds == TimeLogic.longestIntervalSeconds(in: days, dayKeys: rendered))
     }
+
+    @Test("InstrumentMath hit-testing enforces exact boundaries, clamping, tie-breaking, and midnight wraparound")
+    func hitTestingAccuracyAndBoundaryClamping() throws {
+        // 1. nearestDay half-step thresholds & clamping across 28/30/31-day months
+        for daysInMonth in [28, 30, 31] {
+            let span = Double(daysInMonth - 1)
+            for day in 1..<daysInMonth {
+                let beforeHalf = (Double(day - 1) + 0.4999) / span
+                let afterHalf = (Double(day - 1) + 0.5001) / span
+                #expect(InstrumentMath.nearestDay(normalizedX: beforeHalf, daysInMonth: daysInMonth) == day)
+                #expect(InstrumentMath.nearestDay(normalizedX: afterHalf, daysInMonth: daysInMonth) == day + 1)
+            }
+            #expect(InstrumentMath.nearestDay(normalizedX: -100.0, daysInMonth: daysInMonth) == 1)
+            #expect(InstrumentMath.nearestDay(normalizedX: 100.0, daysInMonth: daysInMonth) == daysInMonth)
+        }
+
+        // 2. hitTestBoreholeSlice seam half-open [yStart, yEnd) and inclusive final [yStart, 1.0]
+        #expect(InstrumentMath.hitTestBoreholeSlice(normalizedY: 0.5, slices: []) == nil)
+        let slices = InstrumentMath.buildBoreholeSlices(items: [("top", 50), ("mid", 30), ("bot", 20)], minSliceFraction: 0.05)
+        #expect(InstrumentMath.hitTestBoreholeSlice(normalizedY: 0.0, slices: slices) == "top")
+        #expect(InstrumentMath.hitTestBoreholeSlice(normalizedY: slices[0].yEnd, slices: slices) == "mid")
+        #expect(InstrumentMath.hitTestBoreholeSlice(normalizedY: slices[1].yEnd, slices: slices) == "bot")
+        #expect(InstrumentMath.hitTestBoreholeSlice(normalizedY: 1.0, slices: slices) == "bot")
+        #expect(InstrumentMath.hitTestBoreholeSlice(normalizedY: -1e-9, slices: slices) == nil)
+        #expect(InstrumentMath.hitTestBoreholeSlice(normalizedY: 1.0 + 1e-9, slices: slices) == nil)
+
+        // 3. hitTestLabelCenters inclusive maxDistance, closest-wins, equidistant tie, mismatched lengths, non-finite guards
+        let centers = [20.0, 40.0, 60.0, 80.0]
+        let ids = ["a", "b", "c"] // intentionally shorter than centers
+        #expect(InstrumentMath.hitTestLabelCenters(y: 20.0 - 10.0, centers: centers, ids: ids, maxDistance: 10.0) == "a")
+        #expect(InstrumentMath.hitTestLabelCenters(y: 20.0 - 10.001, centers: centers, ids: ids, maxDistance: 10.0) == nil)
+        #expect(InstrumentMath.hitTestLabelCenters(y: 30.0, centers: centers, ids: ids, maxDistance: 10.0) == "b") // exact midpoint tie (<= bestDist)
+        #expect(InstrumentMath.hitTestLabelCenters(y: 38.0, centers: centers, ids: ids, maxDistance: 15.0) == "b")
+        #expect(InstrumentMath.hitTestLabelCenters(y: 80.0, centers: centers, ids: ids, maxDistance: 10.0) == nil) // out-of-bounds of ids
+        #expect(InstrumentMath.hitTestLabelCenters(y: 20.0, centers: centers, ids: ids, maxDistance: 0.0) == nil)
+        #expect(InstrumentMath.hitTestLabelCenters(y: 20.0, centers: centers, ids: ids, maxDistance: -5.0) == nil)
+        #expect(InstrumentMath.hitTestLabelCenters(y: 20.0, centers: centers, ids: ids, maxDistance: .infinity) == nil)
+
+        // 4. hitTestPolarArc midnight wraparound, radial/angular tolerance boundaries, and degenerate guards
+        let lateNight = ActiveInterval(startSec: 86_100, endSec: 86_400, model: "carbon") // 23:55..24:00 (padded past 24:00)
+        let wrapArcs = InstrumentMath.buildPolarWeekArcs(
+            dayKeys: ["2026-11-16"],
+            days: ["2026-11-16": DayTimeUsage(intervals: [lateNight], totalSeconds: 300)],
+            monthPrefix: "2026-11-",
+            minAngularSeconds: 600 // pads endAngle past 3π/2 into wrapped 00:05 region
+        )
+        // Test pointer at 00:02 (120s past midnight -> angle slightly > -π/2, wrapped matches padded late-night arc!)
+        let ang0002 = InstrumentMath.polarAngle(secondsOfDay: 120)
+        let r0 = 80.0
+        let wrapHit = InstrumentMath.hitTestPolarArc(
+            dx: cos(ang0002) * r0, dy: sin(ang0002) * r0,
+            outerRadius: r0, ringStep: 10.0, ringCount: 7, arcs: wrapArcs
+        )
+        #expect(wrapHit?.dayKey == "2026-11-16")
+        // Just inside vs just outside radial tolerance (ringStep * 0.55 = 5.5)
+        let ang2357 = InstrumentMath.polarAngle(secondsOfDay: 86_220)
+        #expect(InstrumentMath.hitTestPolarArc(
+            dx: cos(ang2357) * (r0 + 5.4), dy: sin(ang2357) * (r0 + 5.4),
+            outerRadius: r0, ringStep: 10.0, ringCount: 7, arcs: wrapArcs
+        )?.dayKey == "2026-11-16")
+        #expect(InstrumentMath.hitTestPolarArc(
+            dx: cos(ang2357) * (r0 + 5.6), dy: sin(ang2357) * (r0 + 5.6),
+            outerRadius: r0, ringStep: 10.0, ringCount: 7, arcs: wrapArcs
+        ) == nil)
+        // Degenerate polar parameters return nil safely
+        #expect(InstrumentMath.hitTestPolarArc(dx: r0, dy: 0, outerRadius: r0, ringStep: 0, ringCount: 7, arcs: wrapArcs) == nil)
+        #expect(InstrumentMath.hitTestPolarArc(dx: r0, dy: 0, outerRadius: r0, ringStep: 10, ringCount: 0, arcs: wrapArcs) == nil)
+
+        // 5. yearContourCell exact corners, out-of-bounds clamping, and tight padY clamping
+        let tl = try #require(InstrumentMath.yearContourCell(x: 0.0, y: 16.0, width: 392.0, height: 184.0, padY: 16.0))
+        #expect(tl.col == 0 && tl.row == 0 && tl.normX == 0.0 && tl.normY == 0.0)
+        let br = try #require(InstrumentMath.yearContourCell(x: 392.0, y: 168.0, width: 392.0, height: 184.0, padY: 16.0))
+        #expect(br.col == 52 && br.row == 6 && br.normX == 0.9999 && br.normY == 0.9999)
+        let clampedNeg = try #require(InstrumentMath.yearContourCell(x: -50.0, y: -20.0, width: 392.0, height: 184.0, padY: 16.0))
+        #expect(clampedNeg.col == 0 && clampedNeg.row == 0 && clampedNeg.normX == 0.0 && clampedNeg.normY == 0.0)
+        let clampedOver = try #require(InstrumentMath.yearContourCell(x: 999.0, y: 999.0, width: 392.0, height: 184.0, padY: 16.0))
+        #expect(clampedOver.col == 52 && clampedOver.row == 6)
+        let collapsedPad = try #require(InstrumentMath.yearContourCell(x: 100.0, y: 20.0, width: 200.0, height: 20.0, padY: 20.0))
+        #expect((0...52).contains(collapsedPad.col) && (0...6).contains(collapsedPad.row))
+        #expect(InstrumentMath.yearContourCell(x: 10.0, y: 10.0, width: 0.0, height: 100.0, padY: 8.0) == nil)
+        #expect(InstrumentMath.yearContourCell(x: 10.0, y: 10.0, width: 100.0, height: -5.0, padY: 8.0) == nil)
+
+        // 6. hitTestRadarNode exact maxRadius boundary, closer-of-two arbitration, and invalid bounds guards
+        let n1 = RadarNode(
+            id: "left",
+            session: SessionInfo(pid: 10, sessionId: "left", cwd: "/a", status: .busy, entrypoint: "cli"),
+            workspaceLabel: "A", surfaceCode: "CLI",
+            hubPos: Point2D(x: 0.25, y: 0.5), pos: Point2D(x: 0.30, y: 0.50), parentNodePos: nil
+        )
+        let n2 = RadarNode(
+            id: "right",
+            session: SessionInfo(pid: 11, sessionId: "right", cwd: "/a", status: .waiting, entrypoint: "cli"),
+            workspaceLabel: "A", surfaceCode: "CLI",
+            hubPos: Point2D(x: 0.25, y: 0.5), pos: Point2D(x: 0.35, y: 0.50), parentNodePos: nil
+        )
+        // At width=400, height=150: n1=(120, 75), n2=(140, 75), midpoint x=130
+        #expect(InstrumentMath.hitTestRadarNode(x: 129.0, y: 75.0, width: 400, height: 150, nodes: [n1, n2], maxRadius: 20)?.id == "left")
+        #expect(InstrumentMath.hitTestRadarNode(x: 131.0, y: 75.0, width: 400, height: 150, nodes: [n1, n2], maxRadius: 20)?.id == "right")
+        // Exact maxRadius boundary hits; just outside misses
+        #expect(InstrumentMath.hitTestRadarNode(x: 100.0, y: 75.0, width: 400, height: 150, nodes: [n1, n2], maxRadius: 20.0)?.id == "left")
+        #expect(InstrumentMath.hitTestRadarNode(x: 99.99, y: 75.0, width: 400, height: 150, nodes: [n1, n2], maxRadius: 20.0) == nil)
+        // Degenerate radar hit-test parameters
+        #expect(InstrumentMath.hitTestRadarNode(x: 120, y: 75, width: 400, height: 150, nodes: [], maxRadius: 20) == nil)
+        #expect(InstrumentMath.hitTestRadarNode(x: 120, y: 75, width: 0, height: 150, nodes: [n1], maxRadius: 20) == nil)
+        #expect(InstrumentMath.hitTestRadarNode(x: 120, y: 75, width: 400, height: 150, nodes: [n1], maxRadius: 0) == nil)
+        #expect(InstrumentMath.hitTestRadarNode(x: .nan, y: 75, width: 400, height: 150, nodes: [n1], maxRadius: 20) == nil)
+    }
 }

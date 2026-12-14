@@ -1,5 +1,6 @@
 import SwiftUI
 import AppKit
+import QuartzCore
 
 // MARK: - Notch Shape, Animations & View Model
 
@@ -23,9 +24,10 @@ struct NotchShape: Shape {
         }
     }
 
-    func path(in rect: CGRect) -> Path {
-        let (tr, br) = (topCornerRadius, bottomCornerRadius)
-        var p = Path()
+    func cgPath(in rect: CGRect, flippedY: Bool = false) -> CGPath {
+        let tr = min(max(0, topCornerRadius), max(0, rect.width * 0.25), max(0, rect.height * 0.5))
+        let br = min(max(0, bottomCornerRadius), max(0, rect.width * 0.5 - tr), max(0, rect.height - tr))
+        let p = CGMutablePath()
         p.move(to: CGPoint(x: rect.minX, y: rect.minY))
         p.addQuadCurve(to: CGPoint(x: rect.minX + tr, y: rect.minY + tr), control: CGPoint(x: rect.minX + tr, y: rect.minY))
         p.addLine(to: CGPoint(x: rect.minX + tr, y: rect.maxY - br))
@@ -35,8 +37,23 @@ struct NotchShape: Shape {
         p.addLine(to: CGPoint(x: rect.maxX - tr, y: rect.minY + tr))
         p.addQuadCurve(to: CGPoint(x: rect.maxX, y: rect.minY), control: CGPoint(x: rect.maxX - tr, y: rect.minY))
         p.closeSubpath()
+        if flippedY {
+            var flip = CGAffineTransform(scaleX: 1, y: -1)
+            return p.copy(using: &flip) ?? p
+        }
         return p
     }
+
+    func path(in rect: CGRect) -> Path {
+        Path(cgPath(in: rect))
+    }
+}
+
+@MainActor
+protocol NotchMaskHostView: NSView {
+    var notchMaskLayer: CAShapeLayer? { get set }
+    var onNotchHostLayout: ((_ bounds: CGRect, _ isGeometryFlipped: Bool, _ scale: CGFloat) -> Void)? { get set }
+    func syncNotchMaskAttachment()
 }
 
 enum NotchAnimations {
@@ -211,11 +228,15 @@ struct NotchRootView: View {
             }
         }
         .background(ZStack(alignment: .top) {
-            Color.black
+            currentShape.fill(Color.black)
             GeometryReader { Color.clear.preference(key: NotchContentSizeKey.self, value: $0.size) }
+            NotchRootMaskBridge(
+                topCornerRadius: currentShape.topCornerRadius,
+                bottomCornerRadius: currentShape.bottomCornerRadius
+            )
+            .allowsHitTesting(false)
         })
         .overlay(currentShape.stroke(Color.white.opacity(vm.isOpen ? 0.14 : (vm.activeWing != nil ? 0.18 : 0.10)), lineWidth: 1).allowsHitTesting(false))
-        .clipShape(currentShape)
         .offset(x: vm.isOpen ? 0 : (rightWidth - leftWidth) / 2)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .animation(reduceMotion ? NotchAnimations.reduced : (vm.isOpen ? NotchAnimations.open : NotchAnimations.close), value: vm.isOpen)
@@ -243,5 +264,255 @@ struct NotchRootView: View {
             reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
         }
         .environment(\.telemetryReduceMotion, reduceMotion)
+    }
+}
+
+// MARK: - Single Root CAShapeLayer Mask Bridge (Eliminates 73 SwiftUI MaskLayers -> 1)
+
+private struct NotchRootMaskBridge: View, Animatable {
+    var topCornerRadius: CGFloat
+    var bottomCornerRadius: CGFloat
+
+    var animatableData: AnimatablePair<CGFloat, CGFloat> {
+        get { AnimatablePair(topCornerRadius, bottomCornerRadius) }
+        set {
+            topCornerRadius = newValue.first
+            bottomCornerRadius = newValue.second
+        }
+    }
+
+    var body: some View {
+        NotchRootMaskBridgeRepresentable(
+            topCornerRadius: topCornerRadius,
+            bottomCornerRadius: bottomCornerRadius
+        )
+    }
+}
+
+private struct NotchRootMaskBridgeRepresentable: NSViewRepresentable {
+    let topCornerRadius: CGFloat
+    let bottomCornerRadius: CGFloat
+
+    func makeNSView(context: Context) -> NotchRootMaskBridgeNSView {
+        let view = NotchRootMaskBridgeNSView()
+        view.configure(topCornerRadius: topCornerRadius, bottomCornerRadius: bottomCornerRadius)
+        return view
+    }
+
+    func updateNSView(_ nsView: NotchRootMaskBridgeNSView, context: Context) {
+        nsView.configure(topCornerRadius: topCornerRadius, bottomCornerRadius: bottomCornerRadius)
+    }
+
+    static func dismantleNSView(_ nsView: NotchRootMaskBridgeNSView, coordinator: ()) {
+        nsView.detachMask()
+    }
+}
+
+private final class NotchRootMaskBridgeNSView: NSView {
+    private struct AppliedGeometry {
+        let topDownRect: CGRect
+        let topCornerRadius: CGFloat
+        let bottomCornerRadius: CGFloat
+        let layerFlipped: Bool
+        let hostHeight: CGFloat
+    }
+
+    private let maskLayer: CAShapeLayer = {
+        let layer = makeNoActionShapeLayer(scale: 2.0)
+        layer.fillColor = CGColor(gray: 1.0, alpha: 1.0)
+        layer.anchorPoint = .zero
+        layer.position = .zero
+        return layer
+    }()
+
+    private weak var hostView: NotchMaskHostView?
+    private weak var fallbackHostView: NSView?
+    private var hostScale: CGFloat = 2.0
+    private var maskAttached = false
+
+    private var topCornerRadius: CGFloat = NotchShape.closed.top
+    private var bottomCornerRadius: CGFloat = NotchShape.closed.bottom
+    private var appliedGeometry: AppliedGeometry?
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        layerContentsRedrawPolicy = .never
+    }
+    @available(*, unavailable) required init?(coder: NSCoder) { fatalError() }
+
+    deinit {
+        detachMask()
+    }
+
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+    override func viewDidMoveToSuperview() {
+        super.viewDidMoveToSuperview()
+        resolveHostIfNeeded()
+    }
+
+    override func viewWillMove(toWindow newWindow: NSWindow?) {
+        if newWindow == nil { detachMask() }
+        super.viewWillMove(toWindow: newWindow)
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        guard window != nil else { return }
+        resolveHostIfNeeded()
+        applyMaskIfReady()
+    }
+
+    override func setFrameOrigin(_ newOrigin: NSPoint) {
+        super.setFrameOrigin(newOrigin)
+        applyMaskIfReady()
+    }
+
+    override func setFrameSize(_ newSize: NSSize) {
+        super.setFrameSize(newSize)
+        applyMaskIfReady()
+    }
+
+    override func layout() {
+        super.layout()
+        resolveHostIfNeeded()
+        applyMaskIfReady()
+    }
+
+    func configure(topCornerRadius: CGFloat, bottomCornerRadius: CGFloat) {
+        self.topCornerRadius = topCornerRadius
+        self.bottomCornerRadius = bottomCornerRadius
+        resolveHostIfNeeded()
+        applyMaskIfReady()
+    }
+
+    func detachMask() {
+        if let host = hostView {
+            host.onNotchHostLayout = nil
+            if host.notchMaskLayer === maskLayer { host.notchMaskLayer = nil }
+        }
+        if let fallback = fallbackHostView, fallback.layer?.mask === maskLayer {
+            caWithoutActions { fallback.layer?.mask = nil }
+        }
+        hostView = nil
+        fallbackHostView = nil
+        maskAttached = false
+    }
+
+    private func activeTargetHost() -> NSView? {
+        hostView ?? fallbackHostView
+    }
+
+    private func resolveHostIfNeeded() {
+        if hostView != nil || fallbackHostView != nil { return }
+        var cursor = superview
+        while let view = cursor {
+            if let maskHost = view as? NotchMaskHostView {
+                hostView = maskHost
+                hostScale = max(1.0, maskHost.window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0)
+                maskHost.onNotchHostLayout = { [weak self] _, _, scale in
+                    self?.handleHostLayout(scale: scale)
+                }
+                return
+            }
+            cursor = view.superview
+        }
+        if let contentView = window?.contentView {
+            contentView.wantsLayer = true
+            fallbackHostView = contentView
+            hostScale = max(1.0, window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0)
+        }
+    }
+
+    private func handleHostLayout(scale: CGFloat) {
+        hostScale = scale
+        applyMaskIfReady()
+    }
+
+    private func ensureMaskAttached() {
+        guard !maskAttached else { return }
+        if let host = hostView {
+            host.notchMaskLayer = maskLayer
+            host.syncNotchMaskAttachment()
+            maskAttached = true
+        } else if let fallback = fallbackHostView {
+            fallback.wantsLayer = true
+            if let root = fallback.layer {
+                caWithoutActions { root.mask = maskLayer }
+                maskAttached = true
+            }
+        }
+    }
+
+    private func applyMaskIfReady() {
+        let sz = bounds.size
+        guard sz.width > 1, (maskAttached ? sz.height >= 0 : sz.height > 1) else { return }
+        resolveHostIfNeeded()
+        guard let targetHost = activeTargetHost() else { return }
+
+        let hostRectInView = targetHost.convert(bounds, from: self)
+        guard hostRectInView.width.isFinite, hostRectInView.height.isFinite,
+              hostRectInView.minX.isFinite, hostRectInView.minY.isFinite,
+              hostRectInView.width > 1, (maskAttached ? hostRectInView.height >= 0 : hostRectInView.height > 1) else { return }
+
+        let viewFlipped = targetHost.isFlipped
+        let layerFlipped = targetHost.layer?.isGeometryFlipped ?? viewFlipped
+        let hostHeight = targetHost.bounds.height
+        let rawTopDownRect: CGRect = viewFlipped
+            ? hostRectInView
+            : CGRect(
+                x: hostRectInView.minX,
+                y: hostHeight - hostRectInView.maxY,
+                width: hostRectInView.width,
+                height: hostRectInView.height
+            )
+        let topDownRect = CGRect(
+            x: rawTopDownRect.minX,
+            y: max(0, rawTopDownRect.minY),
+            width: rawTopDownRect.width,
+            height: max(0, rawTopDownRect.height)
+        )
+
+        let next = AppliedGeometry(
+            topDownRect: topDownRect,
+            topCornerRadius: topCornerRadius,
+            bottomCornerRadius: bottomCornerRadius,
+            layerFlipped: layerFlipped,
+            hostHeight: layerFlipped ? 0 : hostHeight
+        )
+
+        caWithoutActions {
+            maskLayer.contentsScale = hostScale
+            if maskLayer.position != .zero { maskLayer.position = .zero }
+        }
+
+        if let prev = appliedGeometry,
+           abs(prev.topDownRect.minX - next.topDownRect.minX) <= 0.05,
+           abs(prev.topDownRect.minY - next.topDownRect.minY) <= 0.05,
+           abs(prev.topDownRect.width - next.topDownRect.width) <= 0.05,
+           abs(prev.topDownRect.height - next.topDownRect.height) <= 0.05,
+           abs(prev.topCornerRadius - next.topCornerRadius) <= 0.05,
+           abs(prev.bottomCornerRadius - next.bottomCornerRadius) <= 0.05,
+           prev.layerFlipped == next.layerFlipped,
+           abs(prev.hostHeight - next.hostHeight) <= 0.05 {
+            ensureMaskAttached()
+            return
+        }
+
+        let shape = NotchShape(topCornerRadius: next.topCornerRadius, bottomCornerRadius: next.bottomCornerRadius)
+        let targetPath: CGPath
+        if layerFlipped {
+            targetPath = shape.cgPath(in: topDownRect)
+        } else {
+            let raw = shape.cgPath(in: topDownRect)
+            var flip = CGAffineTransform(a: 1, b: 0, c: 0, d: -1, tx: 0, ty: hostHeight)
+            targetPath = raw.copy(using: &flip) ?? raw
+        }
+
+        appliedGeometry = next
+        caWithoutActions {
+            maskLayer.path = targetPath
+        }
+        ensureMaskAttached()
     }
 }
