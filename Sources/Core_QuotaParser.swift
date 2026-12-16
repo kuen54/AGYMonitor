@@ -26,6 +26,18 @@ public struct AGYDecodedUserStatus: Codable, Equatable, Sendable {
     }
 }
 
+public struct AGYCLIUsagePayload: Equatable, Sendable {
+    public let buckets: [AGYModelQuotaBucket]
+    public let accountEmail: String?
+    public let planTier: String?
+
+    public init(buckets: [AGYModelQuotaBucket] = [], accountEmail: String? = nil, planTier: String? = nil) {
+        self.buckets = buckets
+        self.accountEmail = CoreKit.nonEmpty(accountEmail)
+        self.planTier = CoreKit.nonEmpty(planTier)
+    }
+}
+
 public enum ProtobufWire {
     public enum Value: Equatable, Sendable { case varint(UInt64), fixed64(UInt64), lengthDelimited(Data), fixed32(UInt32) }
     public struct Field: Equatable, Sendable {
@@ -156,7 +168,95 @@ public enum ProtobufWire {
 }
 
 public enum AGYQuotaParser {
-    private static let standardGeminiIds: Set<String> = ["", "gemini", "gemini_5h", "gemini_weekly", "1p", "1p_5h", "1p_weekly"]
+    private static let standardGemini5hIds: Set<String> = ["", "gemini", "gemini_5h", "1p", "1p_5h"]
+    private static let standardGeminiWeeklyIds: Set<String> = ["gemini_weekly", "gemini_7d", "1p_weekly", "1p_7d"]
+    private static let standardGeminiIds: Set<String> = standardGemini5hIds.union(standardGeminiWeeklyIds)
+    private static let standardPartner5hIds: Set<String> = [
+        "", "claude", "claude_5h", "claude_partner", "claude_partner_5h", "partner", "partner_5h", "3p", "3p_5h",
+    ]
+    private static let standardPartnerWeeklyIds: Set<String> = [
+        "claude_weekly", "claude_7d", "claude_partner_weekly", "claude_partner_7d", "partner_weekly", "partner_7d", "3p_weekly", "3p_7d",
+    ]
+    private static let standardPartnerIds: Set<String> = standardPartner5hIds.union(standardPartnerWeeklyIds)
+
+    private static func quotaPeriodTokens(_ text: String) -> [String] {
+        text.lowercased().split { !$0.isLetter && !$0.isNumber }.map(String.init)
+    }
+
+    private static func nonStandardQuotaPeriodTag(_ text: String) -> String? {
+        let tokens = quotaPeriodTokens(text)
+        for (i, tok) in tokens.enumerated() {
+            let next = (i + 1 < tokens.count) ? tokens[i + 1] : nil
+            switch tok {
+            case "biweekly", "fortnightly", "monthly", "daily", "hourly", "quarterly", "yearly", "annual",
+                 "1d", "2d", "3d", "14d", "28d", "30d", "1h", "2h", "3h", "4h", "6h", "8h", "12h", "24h", "48h", "2w", "2wk", "4w", "4wk":
+                return tok
+            case "2" where next == "w" || next == "wk" || next == "week" || next == "weeks":
+                return "2w"
+            case "14" where next == "d" || next == "day" || next == "days":
+                return "14d"
+            case "30" where next == "d" || next == "day" || next == "days":
+                return "30d"
+            case "24" where next == "h" || next == "hr" || next == "hrs" || next == "hour" || next == "hours":
+                return "24h"
+            default:
+                if let n = Int(tok), n > 0, let next {
+                    if (next == "w" || next == "wk" || next == "week" || next == "weeks") && n != 1 { return "\(n)w" }
+                    if (next == "d" || next == "day" || next == "days") && n != 7 { return "\(n)d" }
+                    if (next == "h" || next == "hr" || next == "hrs" || next == "hour" || next == "hours") && n != 5 { return "\(n)h" }
+                    if next == "mo" || next == "month" || next == "months" { return "\(n)mo" }
+                }
+            }
+        }
+        return nil
+    }
+
+    private static func isFiveHourQuotaPeriod(_ text: String) -> Bool {
+        let tokens = quotaPeriodTokens(text)
+        guard !tokens.isEmpty else { return false }
+        for (i, tok) in tokens.enumerated() {
+            let next = (i + 1 < tokens.count) ? tokens[i + 1] : nil
+            if tok == "5h" || tok == "5hr" || tok == "5hrs" || tok == "session"
+                || ((tok == "5" || tok == "five") && (next == "h" || next == "hr" || next == "hrs" || next == "hour" || next == "hours")) {
+                return true
+            }
+        }
+        return false
+    }
+
+    private static func hasExplicitNonStandardQuotaPeriod(_ text: String) -> Bool {
+        nonStandardQuotaPeriodTag(text) != nil
+    }
+
+    /// Ensures a bucket with an explicit non-standard period (e.g. `bucketId="gemini", window="biweekly"`)
+    /// never reuses a built-in 5H/7D canonical ID (R3 P0-1).
+    private static func scopedBucketIdForNonStandardPeriod(sanId: String, periodTag: String, fallbackTitle: String) -> String {
+        let base = sanId.isEmpty ? sanitizeBucketId(fallbackTitle) : sanId
+        if base.isEmpty { return periodTag }
+        if standardGeminiIds.contains(base) || standardPartnerIds.contains(base) {
+            return "\(base)_\(periodTag)"
+        }
+        return base
+    }
+
+    private static func isWeeklyQuotaPeriod(_ text: String) -> Bool {
+        let tokens = quotaPeriodTokens(text)
+        guard !tokens.isEmpty else { return false }
+        var sawWeekly = false
+        var sawFiveHour = false
+        for (i, tok) in tokens.enumerated() {
+            let next = (i + 1 < tokens.count) ? tokens[i + 1] : nil
+            if tok == "5h" || tok == "5hr" || tok == "5hrs"
+                || ((tok == "5" || tok == "five") && (next == "h" || next == "hr" || next == "hrs" || next == "hour" || next == "hours")) {
+                sawFiveHour = true
+            } else if tok == "weekly" || tok == "week" || tok == "7d"
+                || ((tok == "7" || tok == "seven") && (next == "d" || next == "day" || next == "days"))
+                || (tok == "1" && (next == "w" || next == "wk" || next == "week")) {
+                sawWeekly = true
+            }
+        }
+        return sawWeekly && !sawFiveHour
+    }
 
     public static func parseUserStatusValue(_ base64Wrapper: String) -> AGYDecodedUserStatus? {
         guard let u = unwrapUnifiedStateSync(base64Wrapper, expectedSentinel: "userStatusSentinelKey") else { return nil }
@@ -203,16 +303,57 @@ public enum AGYQuotaParser {
         return aggregateModelQuotaSamples(samples)
     }
 
-    public static func parseCLIUsageJSON(_ data: Data) -> [AGYModelQuotaBucket] {
-        guard let root = CoreKit.jsonDict(data) else { return [] }
-        if let st = root["status"], (st as? String).map({ CoreKit.trim($0).uppercased() }) != "SUCCESS" { return [] }
+    public static func parseCLIUsagePayload(_ data: Data) -> AGYCLIUsagePayload {
+        guard let root = CoreKit.jsonDict(data) else { return AGYCLIUsagePayload() }
+        if let st = root["status"], (st as? String).map({ CoreKit.trim($0).uppercased() }) != "SUCCESS" {
+            return AGYCLIUsagePayload()
+        }
+        let target: [String: Any]
+        var metaDicts: [[String: Any]] = [root]
         if let cmdAny = root["command"] {
             guard let cmd = cmdAny as? [String: Any],
                   cmd["name"] == nil || (cmd["name"] as? String).map({ CoreKit.trim($0).lowercased() }) == "usage",
-                  let cmdData = cmd["data"] as? [String: Any] else { return [] }
-            return parseQuotaSummaryBuckets(cmdData)
+                  let cmdData = cmd["data"] as? [String: Any] else {
+                return AGYCLIUsagePayload()
+            }
+            target = cmdData
+            metaDicts = [cmdData, cmd, root]
+        } else {
+            target = root
         }
-        return parseQuotaSummaryBuckets(root)
+
+        // Expand nested account/user subdicts if present inside the current /usage output.
+        var searchDicts: [[String: Any]] = []
+        for d in metaDicts {
+            searchDicts.append(d)
+            for subKey in ["account", "user", "identity", "profile", "metadata"] {
+                if let sub = d[subKey] as? [String: Any] { searchDicts.append(sub) }
+            }
+        }
+
+        let email: String? = searchDicts.lazy.compactMap { d -> String? in
+            for k in ["accountEmail", "account_email", "userEmail", "user_email", "email"] {
+                if let s = CoreKit.nonEmpty(d[k] as? String), looksLikeEmail(s) { return s }
+            }
+            return nil
+        }.first
+
+        let tier: String? = searchDicts.lazy.compactMap { d -> String? in
+            for k in ["planTier", "plan_tier", "planName", "plan_name", "paidTier", "currentTier", "userTier", "user_tier", "tier"] {
+                if let t = extractTierString(d[k]).flatMap(formatPlanTier) { return t }
+            }
+            return nil
+        }.first
+
+        return AGYCLIUsagePayload(
+            buckets: parseQuotaSummaryBuckets(target),
+            accountEmail: email,
+            planTier: tier
+        )
+    }
+
+    public static func parseCLIUsageJSON(_ data: Data) -> [AGYModelQuotaBucket] {
+        parseCLIUsagePayload(data).buckets
     }
 
     public static func hasGeminiWeeklyBucket(_ buckets: [AGYModelQuotaBucket]) -> Bool { buckets.contains { $0.id == "gemini_weekly" } }
@@ -366,7 +507,12 @@ public enum AGYQuotaParser {
         var (email, tier) = (String?.none, String?.none)
         for sub in logText.split(separator: "\n") {
             let line = String(sub)
-            if let e = extractEmailFromLogLine(line) { email = e }
+            if let e = extractEmailFromLogLine(line) {
+                if let prev = email, prev.caseInsensitiveCompare(e) != .orderedSame {
+                    tier = nil
+                }
+                email = e
+            }
             if let t = extractTierFromLogLine(line) { tier = formatPlanTier(t) }
         }
         return (email, tier)
@@ -687,29 +833,56 @@ public enum AGYQuotaParser {
 
             let win = (CoreKit.str(b, "window", "refreshWindowLabel", "refresh_window_label") ?? "").lowercased()
             let (lowId, sanId, lowTitle) = (rawId.lowercased(), sanitizeBucketId(rawId), rawTitle.lowercased())
-            let isWeekly = win.contains("week") || lowId.contains("week") || lowTitle.contains("week")
+            let periodProbe = "\(win) \(rawId) \(rawTitle)"
+            let explicitUnknownWinTag: String? = {
+                guard !win.isEmpty, !isFiveHourQuotaPeriod(win), !isWeeklyQuotaPeriod(win) else { return nil }
+                let sanWin = sanitizeBucketId(win)
+                return sanWin.isEmpty ? nil : sanWin
+            }()
+            let nonStandardTag = nonStandardQuotaPeriodTag(periodProbe) ?? explicitUnknownWinTag
+            let nonStandardPeriod = nonStandardTag != nil
+            let isWeekly = !nonStandardPeriod && isWeeklyQuotaPeriod(periodProbe)
             let probe = "\(entry.groupTitle) \(entry.groupDesc) \(rawId) \(rawTitle)".lowercased()
             let isGemini = probe.contains("gemini") || lowId.hasPrefix("1p")
             let isClaudeOrGPT = ["claude", "gpt", "partner", "anthropic"].contains(where: probe.contains) || lowId.hasPrefix("3p")
 
             let (cid, ctitle, classes): (String, String, [ModelClass])
             if isGemini && !isClaudeOrGPT {
-                if standardGeminiIds.contains(sanId) {
+                if standardGeminiIds.contains(sanId) && !nonStandardPeriod {
                     (cid, ctitle, classes) = (isWeekly ? "gemini_weekly" : "gemini", isWeekly ? "Gemini · Weekly" : "Gemini Models", ModelClass.allCases.filter(\.isGeminiFamily))
                 } else {
                     let gLow = CoreKit.trim(entry.groupTitle).lowercased()
                     let genericG = gLow.isEmpty || gLow == "gemini" || gLow == "gemini models" || gLow == "1p"
                     let genericT = lowTitle.isEmpty || lowTitle == "weekly" || lowTitle == "5h" || lowTitle.contains("limit remaining") || lowTitle == "weekly limit" || lowTitle == "five hour limit"
-                    let title = (!genericG ? CoreKit.nonEmpty(entry.groupTitle) : nil) ?? (!genericT ? CoreKit.nonEmpty(rawTitle) : nil) ?? humanizeSubTierBucketId(sanId, isWeekly: isWeekly)
+                    let outId = nonStandardTag.map { scopedBucketIdForNonStandardPeriod(sanId: sanId, periodTag: $0, fallbackTitle: rawTitle) }
+                        ?? (sanId.isEmpty ? sanitizeBucketId(rawTitle) : sanId)
+                    let baseTitle = (!genericG ? CoreKit.nonEmpty(entry.groupTitle) : nil) ?? (!genericT ? CoreKit.nonEmpty(rawTitle) : nil) ?? humanizeSubTierBucketId(outId, isWeekly: isWeekly)
+                    let title = (nonStandardTag != nil && !baseTitle.lowercased().contains(nonStandardTag!))
+                        ? "\(baseTitle) · \(nonStandardTag!.prefix(1).uppercased() + nonStandardTag!.dropFirst())"
+                        : baseTitle
                     let bCls = ModelClass.classify("\(rawId) \(rawTitle)")
                     let inf = bCls.isGeminiFamily ? bCls : ModelClass.classify(probe)
-                    (cid, ctitle, classes) = (sanId, title, inf.isGeminiFamily ? [inf] : ModelClass.allCases.filter(\.isGeminiFamily))
+                    (cid, ctitle, classes) = (outId, title, inf.isGeminiFamily ? [inf] : ModelClass.allCases.filter(\.isGeminiFamily))
                 }
             } else if isClaudeOrGPT {
-                (cid, ctitle, classes) = (isWeekly ? "claude_partner_weekly" : "claude_partner", isWeekly ? "Claude & GPT · Weekly" : "Claude & GPT · 5h", [.claude, .other])
+                if standardPartnerIds.contains(sanId) && !nonStandardPeriod {
+                    (cid, ctitle, classes) = (isWeekly ? "claude_partner_weekly" : "claude_partner", isWeekly ? "Claude & GPT · Weekly" : "Claude & GPT · 5h", [.claude, .other])
+                } else {
+                    let gLow = CoreKit.trim(entry.groupTitle).lowercased()
+                    let genericG = gLow.isEmpty || gLow == "claude" || gLow == "claude and gpt models" || gLow == "3p"
+                    let genericT = lowTitle.isEmpty || lowTitle == "weekly" || lowTitle == "5h" || lowTitle.contains("limit remaining")
+                    let outId = nonStandardTag.map { scopedBucketIdForNonStandardPeriod(sanId: sanId, periodTag: $0, fallbackTitle: rawTitle) }
+                        ?? (sanId.isEmpty ? sanitizeBucketId(rawTitle) : sanId)
+                    let baseTitle = (!genericG ? CoreKit.nonEmpty(entry.groupTitle) : nil) ?? (!genericT ? CoreKit.nonEmpty(rawTitle) : nil) ?? humanizeSubTierBucketId(outId, isWeekly: isWeekly)
+                    let title = (nonStandardTag != nil && !baseTitle.lowercased().contains(nonStandardTag!))
+                        ? "\(baseTitle) · \(nonStandardTag!.prefix(1).uppercased() + nonStandardTag!.dropFirst())"
+                        : baseTitle
+                    (cid, ctitle, classes) = (outId, title, [.claude, .other])
+                }
             } else {
                 let fb = canonicalBucketMetadata(rawId: rawId, rawTitle: rawTitle, classes: [])
-                (cid, ctitle, classes) = (fb.id, fb.title, fb.defaultClasses)
+                let outId = nonStandardTag.map { scopedBucketIdForNonStandardPeriod(sanId: fb.id, periodTag: $0, fallbackTitle: fb.title) } ?? fb.id
+                (cid, ctitle, classes) = (outId, fb.title, fb.defaultClasses)
             }
             mergeBucket(AGYModelQuotaBucket(id: cid, title: ctitle, remainingFraction: CoreKit.clamp01(rawRem ?? 0), resetAt: resetAt, modelClasses: classes), rank: 1, into: &merged)
         }
@@ -735,18 +908,24 @@ public enum AGYQuotaParser {
             let lowIdent = s.modelIdentifier.lowercased()
             let key: String? = {
                 if let exp = CoreKit.nonEmpty(s.explicitBucketId)?.lowercased() {
-                    if exp.contains("gemini") || exp.hasPrefix("1p") { return "gemini" }
-                    if exp.contains("claude") || exp.contains("partner") || exp.contains("anthropic") || exp.contains("gpt") || exp.hasPrefix("3p") {
-                        return "claude_partner"
+                    let san = sanitizeBucketId(exp)
+                    let periodProbe = "\(exp) \(s.explicitBucketTitle ?? "")"
+                    if let nonStd = nonStandardQuotaPeriodTag(periodProbe) {
+                        return scopedBucketIdForNonStandardPeriod(sanId: san, periodTag: nonStd, fallbackTitle: s.explicitBucketTitle ?? exp)
                     }
-                    return exp
+                    let titleIsWeekly = s.explicitBucketTitle.map(isWeeklyQuotaPeriod) == true
+                    if standardGeminiWeeklyIds.contains(san) { return "gemini_weekly" }
+                    if standardGemini5hIds.contains(san) { return titleIsWeekly ? "gemini_weekly" : "gemini" }
+                    if standardPartnerWeeklyIds.contains(san) { return "claude_partner_weekly" }
+                    if standardPartner5hIds.contains(san) { return titleIsWeekly ? "claude_partner_weekly" : "claude_partner" }
+                    return san.isEmpty ? exp : san
                 }
                 if cls.isGeminiFamily || lowIdent.contains("gemini") { return "gemini" }
                 if cls == .claude || isExplicitPartnerModelIdentifier(lowIdent) { return "claude_partner" }
                 return nil
             }()
             guard let key else { continue }
-            let recordClass = (key == "gemini" && cls == .other) ? nil : cls
+            let recordClass = ((key == "gemini" || key == "gemini_weekly") && cls == .other) ? nil : cls
             if var g = groups[key] {
                 g.minRem = min(g.minRem, s.remainingFraction)
                 if let r = s.resetAt { g.earliest = g.earliest.map { min($0, r) } ?? r }
@@ -764,15 +943,27 @@ public enum AGYQuotaParser {
     }
 
     private static func canonicalBucketMetadata(rawId: String, rawTitle: String, classes: [ModelClass]) -> (id: String, title: String, defaultClasses: [ModelClass]) {
+        let sanId = sanitizeBucketId(rawId)
         let probe = "\(rawId) \(rawTitle)".lowercased()
-        if probe.contains("gemini") || (!classes.isEmpty && classes.allSatisfy(\.isGeminiFamily)) {
+        if let nonStd = nonStandardQuotaPeriodTag(probe) {
+            let outId = scopedBucketIdForNonStandardPeriod(sanId: sanId, periodTag: nonStd, fallbackTitle: rawTitle)
+            return (outId, rawTitle.isEmpty ? rawId : rawTitle, classes)
+        }
+        if standardGeminiWeeklyIds.contains(sanId) {
+            return ("gemini_weekly", rawTitle.isEmpty ? "Gemini · Weekly" : rawTitle, ModelClass.allCases.filter(\.isGeminiFamily))
+        }
+        if standardPartnerWeeklyIds.contains(sanId) {
+            return ("claude_partner_weekly", rawTitle.isEmpty ? "Claude & GPT · Weekly" : rawTitle, [.claude, .other])
+        }
+        if standardGemini5hIds.contains(sanId) && (sanId != "" || probe.contains("gemini") || (!classes.isEmpty && classes.allSatisfy(\.isGeminiFamily))) {
             return ("gemini", rawTitle.isEmpty ? "Gemini Models" : rawTitle, ModelClass.allCases.filter(\.isGeminiFamily))
         }
-        if probe.contains("claude") || probe.contains("partner") || probe.contains("anthropic") || (!classes.isEmpty && classes.allSatisfy { !$0.isGeminiFamily }) {
+        if standardPartner5hIds.contains(sanId) && (sanId != "" || probe.contains("claude") || probe.contains("partner") || probe.contains("anthropic") || (!classes.isEmpty && classes.allSatisfy { !$0.isGeminiFamily })) {
             return ("claude_partner", rawTitle.isEmpty ? "Claude & Partner" : rawTitle, [.claude, .other])
         }
-        let id = rawId.isEmpty ? rawTitle.lowercased().replacingOccurrences(of: " ", with: "_") : rawId
-        return (id, rawTitle.isEmpty ? rawId : rawTitle, classes.isEmpty ? [ModelClass.classify(probe)] : classes)
+        let id = rawId.isEmpty ? sanitizeBucketId(rawTitle) : (sanId.isEmpty ? rawId : sanId)
+        // Do NOT default unknown scoped buckets (e.g., veo_custom) to [.other] (R2 P0-2).
+        return (id, rawTitle.isEmpty ? rawId : rawTitle, classes)
     }
 
     private static func bucketSortOrder(_ a: AGYModelQuotaBucket, _ b: AGYModelQuotaBucket) -> Bool {

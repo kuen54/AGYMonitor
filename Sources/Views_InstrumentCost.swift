@@ -6,30 +6,7 @@ import AppKit
 // (TopographicSignalPlot lives in Views_SignalPlot.swift)
 
 func capDisplayModels(_ raw: [ModelUsage], maxRows: Int = 6, byCost: Bool = true) -> [ModelUsage] {
-    guard maxRows >= 2, raw.count > maxRows else { return raw }
-    let sorted = raw.sorted {
-        if byCost {
-            if $0.cost != $1.cost { return $0.cost > $1.cost }
-            if $0.totalTokens != $1.totalTokens { return $0.totalTokens > $1.totalTokens }
-        } else {
-            if $0.totalTokens != $1.totalTokens { return $0.totalTokens > $1.totalTokens }
-            if $0.cost != $1.cost { return $0.cost > $1.cost }
-        }
-        return $0.id < $1.id
-    }
-    let head = Array(sorted.prefix(maxRows - 1))
-    let tail = sorted.dropFirst(maxRows - 1)
-    let other = ModelUsage(
-        id: head.contains(where: { $0.id == "other" }) ? "other_strata" : "other",
-        name: "Other",
-        cost: tail.reduce(0) { $0 + $1.cost },
-        messages: tail.reduce(0) { $0 + $1.messages },
-        inputTokens: tail.reduce(0) { $0 + $1.inputTokens },
-        outputTokens: tail.reduce(0) { $0 + $1.outputTokens },
-        cacheRead: tail.reduce(0) { $0 + $1.cacheRead },
-        cacheWrite: tail.reduce(0) { $0 + $1.cacheWrite }
-    )
-    return head + [other]
+    InstrumentMath.capDisplayModels(raw, maxRows: maxRows, byCost: byCost).map(\.usage)
 }
 
 func resolveEffectiveWorkspaces(
@@ -51,15 +28,31 @@ struct InstrumentUsageShell<Content: View>: View {
     let selectedScope: Binding<UsagePeriodScope>?
     let year: Int
     let month: Int
-    var includesCodexRates: Bool = false
+    var effectiveUsageSources: Set<AgentSource> = [.antigravity]
+    var sourceBreakdown: UsageSourceBreakdown? = nil
     @ViewBuilder let content: (_ daily: [DailyUsage]?, _ activeScope: UsagePeriodScope) -> Content
     @Environment(\.localizer) private var loc
 
     var body: some View {
         let isCost = (metric == .cost), daily = bundle?.dailyBreakdown ?? dailyOverride, activeScope = selectedScope?.wrappedValue ?? .month
+        let modelSources = sourceBreakdown?.modelSourcesById ?? [:]
+        let wsApprox = (sourceBreakdown?.workspaceSharesAreApproximate ?? false)
+            || (sourceBreakdown?.workspaceAttributionIsTop5Truncated ?? false)
+        let wsKnownSources = sourceBreakdown?.workspaceKnownSourcesByName ?? [:]
+        let isPartial = (sourceBreakdown?.isComplete == false)
         VStack(spacing: 0) {
-            UsageHeroHeader(isInstrument: true, metric: metric, scope: activeScope, usage: usage, dailyBreakdown: daily)
-                .equatable()
+            UsageHeroHeader(
+                isInstrument: true,
+                metric: metric,
+                scope: activeScope,
+                usage: usage,
+                dailyBreakdown: daily,
+                modelSourcesById: modelSources,
+                workspaceSharesAreApproximate: wsApprox,
+                workspaceKnownSourcesByName: wsKnownSources,
+                isPartialData: isPartial
+            )
+            .equatable()
             if let bundle, let binding = selectedScope {
                 HairlineRule(showCrosshairs: false)
                 UsageScopeStrip(isInstrument: true, metric: metric, bundle: bundle, selection: binding, year: year, month: month)
@@ -68,7 +61,7 @@ struct InstrumentUsageShell<Content: View>: View {
             content(daily, activeScope)
             HairlineRule(showCrosshairs: false)
             SpecimenColophon(
-                note: isCost ? "* \(loc(includesCodexRates ? "costApiEquivMultiNote" : "costApiEquivNote"))" : "* Token counts combine uncached input, completion, and prompt-cache reads",
+                note: isCost ? "* \(loc(costRateFootnoteKey(for: effectiveUsageSources)))" : "* \(loc("tokensColophonNote"))",
                 figure: isCost ? "FIG. 01" : "FIG. 02"
             )
         }
@@ -86,7 +79,11 @@ struct CostInstrumentView: View, Equatable {
     var gitOutcomes: [String: WorkspaceGitOutcome] = [:]
     var drillDownPhase: CostDrillDownPhase = .collapsed
     var showSourceBadge: Bool = false
-    var includesCodexRates: Bool = false
+    var usageFilter: UsageSourceFilter = .all
+    var effectiveUsageSources: Set<AgentSource> = [.antigravity]
+    var deviceScopeRevision: UInt64 = 0
+    var dailyModelSources: [String: [String: Set<AgentSource>]] = [:]
+    var sourceBreakdown: UsageSourceBreakdown? = nil
     var onToggleDay: ((Int, DailyUsage?) -> Void)? = nil
     var onToggleWorkspace: ((WorkspaceUsage) -> Void)? = nil
     var onCollapseDrillDown: (() -> Void)? = nil
@@ -106,7 +103,11 @@ struct CostInstrumentView: View, Equatable {
         gitOutcomes: [String: WorkspaceGitOutcome] = [:],
         drillDownPhase: CostDrillDownPhase = .collapsed,
         showSourceBadge: Bool = false,
-        includesCodexRates: Bool = false,
+        usageFilter: UsageSourceFilter = .all,
+        effectiveUsageSources: Set<AgentSource> = [.antigravity],
+        deviceScopeRevision: UInt64 = 0,
+        dailyModelSources: [String: [String: Set<AgentSource>]] = [:],
+        sourceBreakdown: UsageSourceBreakdown? = nil,
         onToggleDay: ((Int, DailyUsage?) -> Void)? = nil,
         onToggleWorkspace: ((WorkspaceUsage) -> Void)? = nil,
         onCollapseDrillDown: (() -> Void)? = nil,
@@ -123,7 +124,11 @@ struct CostInstrumentView: View, Equatable {
         self.gitOutcomes = gitOutcomes
         self.drillDownPhase = drillDownPhase
         self.showSourceBadge = showSourceBadge
-        self.includesCodexRates = includesCodexRates
+        self.usageFilter = usageFilter
+        self.effectiveUsageSources = effectiveUsageSources
+        self.deviceScopeRevision = deviceScopeRevision
+        self.dailyModelSources = dailyModelSources
+        self.sourceBreakdown = sourceBreakdown
         self.onToggleDay = onToggleDay
         self.onToggleWorkspace = onToggleWorkspace
         self.onCollapseDrillDown = onCollapseDrillDown
@@ -146,7 +151,11 @@ struct CostInstrumentView: View, Equatable {
             && lhs.gitOutcomes == rhs.gitOutcomes
             && lhs.drillDownPhase == rhs.drillDownPhase
             && lhs.showSourceBadge == rhs.showSourceBadge
-            && lhs.includesCodexRates == rhs.includesCodexRates
+            && lhs.usageFilter == rhs.usageFilter
+            && lhs.effectiveUsageSources == rhs.effectiveUsageSources
+            && lhs.deviceScopeRevision == rhs.deviceScopeRevision
+            && lhs.dailyModelSources == rhs.dailyModelSources
+            && lhs.sourceBreakdown == rhs.sourceBreakdown
             && (lhs.onToggleDay != nil) == (rhs.onToggleDay != nil)
             && (lhs.onToggleWorkspace != nil) == (rhs.onToggleWorkspace != nil)
             && (lhs.onCollapseDrillDown != nil) == (rhs.onCollapseDrillDown != nil)
@@ -154,7 +163,27 @@ struct CostInstrumentView: View, Equatable {
     }
 
     var body: some View {
-        InstrumentUsageShell(metric: .cost, usage: usage, bundle: bundle, dailyOverride: dailyOverride, selectedScope: selectedScope, year: year, month: month, includesCodexRates: includesCodexRates) { daily, activeScope in
+        let modelSources = sourceBreakdown?.modelSourcesById ?? [:]
+        let effectiveDailySources = dailyModelSources.isEmpty ? (sourceBreakdown?.dailyModelSources ?? [:]) : dailyModelSources
+        let wsKnownSources = sourceBreakdown?.workspaceKnownSourcesByName ?? [:]
+        let wsTruncated = sourceBreakdown?.workspaceAttributionIsTop5Truncated ?? false
+        let wsApprox = (sourceBreakdown?.workspaceSharesAreApproximate ?? false) || wsTruncated
+        let localWsCost = sourceBreakdown?.localWorkspaceCostByName ?? [:]
+        let ambiguousLocalWs = sourceBreakdown?.ambiguousLocalWorkspaceNames ?? []
+        let localWsIncomplete = sourceBreakdown?.localWorkspaceCostIsIncomplete ?? false
+        let chartScopeKey = "\(usageFilter.rawValue)-m\(AGYTheme.sourceMask(effectiveUsageSources))-d\(deviceScopeRevision)"
+
+        InstrumentUsageShell(
+            metric: .cost,
+            usage: usage,
+            bundle: bundle,
+            dailyOverride: dailyOverride,
+            selectedScope: selectedScope,
+            year: year,
+            month: month,
+            effectiveUsageSources: effectiveUsageSources,
+            sourceBreakdown: sourceBreakdown
+        ) { daily, activeScope in
             let effectiveWorkspaces = resolveEffectiveWorkspaces(usage: usage, scope: activeScope, daily: daily, todayKey: todayKey)
             if let daily, !daily.isEmpty {
                 HairlineRule(showCrosshairs: true)
@@ -166,6 +195,9 @@ struct CostInstrumentView: View, Equatable {
                     focusedModelId: focusObservable == nil ? focusedModelId : nil,
                     selectedDay: drillDownPhase.activeDay,
                     plotHeightOverride: (showSourceBadge && drillDownPhase.activeTarget != nil) ? 112 : nil,
+                    sourceScopeKey: chartScopeKey,
+                    modelSourcesById: modelSources,
+                    dailyModelSources: effectiveDailySources,
                     onSelectDay: onToggleDay,
                     focusObservable: focusObservable
                 )
@@ -173,6 +205,7 @@ struct CostInstrumentView: View, Equatable {
                 if drillDownPhase.activeDay != nil {
                     CostDrillDownDrawerView(
                         phase: drillDownPhase,
+                        metric: .cost,
                         showSourceBadge: showSourceBadge,
                         onCollapse: onCollapseDrillDown,
                         onOpenReplay: onOpenReplay
@@ -180,14 +213,29 @@ struct CostInstrumentView: View, Equatable {
                 }
             }
             HairlineRule(showCrosshairs: true)
-            BoreholeModelSection(usage: usage, focusedModelId: $focusedModelId, focusObservable: focusObservable)
-                .equatable()
+            BoreholeModelSection(
+                usage: usage,
+                focusedModelId: $focusedModelId,
+                modelSourcesById: modelSources,
+                workspaceSharesAreApproximate: wsApprox,
+                workspaceKnownSourcesByName: wsKnownSources,
+                showSourceAttribution: showSourceBadge,
+                focusObservable: focusObservable
+            )
+            .equatable()
             if !effectiveWorkspaces.isEmpty {
                 HairlineRule(showCrosshairs: true)
                 TopWorkspacesSection(
                     workspaces: effectiveWorkspaces,
                     totalCost: usage.cost,
                     gitOutcomes: gitOutcomes,
+                    workspaceKnownSourcesByName: wsKnownSources,
+                    workspaceAttributionIsTop5Truncated: wsTruncated,
+                    workspaceSharesAreApproximate: wsApprox,
+                    localWorkspaceCostByName: localWsCost,
+                    ambiguousLocalWorkspaceNames: ambiguousLocalWs,
+                    localWorkspaceCostIsIncomplete: localWsIncomplete,
+                    showSourceAttribution: showSourceBadge,
                     selectedWorkspaceName: drillDownPhase.activeWorkspaceName,
                     onSelectWorkspace: onToggleWorkspace
                 )
@@ -195,6 +243,7 @@ struct CostInstrumentView: View, Equatable {
                 if drillDownPhase.activeWorkspaceName != nil {
                     CostDrillDownDrawerView(
                         phase: drillDownPhase,
+                        metric: .cost,
                         showSourceBadge: showSourceBadge,
                         onCollapse: onCollapseDrillDown,
                         onOpenReplay: onOpenReplay
@@ -258,7 +307,9 @@ func drawCGDepthRuler(
 
 private struct BoreholeStratum: Equatable {
     let id: String
-    let cls: ModelClass
+    let lithology: BoreholeLithology
+    let sources: Set<AgentSource>
+    let sourceMask: Int
     let y0: Double
     let y1: Double
 }
@@ -302,6 +353,10 @@ private final class BoreholeFocusBox: ObservableObject {
 struct BoreholeModelSection: View, Equatable {
     let usage: PeriodUsage
     @Binding var focusedModelId: String?
+    var modelSourcesById: [String: Set<AgentSource>] = [:]
+    var workspaceSharesAreApproximate: Bool = false
+    var workspaceKnownSourcesByName: [String: Set<AgentSource>] = [:]
+    var showSourceAttribution: Bool = false
     var focusObservable: ModelFocusObservable? = nil
 
     @Environment(\.localizer) private var loc
@@ -315,53 +370,107 @@ struct BoreholeModelSection: View, Equatable {
     fileprivate static let leaderWidth: CGFloat = 22
 
     private let models: [ModelUsage]
-    private let modelIds: [String]
+    private let focusTargets: [ModelFocusTarget]
+    private let targetByRowId: [String: ModelFocusTarget]
+    private let normalizedModelSources: [String: Set<AgentSource>]
     private let totalCost: Double
     private let slices: [BoreholeSlice]
     private let sliceById: [String: BoreholeSlice]
     private let strata: [BoreholeStratum]
     private let diagramHeight: CGFloat
     private let defaultBracketTargetId: String?
-    private let wsTooltip: String
     private let artKeyInts: [Int]
     private let artKeyStrings: [String]
 
     init(
         usage: PeriodUsage,
         focusedModelId: Binding<String?>,
+        modelSourcesById: [String: Set<AgentSource>] = [:],
+        workspaceSharesAreApproximate: Bool = false,
+        workspaceKnownSourcesByName: [String: Set<AgentSource>] = [:],
+        showSourceAttribution: Bool = false,
         focusObservable: ModelFocusObservable? = nil
     ) {
         self.usage = usage
         self._focusedModelId = focusedModelId
+        self.modelSourcesById = modelSourcesById
+        self.workspaceSharesAreApproximate = workspaceSharesAreApproximate
+        self.workspaceKnownSourcesByName = workspaceKnownSourcesByName
+        self.showSourceAttribution = showSourceAttribution
         self.focusObservable = focusObservable
 
-        let capped = capDisplayModels(usage.models.filter { $0.cost >= 0.005 }, maxRows: 6, byCost: true)
+        var normSources: [String: Set<AgentSource>] = [:]
+        normSources.reserveCapacity(modelSourcesById.count)
+        for (k, v) in modelSourcesById { normSources[k.lowercased(), default: []].formUnion(v) }
+        self.normalizedModelSources = normSources
+
+        let entries = InstrumentMath.capDisplayModels(usage.models.filter { $0.cost >= 0.005 }, maxRows: 6, byCost: true)
+        let capped = entries.map(\.usage)
         self.models = capped
-        self.modelIds = capped.map(\.id)
+        self.focusTargets = entries.map(\.focusTarget)
+        let targetMap = Dictionary(entries.map { ($0.id, $0.focusTarget) }, uniquingKeysWith: { _, l in l })
+        self.targetByRowId = targetMap
         let computedTotal = usage.cost > 0 ? usage.cost : capped.reduce(0) { $0 + $1.cost }
         self.totalCost = computedTotal
         let builtSlices = InstrumentMath.buildBoreholeSlices(items: capped.map { ($0.id, $0.cost) }, minSliceFraction: 0.085)
         self.slices = builtSlices
         self.sliceById = Dictionary(builtSlices.map { ($0.id, $0) }, uniquingKeysWith: { _, l in l })
         let modelById = Dictionary(capped.map { ($0.id, $0) }, uniquingKeysWith: { _, l in l })
+        let refTheme = AGYTheme(preset: .monolith, colorScheme: .dark, isNotch: false)
         let builtStrata: [BoreholeStratum] = builtSlices.compactMap { s in
-            modelById[s.id].map { BoreholeStratum(id: s.id, cls: $0.modelClass, y0: s.yStart, y1: s.yEnd) }
+            guard let model = modelById[s.id] else { return nil }
+            let sources = Self.resolvedSources(for: model.id, target: targetMap[model.id], in: normSources)
+            let litho = refTheme.bucketLithology(id: model.id, sources: sources)
+            return BoreholeStratum(id: s.id, lithology: litho, sources: sources, sourceMask: AGYTheme.sourceMask(sources), y0: s.yStart, y1: s.yEnd)
         }
         self.strata = builtStrata
         self.diagramHeight = max(68, CGFloat(capped.count) * Self.rowHeight)
         self.defaultBracketTargetId = capped.max(by: { $0.cost < $1.cost })?.id
-        self.wsTooltip = usage.workspaces.prefix(3).map { ws -> String in
-            let p = computedTotal > 0 ? safeRoundedInt((CoreKit.nonNeg(ws.cost) / computedTotal) * 100.0, min: 0, max: 100) : 0
-            return "\(ws.name): \(formatCostTabular(ws.cost)) (\(p)%)"
-        }.joined(separator: "\n")
-        self.artKeyInts = builtStrata.flatMap { s in
-            [ModelClass.allCases.firstIndex(of: s.cls) ?? 0, Int((s.y0 * 10000).rounded()), Int((s.y1 * 10000).rounded())]
+        self.artKeyInts = [AGYTheme.bucketStyleRevision] + builtStrata.flatMap { s in
+            [s.lithology.rawValue, s.sourceMask, Int((s.y0 * 10000).rounded()), Int((s.y1 * 10000).rounded())]
         }
         self.artKeyStrings = builtStrata.map(\.id)
     }
 
+    private var formattedWsTooltip: String {
+        guard !usage.workspaces.isEmpty else { return "" }
+        if workspaceSharesAreApproximate {
+            let rows = usage.workspaces.prefix(3).map { ws -> String in
+                let srcs = AgentSource.allCases
+                    .filter { workspaceKnownSourcesByName[ws.name]?.contains($0) == true }
+                    .map(\.displayName)
+                    .joined(separator: ", ")
+                let suffix = srcs.isEmpty ? "" : " (\(srcs))"
+                return "\(ws.name): \(formatCostTabular(ws.cost))\(suffix)"
+            }
+            return (rows + [loc("workspaceApproxFootnote")]).joined(separator: "\n")
+        }
+        return usage.workspaces.prefix(3).map { ws -> String in
+            let p = totalCost > 0 ? safeRoundedInt((CoreKit.nonNeg(ws.cost) / totalCost) * 100.0, min: 0, max: 100) : 0
+            return "\(ws.name): \(formatCostTabular(ws.cost)) (\(p)%)"
+        }.joined(separator: "\n")
+    }
+
+    fileprivate static func resolvedSources(
+        for modelId: String,
+        target: ModelFocusTarget?,
+        in normalizedSources: [String: Set<AgentSource>]
+    ) -> Set<AgentSource> {
+        var out = normalizedSources[modelId.lowercased()] ?? []
+        if out.isEmpty, let target {
+            for member in target.memberIds {
+                if let s = normalizedSources[member] { out.formUnion(s) }
+            }
+        }
+        return out
+    }
+
     static func == (lhs: BoreholeModelSection, rhs: BoreholeModelSection) -> Bool {
         lhs.usage == rhs.usage
+            && lhs.showSourceAttribution == rhs.showSourceAttribution
+            && lhs.workspaceSharesAreApproximate == rhs.workspaceSharesAreApproximate
+            && lhs.workspaceKnownSourcesByName == rhs.workspaceKnownSourcesByName
+            && lhs.normalizedModelSources == rhs.normalizedModelSources
             && lhs.focusObservable === rhs.focusObservable
             && (lhs.focusObservable != nil || lhs.focusedModelId == rhs.focusedModelId)
     }
@@ -376,7 +485,7 @@ struct BoreholeModelSection: View, Equatable {
                 BoreholeHeaderTrailing(
                     models: models,
                     totalCost: totalCost,
-                    wsTooltip: wsTooltip,
+                    wsTooltip: formattedWsTooltip,
                     legacyFocusedModelId: usesObservable ? nil : focusedModelId,
                     usesObservable: usesObservable,
                     focusObservable: obs
@@ -402,6 +511,7 @@ struct BoreholeModelSection: View, Equatable {
                         BoreholeCoreOverlay(
                             slices: slices,
                             strata: strata,
+                            targetByRowId: targetByRowId,
                             defaultBracketTargetId: defaultBracketTargetId,
                             width: colW,
                             height: diagramHeight,
@@ -416,6 +526,8 @@ struct BoreholeModelSection: View, Equatable {
                     BoreholeLeaderLines(
                         models: models,
                         sliceById: sliceById,
+                        targetByRowId: targetByRowId,
+                        normalizedModelSources: normalizedModelSources,
                         defaultBracketTargetId: defaultBracketTargetId,
                         legacyFocusedModelId: usesObservable ? nil : focusedModelId,
                         usesObservable: usesObservable,
@@ -425,6 +537,9 @@ struct BoreholeModelSection: View, Equatable {
 
                     BoreholeCalloutRows(
                         models: models,
+                        targetByRowId: targetByRowId,
+                        normalizedModelSources: normalizedModelSources,
+                        showSourceAttribution: showSourceAttribution,
                         totalCost: totalCost,
                         defaultBracketTargetId: defaultBracketTargetId,
                         diagramHeight: diagramHeight,
@@ -440,13 +555,16 @@ struct BoreholeModelSection: View, Equatable {
         .onChange(of: focusedModelId) { next in
             if !usesObservable && next == nil { focusBox.controller.reset() }
         }
-        .onChange(of: modelIds) { ids in
-            let valid = Set(ids)
+        .onChange(of: focusTargets) { targets in
+            let valid = Set(targets.map(\.rowId))
             focusBox.controller.reconcile(validIds: valid)
             if let obs = focusObservable {
-                if let fid = obs.focusedModelId, !valid.contains(fid) {
-                    obs.setFocusedModelId(focusBox.controller.effectiveFocusedId)
-                }
+                let next = InstrumentMath.reconcileFocusedTarget(
+                    obs.focusedTarget,
+                    validTargets: targets,
+                    fallbackRowId: focusBox.controller.effectiveFocusedId
+                )
+                if next != obs.focusedTarget { obs.setFocusedTarget(next) }
             } else if let fid = focusedModelId, !valid.contains(fid) {
                 focusedModelId = focusBox.controller.effectiveFocusedId
             }
@@ -454,7 +572,7 @@ struct BoreholeModelSection: View, Equatable {
         .onDisappear {
             focusBox.controller.reset()
             if let obs = focusObservable {
-                if obs.focusedModelId != nil { obs.setFocusedModelId(nil) }
+                if obs.focusedTarget != nil { obs.setFocusedTarget(nil) }
             } else if focusedModelId != nil {
                 focusedModelId = nil
             }
@@ -492,10 +610,12 @@ struct BoreholeModelSection: View, Equatable {
             let y0 = 0.5 + CGFloat(s.y0) * innerH
             let y1 = 0.5 + CGFloat(s.y1) * innerH
             let rect = CGRect(x: coreX + 0.5, y: y0, width: Self.coreWidth - 1, height: max(1, y1 - y0))
-            let inkCG: CGColor = usesMono
+            let isExternalBucket = (ExternalModelBucket(rawValue: s.id.lowercased()) != nil)
+            let bucketCG = resolveCGColor(theme.bucketColor(id: s.id, sources: s.sources), isDark: isDark)
+            let inkCG: CGColor = (usesMono && !isExternalBucket)
                 ? cgColorWithAlphaScale(inkPrimaryCG, 0.80)
-                : cgColorWithAlphaScale(resolveCGColor(theme.modelColor(s.cls), isDark: isDark), isDark ? 0.92 : 0.88)
-            drawCGLithology(in: ctx, rect: rect, modelClass: s.cls, ink: inkCG, isDark: isDark)
+                : cgColorWithAlphaScale(bucketCG, isDark ? 0.94 : 0.90)
+            drawCGLithology(in: ctx, rect: rect, lithology: s.lithology, ink: inkCG, isDark: isDark)
             if s.y1 < 0.999 {
                 seams.move(to: CGPoint(x: coreX, y: y1))
                 seams.addLine(to: CGPoint(x: coreX + Self.coreWidth, y: y1))
@@ -512,12 +632,12 @@ struct BoreholeModelSection: View, Equatable {
         ctx.stroke(coreRect)
     }
 
-    private static func drawCGLithology(in ctx: CGContext, rect: CGRect, modelClass: ModelClass, ink: CGColor, isDark: Bool) {
+    static func drawCGLithology(in ctx: CGContext, rect: CGRect, lithology: BoreholeLithology, ink: CGColor, isDark: Bool) {
         guard rect.width > 1, rect.height > 1 else { return }
         ctx.saveGState()
         defer { ctx.restoreGState() }
         ctx.clip(to: rect)
-        switch modelClass {
+        switch lithology {
         case .carbon:
             ctx.setFillColor(cgColorWithAlphaScale(ink, isDark ? 0.14 : 0.08))
             ctx.fill(rect)
@@ -632,6 +752,186 @@ struct BoreholeModelSection: View, Equatable {
             ctx.setStrokeColor(cgColorWithAlphaScale(ink, 0.58))
             ctx.setLineWidth(0.72)
             ctx.strokePath()
+        case .gptAstra:
+            // Bold diamond cross-hatch mesh (unmistakably distinct from AGY granite/neon)
+            ctx.setFillColor(cgColorWithAlphaScale(ink, isDark ? 0.14 : 0.085))
+            ctx.fill(rect)
+            ctx.beginPath()
+            let step: CGFloat = 4.6
+            var hx = rect.minX - rect.height
+            while hx < rect.maxX {
+                ctx.move(to: CGPoint(x: hx, y: rect.maxY))
+                ctx.addLine(to: CGPoint(x: hx + rect.height, y: rect.minY))
+                hx += step
+            }
+            var rx = rect.minX - rect.height
+            while rx < rect.maxX {
+                ctx.move(to: CGPoint(x: rx, y: rect.minY))
+                ctx.addLine(to: CGPoint(x: rx + rect.height, y: rect.maxY))
+                rx += step
+            }
+            ctx.setStrokeColor(cgColorWithAlphaScale(ink, 0.66))
+            ctx.setLineWidth(0.68)
+            ctx.strokePath()
+        case .gptSol:
+            // Vertical fluted striations (vertical cadence vs AGY horizontal/wavy)
+            ctx.setFillColor(cgColorWithAlphaScale(ink, isDark ? 0.12 : 0.075))
+            ctx.fill(rect)
+            ctx.beginPath()
+            var x = rect.minX + 2.0, col = 0
+            while x < rect.maxX {
+                ctx.move(to: CGPoint(x: x, y: rect.minY))
+                ctx.addLine(to: CGPoint(x: x, y: rect.maxY))
+                x += (col % 2 == 0) ? 2.4 : 3.4
+                col += 1
+            }
+            ctx.setStrokeColor(cgColorWithAlphaScale(ink, 0.64))
+            ctx.setLineWidth(0.72)
+            ctx.strokePath()
+        case .gptTerra:
+            // Chevron / herringbone strata
+            ctx.setFillColor(cgColorWithAlphaScale(ink, isDark ? 0.11 : 0.065))
+            ctx.fill(rect)
+            ctx.beginPath()
+            var y = rect.minY + 3.0
+            while y < rect.maxY + 3.0 {
+                var x = rect.minX - 2.0
+                var up = true
+                ctx.move(to: CGPoint(x: x, y: y))
+                while x <= rect.maxX + 4.0 {
+                    x += 3.6
+                    ctx.addLine(to: CGPoint(x: x, y: up ? y - 2.0 : y))
+                    up.toggle()
+                }
+                y += 4.2
+            }
+            ctx.setStrokeColor(cgColorWithAlphaScale(ink, 0.62))
+            ctx.setLineWidth(0.72)
+            ctx.strokePath()
+        case .gptLuna:
+            // Reverse diagonal `\` hatch (opposite slant to AGY `.neon`)
+            ctx.setFillColor(cgColorWithAlphaScale(ink, isDark ? 0.10 : 0.06))
+            ctx.fill(rect)
+            ctx.beginPath()
+            var rx = rect.minX - rect.height
+            while rx < rect.maxX {
+                ctx.move(to: CGPoint(x: rx, y: rect.minY))
+                ctx.addLine(to: CGPoint(x: rx + rect.height, y: rect.maxY))
+                rx += 3.8
+            }
+            ctx.setStrokeColor(cgColorWithAlphaScale(ink, 0.60))
+            ctx.setLineWidth(0.7)
+            ctx.strokePath()
+        case .gptCodex:
+            // Precision plus/cross reticle grid
+            ctx.setFillColor(cgColorWithAlphaScale(ink, isDark ? 0.11 : 0.065))
+            ctx.fill(rect)
+            ctx.beginPath()
+            var y = rect.minY + 3.0, row = 0
+            while y < rect.maxY {
+                var x = rect.minX + (row % 2 == 0 ? 3.2 : 6.2)
+                while x < rect.maxX - 1.0 {
+                    ctx.move(to: CGPoint(x: x - 1.4, y: y))
+                    ctx.addLine(to: CGPoint(x: x + 1.4, y: y))
+                    ctx.move(to: CGPoint(x: x, y: y - 1.4))
+                    ctx.addLine(to: CGPoint(x: x, y: y + 1.4))
+                    x += 6.0
+                }
+                y += 4.4
+                row += 1
+            }
+            ctx.setStrokeColor(cgColorWithAlphaScale(ink, 0.66))
+            ctx.setLineWidth(0.72)
+            ctx.strokePath()
+        case .claudeFable:
+            // Ashlar masonry / staggered brick courses
+            ctx.setFillColor(cgColorWithAlphaScale(ink, isDark ? 0.13 : 0.08))
+            ctx.fill(rect)
+            ctx.beginPath()
+            let rowH: CGFloat = 3.8, brickW: CGFloat = 7.4
+            var y = rect.minY + rowH, row = 0
+            while y < rect.maxY + rowH {
+                ctx.move(to: CGPoint(x: rect.minX, y: y))
+                ctx.addLine(to: CGPoint(x: rect.maxX, y: y))
+                var x = rect.minX + (row % 2 == 0 ? 3.6 : 0.0)
+                while x < rect.maxX {
+                    ctx.move(to: CGPoint(x: x, y: y - rowH))
+                    ctx.addLine(to: CGPoint(x: x, y: y))
+                    x += brickW
+                }
+                y += rowH
+                row += 1
+            }
+            ctx.setStrokeColor(cgColorWithAlphaScale(ink, 0.64))
+            ctx.setLineWidth(0.68)
+            ctx.strokePath()
+        case .claudeOpus:
+            // Double-ruled sedimentary courses with short vertical ticks
+            ctx.setFillColor(cgColorWithAlphaScale(ink, isDark ? 0.12 : 0.07))
+            ctx.fill(rect)
+            ctx.beginPath()
+            var y = rect.minY + 2.4, row = 0
+            while y < rect.maxY {
+                ctx.move(to: CGPoint(x: rect.minX, y: y))
+                ctx.addLine(to: CGPoint(x: rect.maxX, y: y))
+                if y + 1.4 < rect.maxY {
+                    ctx.move(to: CGPoint(x: rect.minX, y: y + 1.4))
+                    ctx.addLine(to: CGPoint(x: rect.maxX, y: y + 1.4))
+                }
+                var x = rect.minX + (row % 2 == 0 ? 4.5 : 8.5)
+                while x < rect.maxX - 1.5 {
+                    ctx.move(to: CGPoint(x: x, y: y))
+                    ctx.addLine(to: CGPoint(x: x, y: min(rect.maxY, y + 1.4)))
+                    x += 9.0
+                }
+                y += 4.6
+                row += 1
+            }
+            ctx.setStrokeColor(cgColorWithAlphaScale(ink, 0.64))
+            ctx.setLineWidth(0.65)
+            ctx.strokePath()
+        case .claudeSonnet:
+            // Fine terraced ripple lines
+            ctx.setFillColor(cgColorWithAlphaScale(ink, isDark ? 0.10 : 0.06))
+            ctx.fill(rect)
+            ctx.beginPath()
+            var y = rect.minY + 2.2, row = 0
+            while y < rect.maxY + 1.5 {
+                var x = rect.minX - 1
+                var first = true
+                while x <= rect.maxX + 2 {
+                    let pt = CGPoint(x: x, y: y + CGFloat(cos(Double(x) * 0.42 + Double(row) * 1.4)) * 0.85)
+                    if first { ctx.move(to: pt); first = false } else { ctx.addLine(to: pt) }
+                    x += 1.8
+                }
+                y += 2.8
+                row += 1
+            }
+            ctx.setStrokeColor(cgColorWithAlphaScale(ink, 0.60))
+            ctx.setLineWidth(0.65)
+            ctx.strokePath()
+        case .claudeHaiku:
+            // Open diamond stipple matrix
+            ctx.setFillColor(cgColorWithAlphaScale(ink, isDark ? 0.08 : 0.045))
+            ctx.fill(rect)
+            ctx.beginPath()
+            var y = rect.minY + 2.8, row = 0
+            while y < rect.maxY {
+                var x = rect.minX + (row % 2 == 0 ? 3.0 : 6.0)
+                while x < rect.maxX - 1 {
+                    ctx.move(to: CGPoint(x: x, y: y - 1.3))
+                    ctx.addLine(to: CGPoint(x: x + 1.3, y: y))
+                    ctx.addLine(to: CGPoint(x: x, y: y + 1.3))
+                    ctx.addLine(to: CGPoint(x: x - 1.3, y: y))
+                    ctx.closePath()
+                    x += 6.0
+                }
+                y += 4.2
+                row += 1
+            }
+            ctx.setStrokeColor(cgColorWithAlphaScale(ink, 0.60))
+            ctx.setLineWidth(0.65)
+            ctx.strokePath()
         case .other:
             var grains: [CGRect] = []
             var y = rect.minY + 2.5, r = 0
@@ -647,6 +947,34 @@ struct BoreholeModelSection: View, Equatable {
             if !grains.isEmpty {
                 ctx.setFillColor(cgColorWithAlphaScale(ink, 0.45))
                 ctx.fill(grains)
+            }
+        case .externalOther:
+            // Distinct staggered cross-tick (`×`) weave + tinted wash & crisp inset frame (P1-07: unmistakable vs `.other` in dark/Notch).
+            ctx.setFillColor(cgColorWithAlphaScale(ink, isDark ? 0.16 : 0.10))
+            ctx.fill(rect)
+            ctx.beginPath()
+            var y = rect.minY + 3.0, row = 0
+            while y < rect.maxY {
+                var x = rect.minX + (row % 2 == 0 ? 3.2 : 6.4)
+                while x < rect.maxX - 1.2 {
+                    ctx.move(to: CGPoint(x: x - 1.5, y: y - 1.5))
+                    ctx.addLine(to: CGPoint(x: x + 1.5, y: y + 1.5))
+                    ctx.move(to: CGPoint(x: x + 1.5, y: y - 1.5))
+                    ctx.addLine(to: CGPoint(x: x - 1.5, y: y + 1.5))
+                    x += 6.4
+                }
+                y += 4.2
+                row += 1
+            }
+            ctx.setStrokeColor(cgColorWithAlphaScale(ink, isDark ? 0.80 : 0.68))
+            ctx.setLineWidth(0.75)
+            ctx.strokePath()
+            let inset = rect.insetBy(dx: 1.0, dy: 1.0)
+            if inset.width > 2 && inset.height > 2 {
+                ctx.setStrokeColor(cgColorWithAlphaScale(ink, isDark ? 0.52 : 0.42))
+                ctx.setLineWidth(0.65)
+                ctx.setLineDash(phase: 0, lengths: [2.5, 2.0])
+                ctx.stroke(inset)
             }
         }
     }
@@ -703,30 +1031,33 @@ private struct BoreholeHeaderTrailing: View {
 
 @MainActor
 private func applyBoreholeFocus(
-    _ next: String?,
+    _ nextId: String?,
+    targetByRowId: [String: ModelFocusTarget],
     usesObservable: Bool,
     focusObservable: ModelFocusObservable,
     legacyFocusedModelId: Binding<String?>,
     hapticsEnabled: Bool,
     isStaticRender: Bool
 ) {
+    let nextTarget = nextId.flatMap { targetByRowId[$0] ?? ModelFocusTarget.single($0) }
     if usesObservable {
-        let prev = focusObservable.focusedModelId
-        if prev != next {
-            focusObservable.setFocusedModelId(next)
-            if next != nil && focusObservable.focusedModelId != prev {
+        let prev = focusObservable.focusedTarget
+        if prev != nextTarget {
+            focusObservable.setFocusedTarget(nextTarget)
+            if nextTarget != nil && focusObservable.focusedTarget != prev {
                 CraftEngine.shared.perform(.costStrataShift, enabled: hapticsEnabled && !isStaticRender)
             }
         }
-    } else if legacyFocusedModelId.wrappedValue != next {
-        legacyFocusedModelId.wrappedValue = next
-        if next != nil { CraftEngine.shared.perform(.costStrataShift, enabled: hapticsEnabled && !isStaticRender) }
+    } else if legacyFocusedModelId.wrappedValue != nextId {
+        legacyFocusedModelId.wrappedValue = nextId
+        if nextId != nil { CraftEngine.shared.perform(.costStrataShift, enabled: hapticsEnabled && !isStaticRender) }
     }
 }
 
 private struct BoreholeCoreOverlay: View {
     let slices: [BoreholeSlice]
     let strata: [BoreholeStratum]
+    let targetByRowId: [String: ModelFocusTarget]
     let defaultBracketTargetId: String?
     let width: CGFloat
     let height: CGFloat
@@ -745,7 +1076,7 @@ private struct BoreholeCoreOverlay: View {
             : legacyFocusedModelId.wrappedValue
         let bracketTargetId = effectiveFocusedId ?? defaultBracketTargetId
 
-        Canvas { context, size in
+        let overlay = Canvas { context, size in
             let innerH = size.height - 1
             var dim = Path()
             for s in strata {
@@ -763,20 +1094,26 @@ private struct BoreholeCoreOverlay: View {
             context.fillIfNonEmpty(dim, color: theme.surface.opacity(theme.isDark ? 0.62 : 0.66))
         }
         .frame(width: width, height: height)
-        .contentShape(Rectangle())
-        .onContinuousHover(coordinateSpace: .local) { phase in
-            let hit: String? = {
-                if case .active(let pt) = phase {
-                    return InstrumentMath.hitTestBoreholeSlice(normalizedY: min(1, max(0, Double(pt.y / max(1, height)))), slices: slices)
+
+        if isStaticRender {
+            overlay
+        } else {
+            overlay
+                .contentShape(Rectangle())
+                .onContinuousHover(coordinateSpace: .local) { phase in
+                    let hit: String? = {
+                        if case .active(let pt) = phase {
+                            return InstrumentMath.hitTestBoreholeSlice(normalizedY: min(1, max(0, Double(pt.y / max(1, height)))), slices: slices)
+                        }
+                        return nil
+                    }()
+                    guard hit != focusController.columnHoveredId else { return }
+                    let next = focusController.setColumnHover(hit)
+                    applyBoreholeFocus(next, targetByRowId: targetByRowId, usesObservable: usesObservable, focusObservable: focusObservable, legacyFocusedModelId: legacyFocusedModelId, hapticsEnabled: hapticsEnabled, isStaticRender: isStaticRender)
                 }
-                return nil
-            }()
-            guard hit != focusController.columnHoveredId else { return }
-            let next = focusController.setColumnHover(hit)
-            applyBoreholeFocus(next, usesObservable: usesObservable, focusObservable: focusObservable, legacyFocusedModelId: legacyFocusedModelId, hapticsEnabled: hapticsEnabled, isStaticRender: isStaticRender)
-        }
-        .onChange(of: focusObservable.focusedModelId) { next in
-            if usesObservable && next == nil { focusController.reset() }
+                .onChange(of: focusObservable.focusedModelId) { next in
+                    if usesObservable && next == nil { focusController.reset() }
+                }
         }
     }
 }
@@ -784,6 +1121,8 @@ private struct BoreholeCoreOverlay: View {
 private struct BoreholeLeaderLines: View {
     let models: [ModelUsage]
     let sliceById: [String: BoreholeSlice]
+    let targetByRowId: [String: ModelFocusTarget]
+    let normalizedModelSources: [String: Set<AgentSource>]
     let defaultBracketTargetId: String?
     let legacyFocusedModelId: String?
     let usesObservable: Bool
@@ -804,15 +1143,18 @@ private struct BoreholeLeaderLines: View {
                 guard let s = sliceById[m.id] else { continue }
                 let sy = 0.5 + CGFloat(s.midY) * innerH, ry = (CGFloat(idx) + 0.5) * BoreholeModelSection.rowHeight
                 let isF = (effectiveFocusedId == m.id), isB = (m.id == bracketTargetId)
-                let sc = theme.isMultiColorSpectrum ? theme.modelColor(m.modelClass) : theme.accentSecondary
-                let lineCol: Color = isF ? (theme.isMultiColorSpectrum ? sc : theme.accent)
-                    : (anyF ? theme.hairline : (theme.isMultiColorSpectrum ? sc.opacity(isB ? 0.85 : (theme.isDark ? 0.58 : 0.52))
+                let sources = BoreholeModelSection.resolvedSources(for: m.id, target: targetByRowId[m.id], in: normalizedModelSources)
+                let isExternal = (ExternalModelBucket(rawValue: m.id.lowercased()) != nil)
+                let useBucketHue = theme.isMultiColorSpectrum || isExternal
+                let sc = useBucketHue ? theme.bucketColor(id: m.id, sources: sources) : theme.accentSecondary
+                let lineCol: Color = isF ? (useBucketHue ? sc : theme.accent)
+                    : (anyF ? theme.hairline : (useBucketHue ? sc.opacity(isB ? 0.88 : (theme.isDark ? 0.62 : 0.56))
                                                 : (isB ? theme.accent.opacity(0.76) : theme.accentSecondary.opacity(theme.isDark ? 0.44 : 0.38))))
                 var p = Path()
                 p.addPolyline([CGPoint(x: 0, y: sy), CGPoint(x: size.width * 0.34, y: sy), CGPoint(x: size.width * 0.68, y: ry), CGPoint(x: size.width - 2.5, y: ry)])
                 context.stroke(p, with: .color(lineCol), lineWidth: isF ? 1.05 : 0.72)
                 let ds: CGFloat = isF ? 3.0 : 2.0
-                let dotCol: Color = theme.isMultiColorSpectrum ? sc.opacity(anyF && !isF ? 0.28 : 0.92)
+                let dotCol: Color = useBucketHue ? sc.opacity(anyF && !isF ? 0.28 : 0.94)
                     : ((isF || (!anyF && isB)) ? theme.accent : theme.accentSecondary.opacity(anyF ? 0.28 : (theme.isDark ? 0.84 : 0.78)))
                 context.fillRect(CGRect(x: size.width - ds, y: ry - ds * 0.5, width: ds, height: ds), color: dotCol)
             }
@@ -823,6 +1165,9 @@ private struct BoreholeLeaderLines: View {
 
 private struct BoreholeCalloutRows: View {
     let models: [ModelUsage]
+    let targetByRowId: [String: ModelFocusTarget]
+    let normalizedModelSources: [String: Set<AgentSource>]
+    let showSourceAttribution: Bool
     let totalCost: Double
     let defaultBracketTargetId: String?
     let diagramHeight: CGFloat
@@ -852,26 +1197,48 @@ private struct BoreholeCalloutRows: View {
 
     private func modelCalloutRow(_ m: ModelUsage, index: Int, effectiveFocusedId: String?, isBracketed: Bool) -> some View {
         let frac = totalCost > 0 ? max(0, min(1, m.cost / totalCost)) : 0, isF = (effectiveFocusedId == m.id), anyF = (effectiveFocusedId != nil)
-        let rowAccent = theme.isMultiColorSpectrum ? theme.modelColor(m.modelClass) : theme.accentSecondary
-        let idxCol = isF ? (theme.isMultiColorSpectrum ? rowAccent : theme.accent)
-            : (theme.isMultiColorSpectrum ? rowAccent.opacity(0.86) : (isBracketed ? theme.accent.opacity(0.85) : theme.accentSecondary.opacity(0.72)))
-        let codeCol = isF ? (theme.isMultiColorSpectrum ? rowAccent : theme.accent)
-            : (theme.isMultiColorSpectrum ? rowAccent : (isBracketed ? theme.inkPrimary : theme.accentSecondary.opacity(theme.isDark ? 0.92 : 0.88)))
+        let sources = BoreholeModelSection.resolvedSources(for: m.id, target: targetByRowId[m.id], in: normalizedModelSources)
+        let isExternal = (ExternalModelBucket(rawValue: m.id.lowercased()) != nil)
+        let useBucketHue = theme.isMultiColorSpectrum || isExternal
+        let swatchCol = theme.bucketColor(id: m.id, sources: sources, focused: isF, anyFocused: anyF)
+        let swatchPat = theme.bucketPattern(id: m.id, sources: sources)
+        let rowAccent = useBucketHue ? theme.bucketColor(id: m.id, sources: sources) : theme.accentSecondary
+        let idxCol = isF ? (useBucketHue ? rowAccent : theme.accent)
+            : (useBucketHue ? rowAccent.opacity(0.88) : (isBracketed ? theme.accent.opacity(0.85) : theme.accentSecondary.opacity(0.72)))
+        let codeCol = isF ? (useBucketHue ? rowAccent : theme.accent)
+            : (useBucketHue ? rowAccent : (isBracketed ? theme.inkPrimary : theme.accentSecondary.opacity(theme.isDark ? 0.92 : 0.88)))
 
-        return HStack(spacing: 5) {
-            monoText(String(format: "%02d", index + 1), 7, color: idxCol).frame(width: 14, alignment: .leading)
-            monoText(m.shortCode, 9, weight: (isF || isBracketed) ? .semibold : .medium, color: codeCol)
+        let row = HStack(spacing: 4) {
+            monoText(String(format: "%02d", index + 1), 7, color: idxCol).frame(width: 13, alignment: .leading)
+            StrataSwatch(color: swatchCol, pattern: swatchPat, size: 6)
+            if showSourceAttribution && !sources.isEmpty {
+                SourceAttributionIconCluster(
+                    sources: sources,
+                    iconSize: 10,
+                    color: isF ? theme.inkPrimary : theme.inkSecondary
+                )
+            }
+            monoText(m.shortCode, 9, weight: (isF || isBracketed) ? .semibold : .medium, color: codeCol).fixedSize()
             Text(m.name).font(.system(size: 9.5)).foregroundColor(theme.inkSecondary).lineLimit(1)
             Spacer(minLength: 4)
-            monoText(String(format: "%.1f%%", frac * 100), 8.5, color: theme.inkMuted, tabular: true).frame(width: 38, alignment: .trailing)
+            monoText(String(format: "%.1f%%", frac * 100), 8.5, color: theme.inkMuted, tabular: true).frame(width: 36, alignment: .trailing)
             monoText(formatCostTabular(m.cost), 9.5, weight: isF ? .semibold : .medium, color: isF ? theme.accent : theme.inkPrimary, tabular: true)
-                .frame(width: 58, alignment: .trailing)
+                .frame(width: 56, alignment: .trailing)
         }
         .padding(.horizontal, 4).background(isF ? theme.accent.opacity(theme.isDark ? 0.12 : 0.06) : Color.clear)
-        .opacity(anyF && !isF ? 0.36 : 1.0).contentShape(Rectangle())
-        .onHover { inside in
-            guard let next = focusController.setRowHoverIfChanged(m.id, inside: inside) else { return }
-            applyBoreholeFocus(next, usesObservable: usesObservable, focusObservable: focusObservable, legacyFocusedModelId: legacyFocusedModelId, hapticsEnabled: hapticsEnabled, isStaticRender: isStaticRender)
+        .opacity(anyF && !isF ? 0.36 : 1.0)
+
+        return Group {
+            if isStaticRender {
+                row
+            } else {
+                row
+                    .contentShape(Rectangle())
+                    .onHover { inside in
+                        guard let next = focusController.setRowHoverIfChanged(m.id, inside: inside) else { return }
+                        applyBoreholeFocus(next, targetByRowId: targetByRowId, usesObservable: usesObservable, focusObservable: focusObservable, legacyFocusedModelId: legacyFocusedModelId, hapticsEnabled: hapticsEnabled, isStaticRender: isStaticRender)
+                    }
+            }
         }
     }
 }
@@ -882,6 +1249,13 @@ struct TopWorkspacesSection: View, Equatable {
     let workspaces: [WorkspaceUsage]
     let totalCost: Double
     var gitOutcomes: [String: WorkspaceGitOutcome] = [:]
+    var workspaceKnownSourcesByName: [String: Set<AgentSource>] = [:]
+    var workspaceAttributionIsTop5Truncated: Bool = false
+    var workspaceSharesAreApproximate: Bool = false
+    var localWorkspaceCostByName: [String: Double] = [:]
+    var ambiguousLocalWorkspaceNames: Set<String> = []
+    var localWorkspaceCostIsIncomplete: Bool = false
+    var showSourceAttribution: Bool = false
     var selectedWorkspaceName: String? = nil
     var isClassic: Bool = false
     var onSelectWorkspace: ((WorkspaceUsage) -> Void)? = nil
@@ -889,10 +1263,73 @@ struct TopWorkspacesSection: View, Equatable {
     @Environment(\.localizer) private var loc
     @Environment(\.agyTheme) private var theme
 
+    private var isApproximate: Bool {
+        workspaceSharesAreApproximate || workspaceAttributionIsTop5Truncated
+    }
+
+    /// Returns true ONLY when the Git outcome is a `.gitRepo` whose repository root matches
+    /// the cost-contributing local workspace path(s) (P0-07). Unmatched/unrelated repos MUST NOT
+    /// attribute commit counts or `$/commit` to this workspace row.
+    static func hasAttributableGitRepo(_ outcome: WorkspaceGitOutcome?) -> Bool {
+        guard let outcome, outcome.status == .gitRepo, outcome.hasVerifiedMatchingRepoRoot else { return false }
+        return true
+    }
+
+    /// Returns verified local-only USD for `$/commit` strictly when the local workspace ledger is complete,
+    /// the Git repository root matches the cost-contributing local path(s), and the workspace name does not
+    /// map to multiple distinct local Git repositories (M6 + P0-07).
+    static func resolvedVerifiedLocalCost(
+        workspaceName: String,
+        outcome: WorkspaceGitOutcome?,
+        localWorkspaceCostByName: [String: Double],
+        ambiguousLocalWorkspaceNames: Set<String>,
+        localWorkspaceCostIsIncomplete: Bool
+    ) -> Double? {
+        guard !localWorkspaceCostIsIncomplete,
+              let outcome,
+              outcome.hasVerifiedMatchingRepoRoot,
+              !outcome.isAmbiguousRepoName,
+              !ambiguousLocalWorkspaceNames.contains(workspaceName),
+              let value = localWorkspaceCostByName[workspaceName],
+              value.isFinite,
+              value > 0 else {
+            return nil
+        }
+        return value
+    }
+
+    static func formatGitOutcomeSummary(
+        outcome: WorkspaceGitOutcome,
+        localWorkspaceCost: Double?,
+        loc: Localizer
+    ) -> String? {
+        guard outcome.hasVerifiedMatchingRepoRoot else { return nil }
+        var summary: String
+        if !outcome.isAmbiguousRepoName,
+           let localCost = localWorkspaceCost,
+           let avg = GitOutcomeLogic.averageCostPerCommit(cost: localCost, commitCount: outcome.commitCount) {
+            let avgStr = formatCostTabular(avg)
+            summary = String(format: loc("gitTooltipSummaryFmt"), outcome.commitCount, outcome.insertions, outcome.deletions, avgStr)
+        } else {
+            summary = String(format: loc("gitTooltipNoCostSummaryFmt"), outcome.commitCount, outcome.insertions, outcome.deletions)
+        }
+        if loc.language == .en && outcome.commitCount == 1 {
+            summary = summary.replacingOccurrences(of: "1 commits", with: "1 commit")
+        }
+        return summary
+    }
+
     static func == (lhs: TopWorkspacesSection, rhs: TopWorkspacesSection) -> Bool {
         lhs.workspaces == rhs.workspaces
             && lhs.totalCost == rhs.totalCost
             && lhs.gitOutcomes == rhs.gitOutcomes
+            && lhs.workspaceKnownSourcesByName == rhs.workspaceKnownSourcesByName
+            && lhs.workspaceAttributionIsTop5Truncated == rhs.workspaceAttributionIsTop5Truncated
+            && lhs.workspaceSharesAreApproximate == rhs.workspaceSharesAreApproximate
+            && lhs.localWorkspaceCostByName == rhs.localWorkspaceCostByName
+            && lhs.ambiguousLocalWorkspaceNames == rhs.ambiguousLocalWorkspaceNames
+            && lhs.localWorkspaceCostIsIncomplete == rhs.localWorkspaceCostIsIncomplete
+            && lhs.showSourceAttribution == rhs.showSourceAttribution
             && lhs.selectedWorkspaceName == rhs.selectedWorkspaceName
             && lhs.isClassic == rhs.isClassic
             && (lhs.onSelectWorkspace != nil) == (rhs.onSelectWorkspace != nil)
@@ -904,16 +1341,29 @@ struct TopWorkspacesSection: View, Equatable {
             let maxCost = topRows.map { CoreKit.nonNeg($0.cost) }.max() ?? 0
             let denom = totalCost > 0 ? totalCost : topRows.reduce(0.0) { $0 + CoreKit.nonNeg($1.cost) }
             let selectedRow = selectedWorkspaceName.flatMap { name in topRows.first(where: { $0.name == name }) }
+            let approx = isApproximate
 
             VStack(alignment: .leading, spacing: 5) {
-                headerRow(count: topRows.count, selected: selectedRow, denom: denom)
+                headerRow(count: topRows.count, selected: selectedRow, denom: denom, isApproximate: approx)
                 VStack(spacing: 1.5) {
                     ForEach(Array(topRows.enumerated()), id: \.element.id) { idx, ws in
+                        let outcome = gitOutcomes[ws.name]
+                        let verifiedLocalCost = Self.resolvedVerifiedLocalCost(
+                            workspaceName: ws.name,
+                            outcome: outcome,
+                            localWorkspaceCostByName: localWorkspaceCostByName,
+                            ambiguousLocalWorkspaceNames: ambiguousLocalWorkspaceNames,
+                            localWorkspaceCostIsIncomplete: localWorkspaceCostIsIncomplete
+                        )
                         WorkspaceOutcomeRow(
                             index: idx,
                             workspace: ws,
                             fraction: maxCost > 0 ? min(1, max(0, CoreKit.nonNeg(ws.cost) / maxCost)) : 0,
-                            outcome: gitOutcomes[ws.name],
+                            outcome: outcome,
+                            localWorkspaceCost: verifiedLocalCost,
+                            knownSources: workspaceKnownSourcesByName[ws.name] ?? [],
+                            showSourceIcons: showSourceAttribution,
+                            isApproximate: approx,
                             isSelected: selectedWorkspaceName == ws.name,
                             isInteractive: onSelectWorkspace != nil,
                             onSelect: { onSelectWorkspace?(ws) }
@@ -928,11 +1378,20 @@ struct TopWorkspacesSection: View, Equatable {
     }
 
     @ViewBuilder
-    private func headerRow(count: Int, selected: WorkspaceUsage?, denom: Double) -> some View {
+    private func headerRow(count: Int, selected: WorkspaceUsage?, denom: Double, isApproximate: Bool) -> some View {
         let trailingView = Group {
             if let sel = selected {
-                let pct = denom > 0 ? (CoreKit.nonNeg(sel.cost) / denom) * 100.0 : 0
-                monoText(String(format: "◆ %.1f%%", pct), 8, weight: .semibold, color: theme.accent, tabular: true)
+                if isApproximate {
+                    monoText("◆ \(loc("workspaceKnownSourcesTag").uppercased()) · \(formatCostTabular(sel.cost))", 8, weight: .semibold, color: theme.accent, tabular: true)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.85)
+                } else {
+                    let pct = denom > 0 ? (CoreKit.nonNeg(sel.cost) / denom) * 100.0 : 0
+                    monoText(String(format: "◆ %.1f%%", pct), 8, weight: .semibold, color: theme.accent, tabular: true)
+                }
+            } else if isApproximate {
+                monoText("\(loc("workspaceKnownSourcesTag").uppercased()) · \(String(format: "%02d", count))", 8, weight: .medium, color: theme.accentSecondary.opacity(theme.isDark ? 0.88 : 0.82), tabular: true)
+                    .lineLimit(1)
             } else {
                 monoText(String(format: "%02d", count), 8, weight: .medium, color: theme.accentSecondary.opacity(theme.isDark ? 0.88 : 0.82), tabular: true)
             }
@@ -948,7 +1407,7 @@ struct TopWorkspacesSection: View, Equatable {
                 PlateHeaderRow(index: "01.3", title: loc("topWorkspacesTitle")) { trailingView }
             }
         }
-        .help(onSelectWorkspace != nil ? loc("drillDownClickHint") : "")
+        .help(isApproximate ? loc("workspaceApproxFootnote") : (onSelectWorkspace != nil ? loc("drillDownClickHint") : ""))
     }
 }
 
@@ -957,6 +1416,10 @@ private struct WorkspaceOutcomeRow: View {
     let workspace: WorkspaceUsage
     let fraction: Double
     let outcome: WorkspaceGitOutcome?
+    let localWorkspaceCost: Double?
+    let knownSources: Set<AgentSource>
+    let showSourceIcons: Bool
+    let isApproximate: Bool
     let isSelected: Bool
     let isInteractive: Bool
     let onSelect: () -> Void
@@ -973,32 +1436,53 @@ private struct WorkspaceOutcomeRow: View {
         if loc.language == .en && workspace.sessions == 1 {
             base = base.replacingOccurrences(of: "1 sessions", with: "1 session")
         }
-        guard let outcome else { return base }
+        let ordered = AgentSource.allCases.filter { knownSources.contains($0) }
+        let sourceLine: String? = {
+            if isApproximate {
+                if !ordered.isEmpty {
+                    return String(format: loc("workspaceKnownSourcesTruncatedFmt"), ordered.map(\.displayName).joined(separator: ", "))
+                }
+                return loc("workspaceApproxFootnote")
+            }
+            if showSourceIcons && !ordered.isEmpty {
+                return String(format: loc("workspaceKnownSourcesFmt"), ordered.map(\.displayName).joined(separator: ", "))
+            }
+            return nil
+        }()
+        let withSources: (String) -> String = { text in
+            if let s = sourceLine { return "\(text)\n\(s)" }
+            return text
+        }
+        guard let outcome else { return withSources(base) }
         switch outcome.status {
         case .gitRepo:
-            if outcome.commitCount > 0 {
-                let avg = GitOutcomeLogic.averageCostPerCommit(cost: workspace.cost, commitCount: outcome.commitCount)
-                let avgStr = formatCostTabular(avg ?? 0)
-                var summary = String(format: loc("gitTooltipSummaryFmt"), outcome.commitCount, outcome.insertions, outcome.deletions, avgStr)
-                if loc.language == .en && outcome.commitCount == 1 {
-                    summary = summary.replacingOccurrences(of: "1 commits", with: "1 commit")
-                }
-                return "\(summary)\n\(base)"
+            guard outcome.hasVerifiedMatchingRepoRoot else {
+                return withSources(base)
+            }
+            if outcome.commitCount > 0,
+               let summary = TopWorkspacesSection.formatGitOutcomeSummary(
+                   outcome: outcome,
+                   localWorkspaceCost: localWorkspaceCost,
+                   loc: loc
+               ) {
+                // P0-07 / M6: Compute $/commit STRICTLY from verified local-only USD for this workspace & period,
+                // excluding remote dollars, incomplete local ledgers, unverified repo roots, and ambiguous basenames.
+                return withSources("\(summary)\n\(base)")
             }
             var lines = [loc("gitTooltipZeroFmt")]
             if outcome.hasUncommittedChanges { lines.append(loc("gitDirtyWorkingTreeNote")) }
             lines.append(base)
-            return lines.joined(separator: "\n")
+            return withSources(lines.joined(separator: "\n"))
         case .missingDirectory:
-            return "\(base)\n\(loc("gitDirRemovedNote"))"
+            return withSources("\(base)\n\(loc("gitDirRemovedNote"))")
         case .nonGitDirectory:
-            return base
+            return withSources(base)
         }
     }
 
     var body: some View {
         let isEmph = isSelected || hovering
-        ZStack(alignment: .bottomLeading) {
+        let row = ZStack(alignment: .bottomLeading) {
             HStack(spacing: 4) {
                 monoText(String(format: "%02d", index + 1), 7, color: isSelected ? theme.accent : theme.inkMuted.opacity(0.85), tabular: true)
                     .frame(width: 13, alignment: .leading)
@@ -1006,6 +1490,13 @@ private struct WorkspaceOutcomeRow: View {
                     monoText(isSelected ? "▾" : "▸", 7.5, weight: isSelected ? .semibold : .regular,
                              color: isSelected ? theme.accent : theme.inkMuted.opacity(hovering ? 0.92 : 0.58))
                         .frame(width: 8, alignment: .center)
+                }
+                if showSourceIcons && !knownSources.isEmpty {
+                    SourceAttributionIconCluster(
+                        sources: knownSources,
+                        iconSize: 10,
+                        color: isEmph ? theme.inkPrimary : theme.inkSecondary
+                    )
                 }
                 Text(workspace.name)
                     .font(.system(size: 9.5, weight: isSelected ? .semibold : .regular))
@@ -1038,21 +1529,27 @@ private struct WorkspaceOutcomeRow: View {
         .overlay(alignment: .leading) {
             if isSelected { Rectangle().fill(theme.accent).frame(width: 1.5) }
         }
-        .contentShape(Rectangle())
-        .pointingCursor("top-workspace-\(workspace.name)", enabled: isInteractive) { hovering = $0 }
-        .onTapGesture {
-            guard isInteractive else { return }
-            CraftEngine.shared.perform(.chronometerPin, enabled: hapticsEnabled && !isStaticRender)
-            onSelect()
+
+        if isStaticRender {
+            row
+        } else {
+            row
+                .contentShape(Rectangle())
+                .pointingCursor("top-workspace-\(workspace.name)", enabled: isInteractive) { hovering = $0 }
+                .onTapGesture {
+                    guard isInteractive else { return }
+                    CraftEngine.shared.perform(.chronometerPin, enabled: hapticsEnabled)
+                    onSelect()
+                }
+                .help(tooltipText)
         }
-        .help(tooltipText)
     }
 
     private var rightMetrics: some View {
         HStack(spacing: 3.5) {
             monoText(formatCostTabular(workspace.cost), 9.2, weight: isSelected ? .semibold : .medium,
                      color: isSelected ? theme.accent : theme.inkPrimary, tabular: true)
-            if let outcome, outcome.status == .gitRepo {
+            if let outcome, TopWorkspacesSection.hasAttributableGitRepo(outcome) {
                 monoText("·", 8, color: theme.inkMuted.opacity(0.55))
                 if outcome.commitCount > 0 {
                     monoText(String(format: loc("gitCommitsShortFmt"), outcome.commitCount), 7.8, weight: .medium,
@@ -1072,6 +1569,7 @@ private struct WorkspaceOutcomeRow: View {
 
 struct CostDrillDownDrawerView: View {
     let phase: CostDrillDownPhase
+    var metric: DisplayTab = .cost
     var isClassic: Bool = false
     var showSourceBadge: Bool = false
     var onCollapse: (() -> Void)? = nil
@@ -1109,14 +1607,16 @@ struct CostDrillDownDrawerView: View {
                 return name.uppercased()
             }
         }()
+        let tagKey = (metric == .tokens) ? "drillDownLocalTopCostTag" : "drillDownTopSessionsTag"
         return HStack(spacing: 5) {
             monoText(badge, 7.5, weight: .semibold, color: theme.accent, tracking: 0.4, tabular: true)
                 .lineLimit(1)
                 .truncationMode(.tail)
             monoText("//", 7.2, color: theme.inkMuted.opacity(0.6))
-            monoText(loc("drillDownTopSessionsTag").uppercased(), 7.2, weight: .medium, color: theme.inkMuted, tracking: 0.5)
+            monoText(loc(tagKey).uppercased(), 7.2, weight: .medium, color: theme.inkMuted, tracking: 0.5)
                 .lineLimit(1)
                 .fixedSize()
+                .help(metric == .tokens ? loc("drillDownLocalTopCostHint") : "")
             Spacer(minLength: 4)
             monoText("✕", 8.2, weight: .medium, color: closeHovered ? theme.accent : theme.inkMuted)
                 .frame(width: 18, height: 16)
@@ -1207,7 +1707,8 @@ private struct DrillDownSessionRow: View {
 
     private var rowTooltip: String {
         let tokStr = formatTokensShort(max(0, session.totalTokens)).uppercased()
-        let base = "\(session.title) · \(tokStr) TOK"
+        let sourcePrefix = showSourceBadge ? "[\(session.source.displayName)] " : ""
+        let base = "\(sourcePrefix)\(session.title) · \(tokStr) TOK"
         return session.isPlayable ? "\(base)\n\(loc("drillDownReplayHelp"))" : base
     }
 
@@ -1217,7 +1718,7 @@ private struct DrillDownSessionRow: View {
 
         HStack(spacing: 4) {
             if showSourceBadge {
-                AgentSourceMicroBadge(source: session.source, fontSize: 6.4)
+                AgentSourceIcon(source: session.source, size: 12, color: theme.inkSecondary)
             }
             monoText(session.topology.badgeCode, 6.2, weight: .semibold, color: topoCol, tracking: 0.35)
                 .padding(.horizontal, 3.5)
@@ -1234,9 +1735,11 @@ private struct DrillDownSessionRow: View {
 
             Spacer(minLength: 3)
 
-            monoText(session.dominantModel.shortCode, 7.2, weight: .medium,
-                     color: theme.isMultiColorSpectrum ? theme.modelColor(session.dominantModel) : theme.inkMuted)
-                .fixedSize()
+            if session.source == .antigravity {
+                monoText(session.dominantModel.shortCode, 7.2, weight: .medium,
+                         color: theme.isMultiColorSpectrum ? theme.modelColor(session.dominantModel) : theme.inkMuted)
+                    .fixedSize()
+            }
 
             monoText(formatDrillDownDuration(session.durationSec), 7.2, color: theme.inkMuted, tabular: true)
                 .fixedSize()

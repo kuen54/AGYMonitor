@@ -22,6 +22,7 @@ private enum ReplayRadarLayoutCache {
         for t in tl.tracks {
             fnvMix(&acc, t.id)
             fnvMix(&acc, t.name)
+            fnvMix(&acc, t.source.rawValue)
             fnvMix(&acc, t.depth)
             fnvMix(&acc, safeRoundedInt(t.estimatedCostUSD * 1_000_000.0))
         }
@@ -46,6 +47,8 @@ private enum ReplayEpisodeCache {
                 fnvMix(&acc, s.id)
                 fnvMix(&acc, s.kind.rawValue)
                 fnvMix(&acc, s.errorCount)
+                fnvMix(&acc, s.stepCount)
+                fnvMix(&acc, Int(truncatingIfNeeded: s.estimatedCostUSD.bitPattern))
                 fnvMix(&acc, safeRoundedInt(s.startSec * 100))
                 fnvMix(&acc, safeRoundedInt(s.endSec * 100))
             }
@@ -219,8 +222,10 @@ struct SessionReplayDeckView: View {
         self.isActiveMode = isActiveMode
         self.keyboardTrigger = keyboardTrigger
         let tl = sessionStore.replayState.timelinePhase.timeline
+        let initialFocus = sessionStore.activeReplayDelegationFocus
+        let initialProgress = initialFocus?.progress ?? (tl.map { ReplayPlaybackState.suggestedInitialProgress(for: $0) } ?? 0)
         _playback = State(initialValue: ReplayPlaybackState(
-            progress: tl.map { ReplayPlaybackState.suggestedInitialProgress(for: $0) } ?? 0, isPlaying: false, speed: .x1,
+            progress: initialProgress, isPlaying: false, speed: .x1,
             loadedTimelineId: tl?.id, loadedDurationSec: tl?.totalDurationSec ?? 0, isTimerRunning: false
         ))
         _timerBox = State(initialValue: ReplayTimelineBox(timeline: tl))
@@ -244,11 +249,21 @@ struct SessionReplayDeckView: View {
         VStack(spacing: 0) {
             if sessionStore.isReplayIndexLoading && missions.isEmpty && timelinePhase.timeline == nil {
                 loadingBanner(loc("replayLoadingIndex"))
+            } else if let notice = sessionStore.activeReplayTargetNotice, timelinePhase == .idle || timelinePhase.isUnavailable {
+                if !missions.isEmpty {
+                    missionSelectorStrip
+                    HairlineRule(showCrosshairs: true)
+                }
+                TelemetryStateBox(icon: "exclamationmark.triangle", tint: theme.signalAmber, text: loc(notice.localizationKey), height: 180)
             } else if missions.isEmpty && timelinePhase == .idle {
                 TelemetryStateBox(icon: "clock.arrow.circlepath", tint: theme.inkMuted, text: loc("replayEmpty"), height: 180)
             } else {
                 missionSelectorStrip
                 HairlineRule(showCrosshairs: true)
+                if let notice = sessionStore.activeReplayTargetNotice {
+                    replayTargetNoticeBanner(notice)
+                    HairlineRule(showCrosshairs: false)
+                }
                 switch timelinePhase {
                 case .loaded(let tl): replayBody(for: tl)
                 case .loading:        loadingBanner(loc("replayLoadingTimeline"))
@@ -260,6 +275,9 @@ struct SessionReplayDeckView: View {
             SpecimenColophon(note: loc("replayColophonHint"), figure: "BLACK BOX", plate: "Plate IV", isNoteMonospaced: true)
         }
         .onChange(of: timelinePhase) { syncTimelinePhase($0) }
+        .onChange(of: sessionStore.replayState.targetFocusGeneration) { _ in
+            applyResolvedDelegationFocusIfPresent()
+        }
         .onChange(of: ReplayPlaybackGate(isActive: isPlaybackActive, reduceMotion: reduceMotion)) { gate in
             timerBox.isActive = gate.isActive
             timerBox.reduceMotion = gate.reduceMotion
@@ -302,7 +320,9 @@ struct SessionReplayDeckView: View {
         let snapshot = ReplayLogic.evaluateFrame(timeline: tl, progress: clamped, sweepPhaseDeg: isStaticRender ? nil : playback.sweepAngleDeg)
         let spans = (cachedWaits != nil && cachedRetries != nil) ? (cachedWaits!, cachedRetries!) : collectAnomalySpans(from: tl)
         let isScrubbing: Bool = { if case .scrubbing = playback.playPhase { return true }; return false }()
-        radarSection(tl: tl, nodes: nodes, snapshot: snapshot)
+        let focusedTrackId = sessionStore.activeReplayDelegationFocus?.trackId
+        let focusedDelegationRound = sessionStore.activeReplayDelegationFocus?.delegationKey.round
+        radarSection(tl: tl, nodes: nodes, snapshot: snapshot, focusedTrackId: focusedTrackId)
         HairlineRule(showCrosshairs: true)
         scrubberSection(tl: tl, progress: clamped, currentSec: snapshot.currentSec, waits: spans.0, retries: spans.1)
         HairlineRule(showCrosshairs: true)
@@ -311,6 +331,8 @@ struct SessionReplayDeckView: View {
             progress: clamped,
             snapshot: snapshot,
             isScrubbing: isScrubbing,
+            focusedTrackId: focusedTrackId,
+            focusedDelegationRound: focusedDelegationRound,
             episodeFoldingEnabled: $episodeFoldingEnabled,
             labelColW: labelColW,
             costColW: costColW,
@@ -333,8 +355,12 @@ struct SessionReplayDeckView: View {
             let spans = collectAnomalySpans(from: tl)
             cachedWaits = spans.waits
             cachedRetries = spans.retries
-            dispatchPlayback(.syncTimeline(id: tl.id, durationSec: tl.totalDurationSec,
-                                           suggestedProgress: ReplayPlaybackState.suggestedInitialProgress(for: tl), pinnedMissionId: nil))
+            if let focus = sessionStore.activeReplayDelegationFocus {
+                dispatchPlayback(.seekToProgress(focus.progress, timelineId: tl.id, durationSec: tl.totalDurationSec))
+            } else {
+                dispatchPlayback(.syncTimeline(id: tl.id, durationSec: tl.totalDurationSec,
+                                               suggestedProgress: ReplayPlaybackState.suggestedInitialProgress(for: tl), pinnedMissionId: nil))
+            }
             return
         }
         hoverBox.radarHover.endHover()
@@ -346,6 +372,32 @@ struct SessionReplayDeckView: View {
         if case .loading(let missionId, _) = phase, missionId == playback.loadedTimelineId {
             dispatchPlayback(.setActive(false, reduceMotion: reduceMotion))
         } else { dispatchPlayback(.syncTimeline(id: "", durationSec: 0, suggestedProgress: 0, pinnedMissionId: nil)) }
+    }
+
+    private func applyResolvedDelegationFocusIfPresent() {
+        guard case .loaded(let tl) = timelinePhase,
+              let focus = sessionStore.activeReplayDelegationFocus else { return }
+        dispatchPlayback(.seekToProgress(focus.progress, timelineId: tl.id, durationSec: tl.totalDurationSec))
+    }
+
+    private func replayTargetNoticeBanner(_ notice: ReplayTargetNotice) -> some View {
+        let roundLabel: String = {
+            switch notice {
+            case .targetUnavailable(let dk), .rootUnavailable(let dk):
+                return "R\(dk.round)"
+            }
+        }()
+        return HStack(spacing: 6) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .font(.system(size: 8.5))
+                .foregroundColor(theme.signalAmber)
+            monoText("\(roundLabel) · \(loc(notice.localizationKey))", 8.5, weight: .semibold, color: theme.signalAmber, tracking: 0.25)
+                .lineLimit(1).truncationMode(.tail)
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 14).padding(.vertical, 6)
+        .background(theme.signalAmber.opacity(theme.isDark ? 0.11 : 0.08))
+        .overlay(alignment: .leading) { Rectangle().fill(theme.signalAmber).frame(width: 1.5) }
     }
 
     private func dispatchPlayback(_ event: ReplayPlaybackEvent) {
@@ -422,8 +474,24 @@ struct SessionReplayDeckView: View {
                     }
                     .padding(.horizontal, 5).padding(.vertical, 2).background(topoCol.opacity(theme.isDark ? 0.14 : 0.09))
                     .overlay(Rectangle().stroke(topoCol.opacity(0.52), lineWidth: 0.7)).fixedSize()
-                    if missionSource != .antigravity {
-                        AgentSourceMicroBadge(source: missionSource, fontSize: 6.8).fixedSize()
+                    if let tl, replayHasCrossHarnessTracks(tl) {
+                        let extraSources = replayDistinctExternalSources(in: tl)
+                        let tip = ([missionSource] + Array(extraSources.prefix(2))).map(\.displayName).joined(separator: " → ")
+                        let iconPair = HStack(spacing: 3) {
+                            AgentSourceIcon(source: missionSource, size: 12, color: theme.inkPrimary)
+                                .equatable()
+                            monoText("→", 8, weight: .semibold, color: theme.inkMuted).fixedSize()
+                            ForEach(extraSources.prefix(2), id: \.self) { ext in
+                                AgentSourceIcon(source: ext, size: 12, color: theme.inkPrimary)
+                                    .equatable()
+                            }
+                        }
+                        .fixedSize()
+                        if isStaticRender { iconPair } else { iconPair.help(tip) }
+                    } else if missionSource != .antigravity {
+                        let icon = AgentSourceIcon(source: missionSource, size: 12, color: theme.inkPrimary)
+                            .equatable()
+                        if isStaticRender { icon } else { icon.help(missionSource.displayName) }
                     }
                     monoText(title, 10.5, weight: .semibold, color: theme.inkPrimary).lineLimit(1).truncationMode(.tail)
                     if summary?.isLive == true { DiamondTagBadge(text: loc("replayLivePill"), color: theme.signalGreen, fontSize: 6.5, showDiamond: false, tracking: 0.5).fixedSize() }
@@ -478,7 +546,7 @@ struct SessionReplayDeckView: View {
 
     // MARK: 04.1 Agent Telemetry Radar · Replay
 
-    private func radarSection(tl: ReplayTimeline, nodes: [ReplayRadarNode], snapshot: ReplayPlayheadSnapshot) -> some View {
+    private func radarSection(tl: ReplayTimeline, nodes: [ReplayRadarNode], snapshot: ReplayPlayheadSnapshot, focusedTrackId: String?) -> some View {
         let nonRoot = max(0, tl.tracks.filter { $0.kind != .root }.count), faultCount = tl.totalRetryLoops
         let hasFault = faultCount > 0 || snapshot.activeFault != nil
         let summaryTag = tl.topology == .swarm ? String(format: "01 HUB · %02d WRK", nonRoot)
@@ -509,15 +577,17 @@ struct SessionReplayDeckView: View {
                         }
                     }
                     .allowsHitTesting(false)
-                    replayRadarCanvas(tl: tl, nodes: nodes, snapshot: snapshot).allowsHitTesting(false)
-                    ReplayRadarInteractiveLayer(
-                        tl: tl,
-                        nodes: nodes,
-                        snapshot: snapshot,
-                        size: geo.size,
-                        radarHover: hoverBox.radarHover,
-                        onSelectTrack: { seekToTrack($0, timeline: tl) }
-                    )
+                    replayRadarCanvas(tl: tl, nodes: nodes, snapshot: snapshot, focusedTrackId: focusedTrackId).allowsHitTesting(false)
+                    if !isStaticRender {
+                        ReplayRadarInteractiveLayer(
+                            tl: tl,
+                            nodes: nodes,
+                            snapshot: snapshot,
+                            size: geo.size,
+                            radarHover: hoverBox.radarHover,
+                            onSelectTrack: { seekToTrack($0, timeline: tl) }
+                        )
+                    }
                 }
             }
             .frame(height: 168).background(theme.surface.opacity(theme.isDark ? 0.88 : 0.65))
@@ -527,14 +597,14 @@ struct SessionReplayDeckView: View {
         .padding(.horizontal, 14).padding(.vertical, 9)
     }
 
-    private func replayRadarCanvas(tl: ReplayTimeline, nodes: [ReplayRadarNode], snapshot: ReplayPlayheadSnapshot) -> some View {
+    private func replayRadarCanvas(tl: ReplayTimeline, nodes: [ReplayRadarNode], snapshot: ReplayPlayheadSnapshot, focusedTrackId: String?) -> some View {
         Canvas { context, size in
             var ctx = context
-            drawReplayRadar(in: &ctx, size: size, tl: tl, nodes: nodes, snapshot: snapshot)
+            drawReplayRadar(in: &ctx, size: size, tl: tl, nodes: nodes, snapshot: snapshot, focusedTrackId: focusedTrackId)
         }
     }
 
-    private func drawReplayRadar(in ctx: inout GraphicsContext, size: CGSize, tl: ReplayTimeline, nodes: [ReplayRadarNode], snapshot: ReplayPlayheadSnapshot) {
+    private func drawReplayRadar(in ctx: inout GraphicsContext, size: CGSize, tl: ReplayTimeline, nodes: [ReplayRadarNode], snapshot: ReplayPlayheadSnapshot, focusedTrackId: String?) {
         guard size.width > 24, size.height > 24 else { return }
             let (cw, ch) = (size.width, size.height), center = CGPoint(x: cw * 0.5, y: ch * 0.5), outerR = min(cw * 0.36, ch * 0.44)
             let nodeById = Dictionary(nodes.map { ($0.id, $0) }, uniquingKeysWith: { _, l in l })
@@ -557,7 +627,16 @@ struct SessionReplayDeckView: View {
                 guard let from = nodeById[beam.fromTrackId], let to = nodeById[beam.toTrackId], from.id != to.id else { continue }
                 let p0 = pt(from), p1 = pt(to), t = CGFloat(min(1, max(0, beam.progress))), head = CGPoint(x: p0.x + (p1.x - p0.x) * t, y: p0.y + (p1.y - p0.y) * t)
                 let st = snapshot.trackStates[to.id] ?? .idle
-                let col: Color = st == .retrying ? theme.signalRed : (tl.topology == .battle ? theme.signalAmber : (beam.kind == .subagentMessage ? verifyCol : theme.accent))
+                let col: Color = {
+                    if st == .retrying { return theme.signalRed }
+                    if from.source != to.source {
+                        return to.source != .antigravity
+                            ? replayHarnessAccent(for: to.source, theme: theme)
+                            : theme.accent
+                    }
+                    if tl.topology == .battle { return theme.signalAmber }
+                    return beam.kind == .subagentMessage ? verifyCol : theme.accent
+                }()
                 let ws = max(0, t - 0.26)
                 if t > ws + 0.005 {
                     let tail = CGPoint(x: p0.x + (p1.x - p0.x) * ws, y: p0.y + (p1.y - p0.y) * ws)
@@ -578,6 +657,9 @@ struct SessionReplayDeckView: View {
                 let np = pt(node), st = snapshot.trackStates[node.id] ?? .idle
                 occupied.append(.centered(at: np, radius: st == .retrying ? 14 : (node.kind == .root ? 11 : 9.5)))
                 drawNode(in: &ctx, node: node, at: np, state: st, isFaultTarget: snapshot.activeFault?.trackId == node.id)
+                if focusedTrackId == node.id, snapshot.activeFault?.trackId != node.id {
+                    ctx.strokeReticle(at: np, radius: 11.5, arm: 3.6, color: theme.accent, lineWidth: 1.0)
+                }
             }
 
             var labeled = Set<String>()
@@ -611,14 +693,22 @@ struct SessionReplayDeckView: View {
                 return pa != pb ? pa < pb : a.estimatedCostUSD > b.estimatedCostUSD
             }).prefix(5) {
                 let np = pt(node), info = stateInfo(snapshot.trackStates[node.id] ?? .idle)
-                let name = shortDisplayLabel(node.name, maxLen: 12), sub = "\(info.tag) · \(formatCostTabular(node.estimatedCostUSD))"
-                let bw = max(58, min(92, max(CGFloat(name.count) * 4.8 + 10, CGFloat(sub.count) * 4.1 + 10)))
+                let track = trackById[node.id]
+                let isManifestOnly = track?.isSyntheticManifestOnly == true
+                let name = shortDisplayLabel(node.name, maxLen: 12)
+                let sub = isManifestOnly
+                    ? "\(info.tag) · \(loc("replayManifestOnlyTag"))"
+                    : "\(info.tag) · \(formatCostTabular(node.estimatedCostUSD))"
+                let bw = max(58, min(98, max(CGFloat(name.count) * 4.8 + 10, CGFloat(sub.count) * 4.1 + 10)))
                 let pl = placeRadarLabelBox(near: np, awayFrom: center, boxSize: CGSize(width: bw, height: 20.5), reticleGap: 11.5, bounds: size, occupied: occupied, padY: 6)
                 if pl.overlapArea > 32 && nodes.count > 7 { continue }
                 occupied.append(pl.rect.insetBy(dx: -2, dy: -1.5))
                 let bg = pl.rect.insetBy(dx: -2, dy: -1)
+                let borderCol = node.source != .antigravity
+                    ? replayHarnessAccent(for: node.source, theme: theme).opacity(0.68)
+                    : theme.hairline.opacity(0.75)
                 ctx.fillRect(bg, color: theme.isDark ? theme.canvas.opacity(0.90) : theme.surfaceRaised.opacity(0.92))
-                ctx.strokeRect(bg, color: theme.hairline.opacity(0.75), lineWidth: 0.55)
+                ctx.strokeRect(bg, color: borderCol, lineWidth: node.source != .antigravity ? 0.70 : 0.55)
                 let tx = pl.alignRight ? pl.rect.maxX - 1 : pl.rect.minX + 1, anc: UnitPoint = pl.alignRight ? .trailing : .leading
                 ctx.drawMono(name, size: 7, weight: .semibold, color: theme.inkPrimary, at: CGPoint(x: tx, y: pl.rect.minY + 5.5), anchor: anc)
                 ctx.drawMono(sub, size: 6.2, color: info.color, at: CGPoint(x: tx, y: pl.rect.minY + 14.5), anchor: anc)
@@ -631,7 +721,8 @@ struct SessionReplayDeckView: View {
         case .swarm:
             for n in nodes where n.id != rootNode?.id {
                 guard let p = n.parentId.flatMap({ nodeById[$0] }) ?? rootNode else { continue }
-                let (col, lw) = linkStyle(for: snapshot.trackStates[n.id] ?? .idle, active: theme.accent)
+                let activeTint = n.source != p.source ? replayHarnessAccent(for: n.source, theme: theme) : theme.accent
+                let (col, lw) = linkStyle(for: snapshot.trackStates[n.id] ?? .idle, active: activeTint)
                 ctx.strokeLine(pt(p), pt(n), color: col, lineWidth: lw, dash: [3.2, 2.4])
             }
         case .dynamicWorkflow:
@@ -668,8 +759,14 @@ struct SessionReplayDeckView: View {
                 var c = Path()
                 c.move(to: p0)
                 c.addCurve(to: p1, control1: CGPoint(x: p0.x, y: my), control2: CGPoint(x: p1.x, y: my))
-                let (col, lw) = linkStyle(for: snapshot.trackStates[n.id] ?? .idle, active: verifyCol)
-                ctx.stroke(c, with: .color(col), lineWidth: lw)
+                let isCross = n.source != p.source
+                let activeTint = isCross ? replayHarnessAccent(for: n.source, theme: theme) : verifyCol
+                let (col, lw) = linkStyle(for: snapshot.trackStates[n.id] ?? .idle, active: activeTint)
+                if isCross {
+                    ctx.stroke(c, with: .color(col), style: StrokeStyle(lineWidth: lw, dash: [3.0, 2.2]))
+                } else {
+                    ctx.stroke(c, with: .color(col), lineWidth: lw)
+                }
             }
         case .battle:
             let branches = nodes.filter { $0.id != rootNode?.id }
@@ -731,7 +828,9 @@ struct SessionReplayDeckView: View {
             ctx.strokeReticle(at: p, radius: 12, arm: 4.0, color: red.opacity(isFaultTarget ? 0.44 : 0.30), lineWidth: 0.8)
             ctx.strokeReticle(at: p, radius: 7.5, arm: 3.2, color: red, lineWidth: 1.05)
             ctx.fillDiamond(at: p, radius: 3.6, color: red)
-        case .working: drawBeacon(theme.accent, haloR: 10, retR: 7, arm: 2.8, retA: 0.65, coreR: 3.0, diamond: false)
+        case .working:
+            let workTint = node.source != .antigravity ? replayHarnessAccent(for: node.source, theme: theme) : theme.accent
+            drawBeacon(workTint, haloR: 10, retR: 7, arm: 2.8, retA: 0.65, coreR: 3.0, diamond: false)
         case .waiting: drawBeacon(theme.signalAmber, haloR: 10, retR: 7, arm: 2.8, retA: 0.85, coreR: 3.2, diamond: true)
         case .verify:  drawBeacon(verifyCol, haloR: 8, retR: 6.5, arm: 2.6, retA: 0.75, coreR: 2.6, diamond: false)
         case .done:
@@ -801,15 +900,17 @@ struct SessionReplayDeckView: View {
                 GeometryReader { geo in
                     ZStack {
                         scrubberCanvas(tl: tl, progress: progress, waits: waits, retries: retries).allowsHitTesting(false)
-                        Color.clear.contentShape(Rectangle()).pointingCursor("replay-scrubber")
-                            .onDisappear { dispatchPlayback(.endScrub(isActive: isPlaybackActive, reduceMotion: reduceMotion)) }
-                            .gesture(DragGesture(minimumDistance: 0)
-                                .onChanged { v in
-                                    guard geo.size.width > 1 else { return }
-                                    dispatchPlayback(.beginScrub)
-                                    dispatchPlayback(.scrub(progress: min(1, max(0, Double(v.location.x / geo.size.width))), timeline: tl))
-                                }
-                                .onEnded { _ in dispatchPlayback(.endScrub(isActive: isPlaybackActive, reduceMotion: reduceMotion)) })
+                        if !isStaticRender {
+                            Color.clear.contentShape(Rectangle()).pointingCursor("replay-scrubber")
+                                .onDisappear { dispatchPlayback(.endScrub(isActive: isPlaybackActive, reduceMotion: reduceMotion)) }
+                                .gesture(DragGesture(minimumDistance: 0)
+                                    .onChanged { v in
+                                        guard geo.size.width > 1 else { return }
+                                        dispatchPlayback(.beginScrub)
+                                        dispatchPlayback(.scrub(progress: min(1, max(0, Double(v.location.x / geo.size.width))), timeline: tl))
+                                    }
+                                    .onEnded { _ in dispatchPlayback(.endScrub(isActive: isPlaybackActive, reduceMotion: reduceMotion)) })
+                        }
                     }
                 }
                 .frame(height: 30)
@@ -892,7 +993,7 @@ struct SessionReplayDeckView: View {
              hasWaste ? theme.signalRed : nil, hasWaste ? theme.signalRed.opacity(0.88) : theme.signalGreen),
             thirdBox,
         ]
-        return DividedRow(items: boxes) { _, b in
+        let row = DividedRow(items: boxes) { _, b in
             VStack(alignment: .leading, spacing: 3) {
                 monoText(b.title, 7.2, weight: .medium, color: b.alert ?? theme.inkSecondary, tracking: 0.75).lineLimit(1)
                 monoText(b.val, 16.5, weight: .medium, color: b.alert ?? theme.inkPrimary, tabular: true).lineLimit(1).minimumScaleFactor(0.82)
@@ -902,7 +1003,13 @@ struct SessionReplayDeckView: View {
             .background(b.alert.map { $0.opacity(theme.isDark ? 0.08 : 0.055) } ?? Color.clear)
             .overlay(alignment: .top) { if let rule = b.alert { Rectangle().fill(rule).frame(height: 1.5) } }
         }
-        .help(tl.anatomy.flatMap { $0.hasTelemetry ? replayFormatAnatomyTooltip($0) : nil } ?? "")
+        return Group {
+            if isStaticRender {
+                row
+            } else {
+                row.help(tl.anatomy.flatMap { $0.hasTelemetry ? replayFormatAnatomyTooltip($0) : nil } ?? "")
+            }
+        }
     }
 }
 
@@ -990,7 +1097,9 @@ private struct ReplayRadarInteractiveLayer: View {
                     }
                     switch st {
                     case .retrying: break
-                    case .working:  ctx.strokeReticle(at: p, radius: 9.5, arm: 2.9, color: theme.accent.opacity(0.95), lineWidth: 0.9)
+                    case .working:
+                        let workTint = node.source != .antigravity ? replayHarnessAccent(for: node.source, theme: theme) : theme.accent
+                        ctx.strokeReticle(at: p, radius: 9.5, arm: 2.9, color: workTint.opacity(0.95), lineWidth: 0.9)
                     case .waiting:  ctx.strokeReticle(at: p, radius: 9.5, arm: 2.9, color: theme.signalAmber.opacity(0.90), lineWidth: 0.9)
                     case .verify:   ctx.strokeReticle(at: p, radius: 9.0, arm: 2.7, color: verifyCol.opacity(0.85), lineWidth: 0.9)
                     case .done:     ctx.strokeReticle(at: p, radius: 8.0, arm: 2.6, color: theme.signalGreen, lineWidth: 0.85)
@@ -1014,7 +1123,7 @@ private struct ReplayRadarInteractiveLayer: View {
                 .onTapGesture(coordinateSpace: .local) {
                     if let hit = hitNode(at: $0, in: size) { onSelectTrack(hit.id) }
                 }
-                .help(hoveredNodeTrack.map { replayFormatTrackTooltip(track: $0, span: replayActiveSegment(in: $0, at: snapshot.currentSec)) }
+                .help(hoveredNodeTrack.map { replayFormatTrackTooltip(track: $0, span: replayActiveSegment(in: $0, at: snapshot.currentSec), loc: loc) }
                       ?? (tl.anatomy.flatMap { $0.hasTelemetry ? replayFormatAnatomyTooltip($0) : nil } ?? ""))
         }
         .onAppear { radarHover.syncScope(tl.id) }
@@ -1036,6 +1145,8 @@ private struct ReplayWaterfallSection: View {
     let progress: Double
     let snapshot: ReplayPlayheadSnapshot
     let isScrubbing: Bool
+    var focusedTrackId: String? = nil
+    var focusedDelegationRound: Int? = nil
     @Binding var episodeFoldingEnabled: Bool
     let labelColW: CGFloat
     let costColW: CGFloat
@@ -1067,7 +1178,7 @@ private struct ReplayWaterfallSection: View {
                 }
                 return ReplayLogic.inspectedSegment(in: tl, currentSec: snapshot.currentSec, hoveredTrackId: track.id, hoveredSec: nil)
             }
-            return ReplayLogic.inspectedSegment(in: tl, currentSec: snapshot.currentSec, hoveredTrackId: nil, hoveredSec: nil)
+            return ReplayLogic.inspectedSegment(in: tl, currentSec: snapshot.currentSec, hoveredTrackId: focusedTrackId, hoveredSec: nil)
         }()
 
         let inspectedEp: (track: ReplayTrack, episode: ReplayEpisode)? = {
@@ -1078,7 +1189,7 @@ private struct ReplayWaterfallSection: View {
                 }
                 return replayInspectedEpisode(in: tl, episodesByTrack: episodesByTrack, currentSec: snapshot.currentSec, hoveredTrackId: track.id, hoveredSec: nil)
             }
-            return replayInspectedEpisode(in: tl, episodesByTrack: episodesByTrack, currentSec: snapshot.currentSec, hoveredTrackId: nil, hoveredSec: nil)
+            return replayInspectedEpisode(in: tl, episodesByTrack: episodesByTrack, currentSec: snapshot.currentSec, hoveredTrackId: focusedTrackId, hoveredSec: nil)
         }()
 
         let inspectedTrack: ReplayTrack? = inspected?.track ?? inspectedEp?.track
@@ -1197,9 +1308,15 @@ private struct ReplayWaterfallSection: View {
         let barColor: Color = inspected.map { episodeKindStyle($0.episode).color } ?? theme.hairlineStrong.opacity(0.65)
         return ZStack(alignment: .leading) {
             if let (track, ep) = inspected {
+                let isManifestOnly = track.isSyntheticManifestOnly
+                let isFocusedTarget = (focusedTrackId == track.id)
                 let style = episodeKindStyle(ep)
                 let isFault = ep.errorCount > 0
                 let cue: (text: String, color: Color) = {
+                    if isManifestOnly {
+                        let dur = ep.durationSec > 0 ? " · \(formatReplayDuration(ep.durationSec))" : ""
+                        return ("\(loc("replayManifestOnlyTag"))\(dur)", theme.inkMuted)
+                    }
                     if isFault {
                         return ("ERR ×\(ep.errorCount) · \(ep.stepCount) ST", theme.signalRed)
                     }
@@ -1208,21 +1325,34 @@ private struct ReplayWaterfallSection: View {
                     }
                     return ("\(ep.stepCount) ST · \(formatReplayDuration(ep.durationSec))", theme.inkMuted)
                 }()
-                let detail = formatEpisodeDigestLine(episode: ep, loc: loc)
+                let detail: (text: String, isFallback: Bool) = isManifestOnly
+                    ? (text: ep.summaryLabel.isEmpty ? loc("replayManifestOnlyTag") : ep.summaryLabel, isFallback: false)
+                    : formatEpisodeDigestLine(episode: ep, loc: loc)
                 let detailColor: Color = isFault ? theme.signalRed
                     : (ep.kind == .gateWait ? theme.signalAmber
                        : (detail.isFallback ? theme.inkMuted : theme.inkSecondary))
 
                 VStack(alignment: .leading, spacing: 2.5) {
                     HStack(spacing: 5) {
-                        monoText(shortDisplayLabel(track.name, maxLen: 15), 7.2, weight: .semibold, color: theme.inkPrimary)
+                        if replayHasCrossHarnessTracks(tl) {
+                            AgentSourceIcon(source: track.source, size: 11, color: theme.inkPrimary)
+                                .equatable()
+                        }
+                        monoText(shortDisplayLabel(replayCompactTrackDisplayName(track, stripSourcePrefix: replayHasCrossHarnessTracks(tl)), maxLen: 15), 7.2, weight: .semibold, color: theme.inkPrimary)
                             .lineLimit(1).truncationMode(.tail)
+                        if isFocusedTarget, let round = focusedDelegationRound {
+                            monoText("R\(round)", 6.4, weight: .bold, color: theme.accent, tabular: true)
+                                .padding(.horizontal, 3).padding(.vertical, 0.5)
+                                .background(theme.accent.opacity(theme.isDark ? 0.16 : 0.10))
+                                .overlay(Rectangle().stroke(theme.accent.opacity(0.50), lineWidth: 0.55))
+                                .fixedSize()
+                        }
                         monoText("[\(ReplayLogic.formatClock(ep.startSec))–\(ReplayLogic.formatClock(ep.endSec))]", 6.8, color: theme.inkMuted, tabular: true)
                             .fixedSize()
-                        monoText(style.code, 5.9, weight: .bold, color: style.color, tracking: 0.45)
+                        monoText(isManifestOnly ? loc("replayManifestOnlyTag") : style.code, 5.9, weight: .bold, color: isManifestOnly ? theme.inkSecondary : style.color, tracking: 0.35)
                             .padding(.horizontal, 3.5).padding(.vertical, 1)
-                            .background(style.color.opacity(theme.isDark ? 0.16 : 0.10))
-                            .overlay(Rectangle().stroke(style.color.opacity(0.48), lineWidth: 0.55))
+                            .background((isManifestOnly ? theme.inkMuted : style.color).opacity(theme.isDark ? 0.16 : 0.10))
+                            .overlay(Rectangle().stroke((isManifestOnly ? theme.hairlineStrong : style.color).opacity(0.55), lineWidth: 0.55))
                             .fixedSize()
                         Spacer(minLength: 4)
                         monoText(cue.text, 6.7, weight: isFault ? .semibold : .medium, color: cue.color, tabular: true)
@@ -1259,9 +1389,15 @@ private struct ReplayWaterfallSection: View {
         let barColor: Color = inspected.map { segmentKindStyle($0.segment.kind).color } ?? theme.hairlineStrong.opacity(0.65)
         return ZStack(alignment: .leading) {
             if let (track, seg) = inspected {
+                let isManifestOnly = seg.isSyntheticManifestOnly || track.isSyntheticManifestOnly
+                let isFocusedTarget = (focusedTrackId == track.id)
                 let kindStyle = segmentKindStyle(seg.kind)
                 let isFault = seg.kind == .retryLoop || seg.isError || seg.errorCount > 0
                 let cue: (text: String, color: Color) = {
+                    if isManifestOnly {
+                        let dur = seg.durationSec > 0 ? formatReplayDuration(seg.durationSec) : "—"
+                        return (isFault ? "ERR · \(dur)" : dur, isFault ? theme.signalRed : theme.inkMuted)
+                    }
                     if isFault {
                         let cat = seg.digest?.errorCategory ?? "STEP_ERROR"
                         let txt = seg.errorCount > 1 ? "\(cat) ×\(seg.errorCount)" : cat
@@ -1278,21 +1414,34 @@ private struct ReplayWaterfallSection: View {
                     }
                     return (formatReplayDuration(seg.durationSec), theme.inkMuted)
                 }()
-                let detail = formatSegmentDigestLine(segment: seg, loc: loc)
+                let detail: (text: String, isFallback: Bool) = isManifestOnly
+                    ? (seg.label.flatMap({ $0.isEmpty ? nil : $0 }) ?? loc("replayManifestOnlyTag"), seg.label?.isEmpty != false)
+                    : formatSegmentDigestLine(segment: seg, loc: loc)
                 let detailColor: Color = seg.kind == .retryLoop ? theme.signalRed
                     : (seg.kind == .humanWait ? theme.signalAmber
                        : (detail.isFallback ? theme.inkMuted : theme.inkSecondary))
 
                 VStack(alignment: .leading, spacing: 2.5) {
                     HStack(spacing: 5) {
-                        monoText(shortDisplayLabel(track.name, maxLen: 16), 7.2, weight: .semibold, color: theme.inkPrimary)
+                        if replayHasCrossHarnessTracks(tl) {
+                            AgentSourceIcon(source: track.source, size: 11, color: theme.inkPrimary)
+                                .equatable()
+                        }
+                        monoText(shortDisplayLabel(replayCompactTrackDisplayName(track, stripSourcePrefix: replayHasCrossHarnessTracks(tl)), maxLen: 16), 7.2, weight: .semibold, color: theme.inkPrimary)
                             .lineLimit(1).truncationMode(.tail)
+                        if isFocusedTarget, let round = focusedDelegationRound {
+                            monoText("R\(round)", 6.4, weight: .bold, color: theme.accent, tabular: true)
+                                .padding(.horizontal, 3).padding(.vertical, 0.5)
+                                .background(theme.accent.opacity(theme.isDark ? 0.16 : 0.10))
+                                .overlay(Rectangle().stroke(theme.accent.opacity(0.50), lineWidth: 0.55))
+                                .fixedSize()
+                        }
                         monoText("[\(ReplayLogic.formatClock(seg.startSec))–\(ReplayLogic.formatClock(seg.endSec))]", 6.8, color: theme.inkMuted, tabular: true)
                             .fixedSize()
-                        monoText(kindStyle.code, 5.9, weight: .bold, color: kindStyle.color, tracking: 0.45)
+                        monoText(isManifestOnly ? loc("replayManifestOnlyTag") : kindStyle.code, 5.9, weight: .bold, color: isManifestOnly ? theme.inkSecondary : kindStyle.color, tracking: 0.35)
                             .padding(.horizontal, 3.5).padding(.vertical, 1)
-                            .background(kindStyle.color.opacity(theme.isDark ? 0.16 : 0.10))
-                            .overlay(Rectangle().stroke(kindStyle.color.opacity(0.48), lineWidth: 0.55))
+                            .background((isManifestOnly ? theme.inkMuted : kindStyle.color).opacity(theme.isDark ? 0.16 : 0.10))
+                            .overlay(Rectangle().stroke((isManifestOnly ? theme.hairlineStrong : kindStyle.color).opacity(0.55), lineWidth: 0.55))
                             .fixedSize()
                         Spacer(minLength: 4)
                         monoText(cue.text, 6.7, weight: isFault ? .semibold : .medium, color: cue.color, tabular: true)
@@ -1326,11 +1475,14 @@ private struct ReplayWaterfallSection: View {
         highlightedEpisodeId: String? = nil,
         isEpisodeMode: Bool
     ) -> some View {
+        let isCross = replayHasCrossHarnessTracks(tl)
+        let isFocusedTarget = (focusedTrackId == track.id)
+        let trackAccent = track.source != .antigravity ? replayHarnessAccent(for: track.source, theme: theme) : theme.accent
         let hasWaste = track.retryWasteUSD > 0.0001 || track.retryCount > 0, hov = (activeHover?.trackId == track.id)
         let dotCol: Color = (liveState == .retrying || hasWaste) ? theme.signalRed
             : (liveState == .done
-               ? (track.segments.contains(where: { $0.kind == .humanWait }) ? theme.signalAmber : (track.segments.contains(where: { $0.kind == .verify }) ? verifyCol : theme.accent))
-               : (liveState == .idle ? theme.inkMuted.opacity(0.65) : replayStateInfo(liveState, theme: theme, loc: loc).color))
+               ? (track.segments.contains(where: { $0.kind == .humanWait }) ? theme.signalAmber : (track.segments.contains(where: { $0.kind == .verify }) ? verifyCol : trackAccent))
+               : (liveState == .idle ? theme.inkMuted.opacity(0.65) : (liveState == .working ? trackAccent : replayStateInfo(liveState, theme: theme, loc: loc).color)))
         let tooltipSpan: ReplaySegment? = {
             if hov, activeHover?.isOverBar == true {
                 return activeHover?.spanId.flatMap { sid in track.segments.first(where: { $0.id == sid }) }
@@ -1338,15 +1490,35 @@ private struct ReplayWaterfallSection: View {
             return replayActiveSegment(in: track, at: currentSec)
         }()
 
-        return HStack(spacing: 6) {
-            HStack(spacing: 5) {
-                Circle().fill(dotCol).frame(width: 4.5, height: 4.5)
-                monoText(track.name, 8.5, weight: (liveState == .retrying || hov) ? .semibold : .regular,
-                         color: liveState == .retrying ? theme.inkPrimary : theme.inkPrimary.opacity(0.90)).lineLimit(1).truncationMode(.tail)
+        // Exact 76pt track label column: 4.5pt dot + 3.5pt gap + 12pt icon + 3.5pt gap + 52.5pt text (never invades 42pt cost column).
+        let labelView = HStack(spacing: isCross ? 3.5 : 5) {
+            Circle().fill(dotCol).frame(width: 4.5, height: 4.5)
+            if isCross {
+                AgentSourceIcon(source: track.source, size: 12, color: (isFocusedTarget || hov) ? theme.inkPrimary : theme.inkSecondary)
+                    .equatable()
+                    .frame(width: 12, height: 12)
             }
-            .frame(width: labelColW, alignment: .leading).contentShape(Rectangle()).onTapGesture { onSeekToTrack(track.id) }
+            monoText(replayCompactTrackDisplayName(track, stripSourcePrefix: isCross), 8.5, weight: (liveState == .retrying || hov || isFocusedTarget) ? .semibold : .regular,
+                     color: isFocusedTarget ? theme.accent : (liveState == .retrying ? theme.inkPrimary : theme.inkPrimary.opacity(0.90))).lineLimit(1).truncationMode(.tail)
+        }
+        .frame(width: labelColW, alignment: .leading)
+
+        // P1-4: Synthetic manifest-only tracks have unknown cost — display "—" instead of fake "$0.00".
+        let costLabel = track.hasMeasuredTelemetry ? formatCostTabular(track.estimatedCostUSD) : "—"
+        let costColor: Color = track.hasMeasuredTelemetry
+            ? (hasWaste ? theme.signalRed : theme.inkPrimary.opacity(0.88))
+            : theme.inkMuted
+        let costView = monoText(costLabel, 8.5, weight: hasWaste ? .semibold : .regular, color: costColor, tabular: true)
+            .frame(width: costColW, alignment: .trailing)
+
+        let rowVisual = HStack(spacing: 6) {
+            if isStaticRender {
+                labelView
+            } else {
+                labelView.contentShape(Rectangle()).onTapGesture { onSeekToTrack(track.id) }
+            }
             GeometryReader { geo in
-                ReplayWaterfallTrackBarCanvas(
+                let bar = ReplayWaterfallTrackBarCanvas(
                     track: track,
                     totalDurationSec: max(1, tl.totalDurationSec),
                     highlightedSegmentId: highlightedSegmentId,
@@ -1354,44 +1526,70 @@ private struct ReplayWaterfallSection: View {
                     highlightedEpisodeId: highlightedEpisodeId,
                     theme: theme,
                     loc: loc
-                ).equatable().contentShape(Rectangle())
-                    .onContinuousHover(coordinateSpace: .local) { phase in
-                        switch phase {
-                        case .active(let pt):
-                            let sec: Double = (geo.size.width > 1 && tl.totalDurationSec > 0)
-                                ? min(1.0, max(0.0, Double(pt.x / geo.size.width))) * tl.totalDurationSec
-                                : 0
-                            let segId: String? = isEpisodeMode
-                                ? nil
-                                : ReplayLogic.inspectedSegment(in: tl, currentSec: sec, hoveredTrackId: track.id, hoveredSec: sec)?.segment.id
-                            let epId: String? = isEpisodeMode
-                                ? episodes.flatMap { replayBestOverlappingEpisode(in: $0, at: sec)?.id }
-                                : nil
-                            let spanId = replayActiveSegment(in: track, at: sec)?.id
-                            waterfallHover.setBarHover(trackId: track.id, segmentId: segId, episodeId: epId, spanId: spanId)
-                        case .ended:
-                            waterfallHover.endBarHover(trackId: track.id)
+                ).equatable()
+                if isStaticRender {
+                    bar
+                } else {
+                    bar.contentShape(Rectangle())
+                        .onContinuousHover(coordinateSpace: .local) { phase in
+                            switch phase {
+                            case .active(let pt):
+                                let sec: Double = (geo.size.width > 1 && tl.totalDurationSec > 0)
+                                    ? min(1.0, max(0.0, Double(pt.x / geo.size.width))) * tl.totalDurationSec
+                                    : 0
+                                let segId: String? = isEpisodeMode
+                                    ? nil
+                                    : ReplayLogic.inspectedSegment(in: tl, currentSec: sec, hoveredTrackId: track.id, hoveredSec: sec)?.segment.id
+                                let epId: String? = isEpisodeMode
+                                    ? episodes.flatMap { replayBestOverlappingEpisode(in: $0, at: sec)?.id }
+                                    : nil
+                                let spanId = replayActiveSegment(in: track, at: sec)?.id
+                                waterfallHover.setBarHover(trackId: track.id, segmentId: segId, episodeId: epId, spanId: spanId)
+                            case .ended:
+                                waterfallHover.endBarHover(trackId: track.id)
+                            }
                         }
-                    }
-                    .onTapGesture(coordinateSpace: .local) { pt in
-                        guard geo.size.width > 1 else { return }
-                        let frac = min(1, max(0, Double(pt.x / geo.size.width)))
-                        if let eps = episodes, tl.totalDurationSec > 0,
-                           let hitEp = replayBestOverlappingEpisode(in: eps, at: frac * tl.totalDurationSec) {
-                            onSeekImmediate(min(1, max(0, hitEp.startSec / tl.totalDurationSec)))
-                        } else {
-                            onSeekImmediate(frac)
+                        .onTapGesture(coordinateSpace: .local) { pt in
+                            guard geo.size.width > 1 else { return }
+                            let frac = min(1, max(0, Double(pt.x / geo.size.width)))
+                            if let eps = episodes, tl.totalDurationSec > 0,
+                               let hitEp = replayBestOverlappingEpisode(in: eps, at: frac * tl.totalDurationSec) {
+                                onSeekImmediate(min(1, max(0, hitEp.startSec / tl.totalDurationSec)))
+                            } else {
+                                onSeekImmediate(frac)
+                            }
                         }
-                    }
+                }
             }
             .frame(height: 17)
-            monoText(formatCostTabular(track.estimatedCostUSD), 8.5, weight: hasWaste ? .semibold : .regular, color: hasWaste ? theme.signalRed : theme.inkPrimary.opacity(0.88), tabular: true)
-                .frame(width: costColW, alignment: .trailing).contentShape(Rectangle()).onTapGesture { onSeekToTrack(track.id) }
+            if isStaticRender {
+                costView
+            } else {
+                costView.contentShape(Rectangle()).onTapGesture { onSeekToTrack(track.id) }
+            }
         }
-        .padding(.vertical, 1).background(hov ? theme.surfaceRaised.opacity(theme.isDark ? 0.25 : 0.45) : Color.clear)
-        .help(replayFormatTrackTooltip(track: track, span: tooltipSpan))
-        .pointingCursor("replay-track-\(track.id)") { isOver in
-            waterfallHover.setRowHover(trackId: track.id, inside: isOver)
+        .padding(.vertical, 1)
+        .background(
+            isFocusedTarget
+                ? theme.accent.opacity(theme.isDark ? 0.14 : 0.09)
+                : (hov ? theme.surfaceRaised.opacity(theme.isDark ? 0.25 : 0.45) : Color.clear)
+        )
+        .overlay(alignment: .leading) {
+            if isFocusedTarget {
+                Rectangle().fill(theme.accent).frame(width: 1.5).allowsHitTesting(false)
+            }
+        }
+
+        return Group {
+            if isStaticRender {
+                rowVisual
+            } else {
+                rowVisual
+                    .help(replayFormatTrackTooltip(track: track, span: tooltipSpan, loc: loc))
+                    .pointingCursor("replay-track-\(track.id)") { isOver in
+                        waterfallHover.setRowHover(trackId: track.id, inside: isOver)
+                    }
+            }
         }
     }
 }
@@ -1401,25 +1599,33 @@ private struct ReplayEpisodeFoldToggleChip: View {
     let onToggle: () -> Void
     @Environment(\.localizer) private var loc
     @Environment(\.agyTheme) private var theme
+    @Environment(\.telemetryStaticRender) private var isStaticRender
     @State private var hovering = false
 
     var body: some View {
-        HStack(spacing: 3) {
+        let hov = !isStaticRender && hovering
+        let visual = HStack(spacing: 3) {
             Rectangle().fill(isEpisodeMode ? theme.accent : theme.inkMuted.opacity(0.55)).frame(width: 3.5, height: 3.5)
             monoText(loc(isEpisodeMode ? "replayModeEpisodes" : "replayModeSteps"), 6.6, weight: .semibold,
-                     color: isEpisodeMode ? theme.accent : (hovering ? theme.inkPrimary : theme.inkSecondary), tracking: 0.45)
+                     color: isEpisodeMode ? theme.accent : (hov ? theme.inkPrimary : theme.inkSecondary), tracking: 0.45)
         }
         .padding(.horizontal, 5).frame(height: 14)
-        .background(isEpisodeMode ? theme.accent.opacity(theme.isDark ? 0.18 : 0.11) : (hovering ? theme.surfaceRaised.opacity(0.58) : theme.surface.opacity(0.55)))
+        .background(isEpisodeMode ? theme.accent.opacity(theme.isDark ? 0.18 : 0.11) : (hov ? theme.surfaceRaised.opacity(0.58) : theme.surface.opacity(0.55)))
         .overlay(Rectangle().stroke(isEpisodeMode ? theme.accent.opacity(0.65) : theme.hairlineStrong.opacity(0.78), lineWidth: 0.65))
-        .contentShape(Rectangle())
-        .help(loc("replayEpisodeToggleHelp"))
-        .pointingCursor("replay-episode-toggle") { hovering = $0 }
-        .onTapGesture(perform: onToggle)
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel(loc("replayEpisodeToggleHelp"))
-        .accessibilityAddTraits(isEpisodeMode ? [.isButton, .isSelected] : .isButton)
         .fixedSize()
+
+        if isStaticRender {
+            visual
+        } else {
+            visual
+                .contentShape(Rectangle())
+                .help(loc("replayEpisodeToggleHelp"))
+                .pointingCursor("replay-episode-toggle") { hovering = $0 }
+                .onTapGesture(perform: onToggle)
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel(loc("replayEpisodeToggleHelp"))
+                .accessibilityAddTraits(isEpisodeMode ? [.isButton, .isSelected] : .isButton)
+        }
     }
 }
 
@@ -1530,16 +1736,57 @@ private func replayInlineAnatomyReadout(anatomy: ReplayPhaseAnatomy?, span: Repl
     .fixedSize(horizontal: false, vertical: true)
 }
 
-private func replayFormatTrackTooltip(track: ReplayTrack, span: ReplaySegment?) -> String {
-    var lines: [String] = ["\(track.name) (\(track.roleLabel)) · \(formatCostTabular(track.estimatedCostUSD)) · \(formatTokensShort(track.totalTokens).uppercased()) TOK"]
+private func replayHasCrossHarnessTracks(_ tl: ReplayTimeline) -> Bool {
+    guard let first = tl.tracks.first?.source else { return false }
+    return tl.tracks.contains { $0.source != first }
+}
+
+private func replayDistinctExternalSources(in tl: ReplayTimeline) -> [AgentSource] {
+    var seen = Set<AgentSource>()
+    var out: [AgentSource] = []
+    for t in tl.tracks where t.source != tl.source {
+        if seen.insert(t.source).inserted { out.append(t.source) }
+    }
+    return out
+}
+
+private func replayHarnessAccent(for source: AgentSource, theme: AGYTheme) -> Color {
+    theme.replayHarnessAccent(for: source)
+}
+
+private func replayCompactTrackDisplayName(_ track: ReplayTrack, stripSourcePrefix: Bool) -> String {
+    guard stripSourcePrefix else { return track.name }
+    let pref = "\(track.source.badgeCode) · "
+    if track.name.hasPrefix(pref) {
+        let rest = String(track.name.dropFirst(pref.count)).trimmingCharacters(in: .whitespaces)
+        if !rest.isEmpty { return rest }
+    }
+    return track.name
+}
+
+private func replayFormatTrackTooltip(track: ReplayTrack, span: ReplaySegment?, loc: Localizer) -> String {
+    let cleanName = replayCompactTrackDisplayName(track, stripSourcePrefix: track.source != .antigravity)
+    let srcPrefix = track.source != .antigravity ? "[\(track.source.badgeCode)] " : ""
+    let header: String
+    if track.isSyntheticManifestOnly || !track.hasMeasuredTelemetry {
+        header = "\(srcPrefix)\(cleanName) (\(track.roleLabel)) · \(loc("replayManifestOnlyTag"))"
+    } else {
+        header = "\(srcPrefix)\(cleanName) (\(track.roleLabel)) · \(formatCostTabular(track.estimatedCostUSD)) · \(formatTokensShort(track.totalTokens).uppercased()) TOK"
+    }
+    var lines: [String] = [header]
     if let a = track.anatomy, a.hasTelemetry { lines.append(replayFormatAnatomyTooltip(a)) }
     if let span {
-        var segParts: [String] = []
-        if span.isError || span.errorCount > 0 { segParts.append("ERR") }
-        if let tool = span.toolName { segParts.append(tool) }
-        if span.ttftSec > 0 || span.decodeSec > 0 { segParts.append("TTFT \(formatPhaseSec(span.ttftSec)) · DEC \(formatPhaseSec(span.decodeSec))") }
-        if span.thinkingTokens > 0 { segParts.append("THINK \(formatTokensShort(span.thinkingTokens).uppercased())") }
-        if !segParts.isEmpty { lines.append("Span: " + segParts.joined(separator: " · ")) }
+        if span.isSyntheticManifestOnly {
+            let tag = loc("replayManifestOnlyTag")
+            lines.append(span.label.flatMap({ $0.isEmpty ? nil : "\($0) · \(tag)" }) ?? tag)
+        } else {
+            var segParts: [String] = []
+            if span.isError || span.errorCount > 0 { segParts.append("ERR") }
+            if let tool = span.toolName { segParts.append(tool) }
+            if span.ttftSec > 0 || span.decodeSec > 0 { segParts.append("TTFT \(formatPhaseSec(span.ttftSec)) · DEC \(formatPhaseSec(span.decodeSec))") }
+            if span.thinkingTokens > 0 { segParts.append("THINK \(formatTokensShort(span.thinkingTokens).uppercased())") }
+            if !segParts.isEmpty { lines.append("Span: " + segParts.joined(separator: " · ")) }
+        }
     }
     return lines.joined(separator: "\n")
 }
@@ -1574,6 +1821,7 @@ private struct ReplayWaterfallTrackBarCanvas: View, Equatable {
 
     var body: some View {
         let vCol = theme.isMultiColorSpectrum ? theme.accentQuaternary : theme.accentSecondary
+        let workCol = track.source != .antigravity ? replayHarnessAccent(for: track.source, theme: theme) : theme.accent
         Canvas { context, sz in
             guard sz.width > 4, sz.height > 4 else { return }
             let insetY: CGFloat = 1.5, barH = max(4, sz.height - 3)
@@ -1600,7 +1848,7 @@ private struct ReplayWaterfallTrackBarCanvas: View, Equatable {
                         ctx.strokeRect(rect.insetBy(dx: 0.35, dy: 0.35), color: theme.canvas.opacity(0.65), lineWidth: 0.65)
                     case .implement:
                         isHatched = false
-                        col = theme.accent
+                        col = workCol
                         ctx.fillRect(rect, color: col.opacity(theme.isDark ? 0.88 : 0.90))
                         ctx.strokeRect(rect.insetBy(dx: 0.35, dy: 0.35), color: theme.canvas.opacity(0.65), lineWidth: 0.65)
                     case .verifyFix:
@@ -1662,7 +1910,14 @@ private struct ReplayWaterfallTrackBarCanvas: View, Equatable {
                 switch seg.kind {
                 case .work:
                     let faulted = seg.isError || seg.errorCount > 0
-                    ctx.fillRect(rect, color: theme.accent.opacity(theme.isDark ? 0.88 : 0.90))
+                    if seg.isSyntheticManifestOnly {
+                        ctx.fillRect(rect, color: workCol.opacity(theme.isDark ? 0.36 : 0.28))
+                        var border = Path()
+                        border.addRect(rect.insetBy(dx: 0.4, dy: 0.4))
+                        ctx.strokeIfNonEmpty(border, color: (faulted ? theme.signalRed : workCol).opacity(0.82), lineWidth: 0.8, dash: [2.5, 2.0])
+                    } else {
+                        ctx.fillRect(rect, color: workCol.opacity(theme.isDark ? 0.88 : 0.90))
+                    }
                     if faulted {
                         ctx.fillRect(CGRect(x: rect.minX, y: rect.minY, width: rect.width, height: min(2.0, rect.height)), color: theme.signalRed)
                         ctx.strokeRect(rect.insetBy(dx: 0.4, dy: 0.4), color: theme.signalRed.opacity(0.82), lineWidth: 0.75)
@@ -1713,18 +1968,24 @@ private struct ReplayControlBox<Content: View>: View {
     let onTap: () -> Void
     @ViewBuilder let content: (Bool) -> Content
     @Environment(\.agyTheme) private var theme
+    @Environment(\.telemetryStaticRender) private var isStaticRender
     @State private var hovering = false
 
     var body: some View {
-        let hov = hovering && enabled
+        let hov = !isStaticRender && hovering && enabled
         let bg = isActive ? theme.accent.opacity(theme.isDark ? 0.22 : 0.13) : theme.surfaceRaised.opacity(hov ? (theme.isDark ? 0.85 : 1.0) : (theme.isDark ? 0.55 : 0.88))
         let stroke = isActive ? theme.accent : (hov ? theme.accent.opacity(0.68) : theme.hairlineStrong.opacity(enabled ? 0.85 : 0.35))
-        content(hov)
+        let box = content(hov)
             .frame(width: width, height: height).background(bg).overlay(Rectangle().stroke(stroke, lineWidth: isActive ? 1.0 : 0.8))
-            .contentShape(Rectangle()).help(helpText)
-            .accessibilityElement(children: .ignore).accessibilityLabel(helpText).accessibilityAddTraits(isActive ? [.isButton, .isSelected] : .isButton)
-            .pointingCursor(token, enabled: enabled) { hovering = $0 }
-            .onTapGesture { if enabled { onTap() } }
+        if isStaticRender {
+            box
+        } else {
+            box
+                .contentShape(Rectangle()).help(helpText)
+                .accessibilityElement(children: .ignore).accessibilityLabel(helpText).accessibilityAddTraits(isActive ? [.isButton, .isSelected] : .isButton)
+                .pointingCursor(token, enabled: enabled) { hovering = $0 }
+                .onTapGesture { if enabled { onTap() } }
+        }
     }
 }
 

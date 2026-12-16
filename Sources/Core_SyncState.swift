@@ -4,6 +4,342 @@ import Foundation
 // Zero shadow booleans: all sync lifecycle, follow-up coalescing, debounce/throttle gates,
 // hardware-migration prompt suppression, and remote-device visibility live in `CloudSyncState`.
 
+/// Both sides of an own-device month merge must obey the same export authorization.
+/// Remote peer data is never an input here.
+public struct SyncExportPolicy: Equatable, Sendable {
+    public let enabledSources: Set<AgentSource>
+
+    public init(enabledSources: Set<AgentSource>) {
+        self.enabledSources = enabledSources
+    }
+
+    public func shard(_ local: UsageArchiveData, month: String) -> UsageArchiveData {
+        local.monthShard(month, sources: enabledSources)
+    }
+
+    private static func copyNonTimeFields(from day: ArchivedDay) -> ArchivedDay {
+        ArchivedDay(
+            models: day.models,
+            timeSeconds: 0,
+            timeIntervals: nil,
+            utcIntervals: nil,
+            timeZoneId: nil,
+            timeIsEstimated: nil,
+            extraTimeLayers: nil,
+            cacheCliffs: day.cacheCliffs,
+            cacheCliffCost: day.cacheCliffCost,
+            workspaces: day.workspaces,
+            pricingRevision: day.pricingRevision
+        )
+    }
+
+    private static func mergeAuthorizedDays(
+        from authorized: UsageArchiveData,
+        into result: inout UsageArchiveData,
+        monthPrefix: String?,
+        sourceDayFilter: ((String) -> Bool)? = nil,
+        targetDayFilter: ((String) -> Bool)? = nil
+    ) {
+        for (source, days) in authorized.sources {
+            for (key, day) in days where AppDate.isValidDayKey(key) {
+                if let p = monthPrefix, !key.hasPrefix(p) { continue }
+                let hasNonTime = !day.models.isEmpty || !(day.workspaces?.isEmpty ?? true) || day.cacheCliffs > 0 || day.cacheCliffCost > 0
+                if result.sources[source]?[key] == nil {
+                    if hasNonTime {
+                        // P0-03: Copy ONLY non-time fields here so `mergeArchivedDayTimeEntries` imports time EXACTLY ONCE!
+                        result.sources[source, default: [:]][key] = copyNonTimeFields(from: day)
+                    }
+                } else if let daily = UsageArchiveLogic.buildDailyUsage(dateStr: key, day: day, source: source) {
+                    UsageArchiveLogic.mergeDay(daily, into: &result, for: source, pricingRevision: day.pricingRevision)
+                }
+            }
+            // Preserve v7 per-day `timeZoneId`, `utcIntervals`, `timeIsEstimated`, and `extraTimeLayers`,
+            // restricting migration strictly to eligible incoming source days and verified target months (P0-03 + R6 M4 + S1)!
+            UsageArchiveLogic.mergeArchivedDayTimeEntries(
+                from: authorized,
+                into: &result,
+                for: source,
+                monthPrefix: monthPrefix,
+                sourceDayFilter: sourceDayFilter,
+                targetDayFilter: targetDayFilter
+            )
+        }
+    }
+
+    public func mergeSameDeviceMonth(
+        existing: UsageArchiveData, incoming: UsageArchiveData, month: String
+    ) -> UsageArchiveData {
+        var result = shard(existing, month: month)
+        let authorized = shard(incoming, month: month)
+        Self.mergeAuthorizedDays(from: authorized, into: &result, monthPrefix: month + "-")
+        return result
+    }
+
+    /// Multi-month same-device merge for `CloudSyncService.push` (P0-03 + R6 M4 + R6 S1):
+    /// - Restricts cross-month TZ migration strictly to days belonging to `incomingByMonth` (`sourceDayFilter`),
+    ///   so loaded adjacent neighbor months NEVER cascade-migrate into unloaded ±2 months!
+    /// - Restricts emitted target days & output shards strictly to `allowedTargetMonths` (verified loaded or confirmed absent)!
+    public func mergeSameDeviceMonths(
+        existingByMonth: [String: UsageArchiveData],
+        incomingByMonth: [String: UsageArchiveData],
+        allowedTargetMonths: Set<String>? = nil
+    ) -> [String: UsageArchiveData] {
+        let validIncomingMonths = Set(incomingByMonth.keys.filter(AppDate.isValidMonthKey))
+        let validExistingMonths = Set(existingByMonth.keys.filter(AppDate.isValidMonthKey))
+        let effectiveAllowedTargets: Set<String> = {
+            if let explicit = allowedTargetMonths {
+                return Set(explicit.filter(AppDate.isValidMonthKey))
+            }
+            var allowed = validIncomingMonths.union(validExistingMonths)
+            for m in validIncomingMonths {
+                if let prev = Self.offsetMonthKey(m, by: -1) { allowed.insert(prev) }
+                if let next = Self.offsetMonthKey(m, by: 1) { allowed.insert(next) }
+            }
+            return allowed
+        }()
+
+        var combinedExisting = UsageArchiveData()
+        for (month, raw) in existingByMonth where AppDate.isValidMonthKey(month) {
+            let s = shard(raw, month: month)
+            for (src, days) in s.sources {
+                for (dk, day) in days {
+                    combinedExisting.sources[src, default: [:]][dk] = day
+                }
+            }
+        }
+        var combinedIncoming = UsageArchiveData()
+        for (month, raw) in incomingByMonth where AppDate.isValidMonthKey(month) {
+            let s = shard(raw, month: month)
+            for (src, days) in s.sources {
+                for (dk, day) in days {
+                    combinedIncoming.sources[src, default: [:]][dk] = day
+                }
+            }
+        }
+        Self.mergeAuthorizedDays(
+            from: combinedIncoming,
+            into: &combinedExisting,
+            monthPrefix: nil,
+            sourceDayFilter: { dk in validIncomingMonths.contains(String(dk.prefix(7))) },
+            targetDayFilter: { dk in effectiveAllowedTargets.contains(String(dk.prefix(7))) }
+        )
+
+        var allMonths = Set<String>()
+        for m in validExistingMonths where effectiveAllowedTargets.contains(m) { allMonths.insert(m) }
+        for m in validIncomingMonths where effectiveAllowedTargets.contains(m) { allMonths.insert(m) }
+        for (_, days) in combinedExisting.sources {
+            for dk in days.keys where AppDate.isValidDayKey(dk) {
+                let m = String(dk.prefix(7))
+                if effectiveAllowedTargets.contains(m) {
+                    allMonths.insert(m)
+                }
+            }
+        }
+
+        var out: [String: UsageArchiveData] = [:]
+        out.reserveCapacity(allMonths.count)
+        for m in allMonths.sorted() {
+            let sh = combinedExisting.monthShard(m, sources: enabledSources)
+            if !sh.isEmpty || existingByMonth[m] != nil {
+                out[m] = sh
+            }
+        }
+        return out
+    }
+
+    /// Crash-safe two-phase write plan for multi-month Cloud Sync pushes (R6 M5):
+    /// - `phase1Shards` are strictly non-destructive/additive (all pure receiver shards + additive staging shards for bidirectional transfers).
+    /// - `phase2Shards` finalize trimmed source shards ONLY AFTER every Phase 1 destination shard is durably written.
+    public struct TwoPhaseShardWritePlan: Equatable, Sendable {
+        public let phase1Shards: [String: UsageArchiveData]
+        public let phase2Shards: [String: UsageArchiveData]
+
+        public init(phase1Shards: [String: UsageArchiveData], phase2Shards: [String: UsageArchiveData]) {
+            self.phase1Shards = phase1Shards
+            self.phase2Shards = phase2Shards
+        }
+    }
+
+    /// Returns `true` iff `next` removes, shrinks, or replaces any existing day/timezone/layer in `previous`
+    /// (meaning `next` MUST wait for Phase 2 after all migrated destination shards are durably persisted; R6 M5).
+    public static func shardDropsOrReplacesExistingData(
+        previous: UsageArchiveData,
+        next: UsageArchiveData
+    ) -> Bool {
+        for (src, prevDays) in previous.sources {
+            let nextDays = next.sources[src] ?? [:]
+            for (dk, prevDay) in prevDays where AppDate.isValidDayKey(dk) {
+                guard let nextDay = nextDays[dk] else {
+                    if prevDay.hasAnyTimeData || !prevDay.models.isEmpty || !(prevDay.workspaces?.isEmpty ?? true) || prevDay.cacheCliffs > 0 || prevDay.cacheCliffCost > 0 {
+                        return true
+                    }
+                    continue
+                }
+                if prevDay.hasPrimaryTimeData {
+                    if !nextDay.hasPrimaryTimeData { return true }
+                    if nextDay.timeSeconds < prevDay.timeSeconds { return true }
+                    if prevDay.timeZoneId != nextDay.timeZoneId { return true }
+                    if let pIvs = prevDay.timeIntervals, !pIvs.isEmpty {
+                        let nIvs = nextDay.timeIntervals ?? []
+                        if !ExternalParsersLogic.intervalsCover(nIvs, target: pIvs) { return true }
+                    }
+                    if let pUTC = prevDay.utcIntervals, !pUTC.isEmpty {
+                        let nUTC = nextDay.utcIntervals ?? []
+                        if !ExternalParsersLogic.utcIntervalsCover(nUTC, target: pUTC) { return true }
+                    }
+                }
+                for pLayer in prevDay.extraTimeLayers ?? [] {
+                    let stillPresent = (nextDay.extraTimeLayers ?? []).contains(pLayer)
+                        || (nextDay.timeZoneId == pLayer.timeZoneId
+                            && nextDay.timeSeconds >= pLayer.timeSeconds
+                            && (pLayer.timeIntervals == nil || ExternalParsersLogic.intervalsCover(nextDay.timeIntervals ?? [], target: pLayer.timeIntervals ?? []))
+                            && (pLayer.utcIntervals == nil || ExternalParsersLogic.utcIntervalsCover(nextDay.utcIntervals ?? [], target: pLayer.utcIntervals ?? [])))
+                    if !stillPresent { return true }
+                }
+                for (mk, pm) in prevDay.models {
+                    guard let nm = nextDay.models[mk] else { return true }
+                    if nm.totalTokens < pm.totalTokens || nm.messages < pm.messages || nm.cost + 1e-9 < pm.cost {
+                        return true
+                    }
+                }
+            }
+        }
+        return false
+    }
+
+    /// Builds a strictly non-destructive Phase 1 staging shard preserving every existing primary & extra layer
+    /// from `previous` alongside every added/migrated record from `final` (for crash-safe bidirectional transfers; R6 M5).
+    public func buildAdditiveStagingShard(
+        previous: UsageArchiveData,
+        final: UsageArchiveData,
+        month: String
+    ) -> UsageArchiveData {
+        var staged = shard(previous, month: month)
+        let target = shard(final, month: month)
+        for (src, targetDays) in target.sources {
+            var bucket = staged.sources[src] ?? [:]
+            for (dk, tDay) in targetDays where AppDate.isValidDayKey(dk) {
+                guard var cur = bucket[dk] else {
+                    bucket[dk] = tDay
+                    continue
+                }
+                if let daily = UsageArchiveLogic.buildDailyUsage(dateStr: dk, day: tDay, source: src) {
+                    var tmp = UsageArchiveData(sources: [src: [dk: cur]])
+                    UsageArchiveLogic.mergeDay(daily, into: &tmp, for: src, pricingRevision: tDay.pricingRevision)
+                    if let updated = tmp.sources[src]?[dk] { cur = updated }
+                }
+                // Preserve existing `cur` primary untouched; store any differing `tDay` primary/extra layers in `extraTimeLayers`!
+                if tDay.hasPrimaryTimeData {
+                    if !cur.hasPrimaryTimeData {
+                        cur.timeSeconds = tDay.timeSeconds
+                        cur.timeIntervals = tDay.timeIntervals
+                        cur.utcIntervals = tDay.utcIntervals
+                        cur.timeZoneId = tDay.timeZoneId
+                        cur.timeIsEstimated = tDay.timeIsEstimated
+                    } else if cur.timeZoneId == tDay.timeZoneId
+                                && cur.timeSeconds == tDay.timeSeconds
+                                && cur.timeIntervals == tDay.timeIntervals
+                                && cur.utcIntervals == tDay.utcIntervals {
+                        // Already identical
+                    } else {
+                        let layer = ArchivedTimeLayer(
+                            timeSeconds: tDay.timeSeconds,
+                            timeIntervals: tDay.timeIntervals,
+                            utcIntervals: tDay.utcIntervals,
+                            timeZoneId: tDay.timeZoneId,
+                            timeIsEstimated: tDay.timeIsEstimated
+                        )
+                        var layers = cur.extraTimeLayers ?? []
+                        if !layers.contains(layer) {
+                            layers.append(layer)
+                            cur.extraTimeLayers = layers
+                        }
+                    }
+                }
+                for layer in tDay.extraTimeLayers ?? [] {
+                    var layers = cur.extraTimeLayers ?? []
+                    if !layers.contains(layer) {
+                        layers.append(layer)
+                        cur.extraTimeLayers = layers
+                    }
+                }
+                bucket[dk] = cur
+            }
+            if !bucket.isEmpty { staged.sources[src] = bucket }
+        }
+        return staged
+    }
+
+    /// Computes a two-phase crash-safe write plan from `existingByMonth` -> `mergedByMonth` (R6 M5):
+    /// - Pure additive/receiver shards write in Phase 1.
+    /// - Trimmed source shards wait for Phase 2 (and if ≥2 shards are trimmed in a bidirectional transfer,
+    ///   each trimmed shard first writes a non-destructive additive staging shard in Phase 1 so no crash or
+    ///   cancellation at any write boundary can lose data!).
+    public func planTwoPhaseWrites(
+        existingByMonth: [String: UsageArchiveData],
+        existingSchemaByMonth: [String: Int],
+        mergedByMonth: [String: UsageArchiveData]
+    ) -> TwoPhaseShardWritePlan {
+        var dirtyMonths: [String] = []
+        var trimmedMonths: [String] = []
+        var additiveMonths: [String] = []
+
+        for m in mergedByMonth.keys.sorted() where AppDate.isValidMonthKey(m) {
+            guard let finalShard = mergedByMonth[m] else { continue }
+            if let prev = existingByMonth[m],
+               existingSchemaByMonth[m] == UsageArchiveData.currentSchema,
+               finalShard == prev {
+                continue
+            }
+            if finalShard.isEmpty && existingByMonth[m] == nil {
+                continue
+            }
+            dirtyMonths.append(m)
+            if let prev = existingByMonth[m],
+               Self.shardDropsOrReplacesExistingData(previous: prev, next: finalShard) {
+                trimmedMonths.append(m)
+            } else {
+                additiveMonths.append(m)
+            }
+        }
+
+        var phase1: [String: UsageArchiveData] = [:]
+        var phase2: [String: UsageArchiveData] = [:]
+
+        for m in additiveMonths {
+            if let finalShard = mergedByMonth[m] {
+                phase1[m] = finalShard
+            }
+        }
+
+        let isBidirectionalTrim = trimmedMonths.count >= 2
+        for m in trimmedMonths {
+            guard let finalShard = mergedByMonth[m] else { continue }
+            if isBidirectionalTrim, let prev = existingByMonth[m] {
+                let staged = buildAdditiveStagingShard(previous: prev, final: finalShard, month: m)
+                if staged != prev {
+                    phase1[m] = staged
+                }
+            }
+            phase2[m] = finalShard
+        }
+
+        return TwoPhaseShardWritePlan(phase1Shards: phase1, phase2Shards: phase2)
+    }
+
+    /// Shifts a valid `"YYYY-MM"` month key by `deltaMonths` (`-1` or `+1`).
+    public static func offsetMonthKey(_ monthKey: String, by deltaMonths: Int) -> String? {
+        guard AppDate.isValidMonthKey(monthKey),
+              let y = Int(monthKey.prefix(4)),
+              let m = Int(monthKey.suffix(2)) else { return nil }
+        let total = y * 12 + (m - 1) + deltaMonths
+        let ny = total / 12
+        let nm = (total % 12) + 1
+        guard (1970...9998).contains(ny), (1...12).contains(nm) else { return nil }
+        return String(format: "%04d-%02d", ny, nm)
+    }
+}
+
 public enum CloudSyncTiming {
     /// Debounce delay before pushing dirty local archive months to the sync folder.
     public static let localPushDebounceSeconds: Double = 5.0

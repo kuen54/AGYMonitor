@@ -43,6 +43,24 @@ public struct FlowLink: Identifiable, Equatable, Sendable {
         self.srcY0 = srcY0; self.srcY1 = srcY1; self.dstY0 = dstY0; self.dstY1 = dstY1
     }
 }
+public struct SplitBarSegmentLayout: Equatable, Sendable {
+    public let index: Int
+    public let x: Double
+    public let width: Double
+    public init(index: Int, x: Double, width: Double) {
+        self.index = index
+        self.x = x
+        self.width = width
+    }
+}
+public struct TokenFlowCacheSignature: Hashable, Equatable, Sendable {
+    public let ints: [Int]
+    public let strings: [String]
+    public init(ints: [Int], strings: [String]) {
+        self.ints = ints
+        self.strings = strings
+    }
+}
 public struct TokenFlowLayout: Equatable, Sendable {
     public let leftNodes: [FlowNode], rightNodes: [FlowNode], links: [FlowLink], totalTokens: Int
     public init(leftNodes: [FlowNode], rightNodes: [FlowNode], links: [FlowLink], totalTokens: Int) {
@@ -91,9 +109,30 @@ public struct RadarHub: Identifiable, Equatable, Sendable {
 }
 public struct RadarNode: Identifiable, Equatable, Sendable {
     public let id: String, session: SessionInfo, workspaceLabel: String, surfaceCode: String?, hubPos: Point2D, pos: Point2D, parentNodePos: Point2D?
-    public init(id: String, session: SessionInfo, workspaceLabel: String, surfaceCode: String?, hubPos: Point2D, pos: Point2D, parentNodePos: Point2D?) {
+    public let sessionKey: SessionKey
+    public let parentSessionKey: SessionKey?
+    public let delegationKey: DelegationKey?
+    public init(
+        id: String,
+        session: SessionInfo,
+        workspaceLabel: String,
+        surfaceCode: String?,
+        hubPos: Point2D,
+        pos: Point2D,
+        parentNodePos: Point2D?,
+        sessionKey: SessionKey? = nil,
+        parentSessionKey: SessionKey? = nil,
+        delegationKey: DelegationKey? = nil,
+        preserveExplicitNilParent: Bool = false
+    ) {
         self.id = id; self.session = session; self.workspaceLabel = workspaceLabel; self.surfaceCode = surfaceCode
         self.hubPos = hubPos; self.pos = pos; self.parentNodePos = parentNodePos
+        self.sessionKey = sessionKey ?? session.sessionKey
+        let resolvedParent: SessionKey? = preserveExplicitNilParent ? parentSessionKey : (parentSessionKey ?? session.parentSessionKey)
+        self.parentSessionKey = resolvedParent
+        self.delegationKey = delegationKey ?? (resolvedParent != nil ? session.delegationJobId.map {
+            DelegationKey(childSource: session.source, jobId: $0, round: session.delegationRound ?? 1)
+        } : nil)
     }
 }
 public struct SessionRadarLayout: Equatable, Sendable {
@@ -129,6 +168,40 @@ public enum InstrumentMath {
         guard daysInMonth > 1 else { return 1 }
         let cx = normalizedX.isFinite ? min(1.0, max(0.0, normalizedX)) : 0.0
         return min(max(1, Int((cx * Double(daysInMonth - 1)).rounded()) + 1), daysInMonth)
+    }
+
+    public struct MagneticDaySnapResult: Equatable, Sendable {
+        public let snappedDay: Int
+        public let snappedNormalizedX: Double
+        public let isLockedToNode: Bool
+        public let blendToNeighbor: Double
+    }
+
+    /// Keep the day discrete while easing the reticle a fraction of a step toward its neighbor.
+    public static func magneticSnapDayPosition(
+        normalizedX: Double,
+        daysInMonth: Int,
+        deadzoneRatio: Double = 0.34,
+        maxTransitionPullRatio: Double = 0.22
+    ) -> MagneticDaySnapResult {
+        guard daysInMonth > 1, normalizedX.isFinite else {
+            return .init(snappedDay: 1, snappedNormalizedX: 0, isLockedToNode: true, blendToNeighbor: 0)
+        }
+        let nx = min(1, max(0, normalizedX))
+        let step = 1.0 / Double(daysInMonth - 1)
+        let day = nearestDay(normalizedX: nx, daysInMonth: daysInMonth)
+        let center = normalizedDayX(day: day, daysInMonth: daysInMonth)
+        let u = min(0.5, max(-0.5, (nx - center) / step))
+        let deadzone = deadzoneRatio.isFinite ? min(0.5, max(0, deadzoneRatio)) : 0.34
+        // Compare in plot coordinates so exact center ± deadzone * step survives roundoff.
+        if abs(u) <= deadzone || (nx >= center - deadzone * step && nx <= center + deadzone * step) {
+            return .init(snappedDay: day, snappedNormalizedX: center, isLockedToNode: true, blendToNeighbor: 0)
+        }
+        let pull = maxTransitionPullRatio.isFinite ? min(0.5, max(0, maxTransitionPullRatio)) : 0.22
+        let t = max(0, abs(u) - deadzone) / max(1e-6, 0.5 - deadzone)
+        let ease = t * t * (3 - 2 * t)
+        let x = center + (u < 0 ? -1 : 1) * ease * pull * step
+        return .init(snappedDay: day, snappedNormalizedX: min(1, max(0, x)), isLockedToNode: false, blendToNeighbor: ease)
     }
 
     public static func buildTopographicRidges(dailyValues: [Double], layerCount: Int = 6, samplesPerDay: Int = 4) -> TopographicRidgeResult {
@@ -225,21 +298,190 @@ public enum InstrumentMath {
         return slices
     }
 
-    // MARK: 2a. Folded Token Flow (CE-05 safe)
+    // MARK: 1c. Canonical Chart Cache Key Helpers & Proportional Split Bar Allocator (P1-02 / P1-06)
+
+    /// Canonicalizes a non-negative chart scalar into a collision-free `UInt64` bit pattern:
+    /// `-0.0`, negative, and non-finite inputs normalize to `0`, while every distinct positive
+    /// finite `Double` (including sub-millidollar `$0.0001` vs `$0.0004`) maps uniquely.
+    @inline(__always)
+    public static func canonicalPositiveDoubleBits(_ value: Double) -> UInt64 {
+        guard value.isFinite, value > 0.0 else { return 0 }
+        return value.bitPattern
+    }
+
+    /// Maps a series of chart scalars to collision-free canonical `UInt64` bit patterns.
+    public static func canonicalPositiveDoubleBitsSeries(_ values: [Double]) -> [UInt64] {
+        values.map(canonicalPositiveDoubleBits)
+    }
+
+    /// Appends the low/high 32-bit halves of `canonicalPositiveDoubleBits(value)` into an integer cache key buffer.
+    @inline(__always)
+    public static func appendCanonicalDoubleBits(_ value: Double, into ints: inout [Int]) {
+        let bits = canonicalPositiveDoubleBits(value)
+        ints.append(Int(truncatingIfNeeded: bits & 0xFFFF_FFFF))
+        ints.append(Int(truncatingIfNeeded: (bits >> 32) & 0xFFFF_FFFF))
+    }
+
+    /// Allocates horizontal widths for every positive finite value inside `totalWidth`, reserving
+    /// `minSegmentWidth` for EVERY positive segment FIRST before distributing remaining width
+    /// proportionally so extreme ratios (e.g. `1 / 9998 / 1`) never collapse the final segment to 0.
+    public static func allocateSplitBarSegments(
+        values: [Double],
+        totalWidth: Double,
+        gap: Double = 1.5,
+        minSegmentWidth: Double = 2.0
+    ) -> [SplitBarSegmentLayout] {
+        let active: [(index: Int, value: Double)] = values.enumerated().compactMap { offset, v in
+            (v.isFinite && v > 0.0) ? (offset, v) : nil
+        }
+        guard !active.isEmpty, totalWidth.isFinite, totalWidth > 0.0 else { return [] }
+        let n = active.count
+        let safeGap: Double = (gap.isFinite && gap > 0.0 && n > 1)
+            ? min(gap, (totalWidth * 0.25) / Double(n - 1))
+            : 0.0
+        let totalGap = safeGap * Double(max(0, n - 1))
+        let usable = max(0.0, totalWidth - totalGap)
+        guard usable > 0.0 else { return [] }
+        let sum = active.reduce(0.0) { $0 + $1.value }
+        guard sum.isFinite, sum > 0.0 else { return [] }
+        let reqMin = (minSegmentWidth.isFinite && minSegmentWidth > 0.0) ? minSegmentWidth : 0.0
+        let effectiveMin = min(reqMin, usable / Double(n))
+        let flex = max(0.0, usable - effectiveMin * Double(n))
+
+        var out: [SplitBarSegmentLayout] = []
+        out.reserveCapacity(n)
+        var cursor = 0.0
+        var remainingUsable = usable
+        for i in 0..<n {
+            let isLast = (i == n - 1)
+            let w: Double
+            if isLast {
+                w = max(0.0, remainingUsable)
+            } else {
+                let raw = effectiveMin + flex * (active[i].value / sum)
+                let maxAllowed = max(effectiveMin, remainingUsable - effectiveMin * Double(n - 1 - i))
+                w = min(maxAllowed, max(effectiveMin, raw))
+            }
+            out.append(SplitBarSegmentLayout(index: active[i].index, x: cursor, width: w))
+            cursor += w + safeGap
+            remainingUsable = max(0.0, remainingUsable - w)
+        }
+        return out
+    }
+
+    /// Collision-free cache key signature for `TokenFlowLayout`: binds every ordered link's
+    /// exact `(modelId, channel)` endpoint AND value so swapping two rows' channels with identical
+    /// row/column totals and non-zero multiset ALWAYS yields a distinct signature.
+    public static func tokenFlowCacheSignature(
+        layout: TokenFlowLayout,
+        styleRevision: Int,
+        leftSourceMasks: [Int],
+        dominantLinkId: String?
+    ) -> TokenFlowCacheSignature {
+        var ints: [Int] = [
+            styleRevision,
+            layout.leftNodes.count,
+            layout.rightNodes.count,
+            layout.links.count,
+            layout.totalTokens,
+        ]
+        ints.reserveCapacity(5 + layout.leftNodes.count * 2 + layout.rightNodes.count + layout.links.count * 2)
+        for (idx, n) in layout.leftNodes.enumerated() {
+            ints.append(n.value)
+            ints.append(idx < leftSourceMasks.count ? leftSourceMasks[idx] : 0)
+        }
+        for n in layout.rightNodes {
+            ints.append(n.value)
+        }
+        for l in layout.links {
+            ints.append(l.channel.rawValue)
+            ints.append(l.value)
+        }
+        var strings: [String] = []
+        strings.reserveCapacity(layout.leftNodes.count + layout.rightNodes.count + 1 + layout.links.count)
+        strings.append(contentsOf: layout.leftNodes.map(\.id))
+        strings.append(contentsOf: layout.rightNodes.map(\.id))
+        strings.append(dominantLinkId ?? "")
+        strings.append(contentsOf: layout.links.map(\.id))
+        return TokenFlowCacheSignature(ints: ints, strings: strings)
+    }
+
+    // MARK: 2a. Folded Token Flow (CE-05 & P1-05 conserved tail rollup safe)
 
     @inline(__always)
     private static func channelValue(_ m: ModelUsage, _ ch: TokenChannel) -> Int {
         switch ch { case .cacheRead: return max(0, m.cacheRead); case .input: return max(0, m.inputTokens); case .output: return max(0, m.outputTokens); case .cacheWrite: return max(0, m.cacheWrite) }
     }
 
+    /// Returns display-capped model entries for Folded Token Flow, conserving 100% of positive
+    /// model tokens by rolling any tail beyond `maxModels` into a synthetic `"other_strata"` bucket.
+    public static func tokenFlowDisplayEntries(models: [ModelUsage], maxModels: Int = 6) -> [DisplayModelEntry] {
+        let positive = models.filter { $0.totalTokens > 0 }.sorted {
+            if $0.totalTokens != $1.totalTokens { return $0.totalTokens > $1.totalTokens }
+            if $0.cost != $1.cost { return $0.cost > $1.cost }
+            return $0.id < $1.id
+        }
+        guard !positive.isEmpty else { return [] }
+        let limit = max(1, maxModels)
+        if positive.count <= limit {
+            return positive.map { DisplayModelEntry(usage: $0, focusTarget: .single($0.id)) }
+        }
+        if limit == 1 {
+            let existingLower = Set(positive.map { $0.id.lowercased() })
+            var syntheticId = ModelFocusTarget.aggregatedTailPrefix
+            if existingLower.contains(syntheticId) {
+                var suffix = 2
+                while existingLower.contains("\(ModelFocusTarget.aggregatedTailPrefix)_\(suffix)") { suffix += 1 }
+                syntheticId = "\(ModelFocusTarget.aggregatedTailPrefix)_\(suffix)"
+            }
+            let rolled = ModelUsage(
+                id: syntheticId,
+                name: "Other",
+                cost: positive.reduce(0.0) { $0 + CoreKit.nonNeg($1.cost) },
+                messages: positive.reduce(0) { $0 + max(0, $1.messages) },
+                inputTokens: positive.reduce(0) { $0 + max(0, $1.inputTokens) },
+                outputTokens: positive.reduce(0) { $0 + max(0, $1.outputTokens) },
+                cacheRead: positive.reduce(0) { $0 + max(0, $1.cacheRead) },
+                cacheWrite: positive.reduce(0) { $0 + max(0, $1.cacheWrite) }
+            )
+            let target = ModelFocusTarget(
+                rowId: syntheticId,
+                memberIds: Set(positive.map { $0.id.lowercased() }),
+                isAggregated: true,
+                shortCode: ModelClass.other.shortCode
+            )
+            return [DisplayModelEntry(usage: rolled, focusTarget: target)]
+        }
+        return capDisplayModels(positive, maxRows: limit, byCost: false)
+    }
+
+    /// Reconciles an active `ModelFocusTarget` against refreshed row targets.
+    /// If the hovered row ID still exists (for example synthetic `"other_strata"` after a 5th/6th rank swap),
+    /// returns the updated target with the fresh `memberIds` set instead of keeping stale members;
+    /// if the row disappeared, falls back to `fallbackRowId` (when still valid) or `nil`.
+    public static func reconcileFocusedTarget(
+        _ current: ModelFocusTarget?,
+        validTargets: [ModelFocusTarget],
+        fallbackRowId: String? = nil
+    ) -> ModelFocusTarget? {
+        guard let cur = current else { return nil }
+        let map = Dictionary(validTargets.map { ($0.rowId, $0) }, uniquingKeysWith: { _, l in l })
+        if let updated = map[cur.rowId] {
+            return updated
+        }
+        return fallbackRowId.flatMap { map[$0] }
+    }
+
     public static func buildTokenFlowLayout(models: [ModelUsage], maxModels: Int = 6, nodeGap: Double = 0.036) -> TokenFlowLayout {
-        let kept = Array(models.filter { $0.totalTokens > 0 }.sorted { $0.totalTokens > $1.totalTokens }.prefix(max(1, maxModels)))
+        let displayEntries = tokenFlowDisplayEntries(models: models, maxModels: maxModels)
+        let kept = displayEntries.map(\.usage)
         let mCount = kept.count, total = kept.reduce(0) { $0 + $1.totalTokens }
         guard mCount > 0, total > 0 else { return TokenFlowLayout(leftNodes: [], rightNodes: [], links: [], totalTokens: 0) }
         let leftSpans = allocateSpans(values: kept.map(\.totalTokens), minSpan: 0.055, gap: nodeGap)
         let leftNodes = (0..<mCount).map { i -> FlowNode in
-            let m = kept[i], mc = ModelClass(rawValue: m.id.lowercased()) ?? ModelClass.classify(m.id)
-            return FlowNode(id: m.id, label: mc.shortCode, value: m.totalTokens, y0: leftSpans[i].y0, y1: leftSpans[i].y1)
+            let m = kept[i]
+            let code = displayEntries[i].focusTarget.shortCode
+            return FlowNode(id: m.id, label: code, value: m.totalTokens, y0: leftSpans[i].y0, y1: leftSpans[i].y1)
         }
         let activeCh = TokenChannel.allCases.compactMap { ch -> (TokenChannel, Int)? in
             let s = kept.reduce(0) { $0 + channelValue($1, ch) }
@@ -596,21 +838,29 @@ public enum InstrumentMath {
 
     public static func buildSessionRadarLayout(sessions: [SessionInfo], labels: [String: String]) -> SessionRadarLayout {
         guard !sessions.isEmpty else { return SessionRadarLayout(hubs: [], nodes: []) }
+        let uniqueSessions = SessionLogic.dedupBySessionKey(sessions)
         var grouped: [String: [SessionInfo]] = [:]
-        for s in sessions { grouped[s.cwd, default: []].append(s) }
+        for s in uniqueSessions { grouped[s.cwd, default: []].append(s) }
         let sortedCwds = grouped.keys.sorted { let ca = grouped[$0]?.count ?? 0, cb = grouped[$1]?.count ?? 0; return ca != cb ? ca > cb : $0 < $1 }
         let anchors = computeHubAnchors(count: sortedCwds.count)
-        var hubs: [RadarHub] = [], posById: [String: Point2D] = [:], drafts: [(SessionInfo, RadarHub, Point2D)] = []
-        hubs.reserveCapacity(sortedCwds.count); posById.reserveCapacity(sessions.count); drafts.reserveCapacity(sessions.count)
+        var hubs: [RadarHub] = [], posByKey: [SessionKey: Point2D] = [:], parentByKey: [SessionKey: SessionKey] = [:], drafts: [(SessionInfo, RadarHub, Point2D)] = []
+        hubs.reserveCapacity(sortedCwds.count); posByKey.reserveCapacity(uniqueSessions.count); drafts.reserveCapacity(uniqueSessions.count)
         for (hIdx, cwd) in sortedCwds.enumerated() {
             let hub = RadarHub(id: cwd, label: labels[cwd] ?? SessionLogic.basename(cwd), pos: anchors[hIdx]); hubs.append(hub)
-            let members = (grouped[cwd] ?? []).sorted { $0.status != $1.status ? statusSortRank($0.status) < statusSortRank($1.status) : $0.sessionId < $1.sessionId }
+            let members = (grouped[cwd] ?? []).sorted {
+                if $0.status != $1.status { return statusSortRank($0.status) < statusSortRank($1.status) }
+                if $0.source != $1.source { return $0.source.rawValue < $1.source.rawValue }
+                return $0.sessionId < $1.sessionId
+            }
             let n = members.count, baseAng = -Double.pi * 0.4 + Double(hIdx) * 1.15, step = 2.0 * Double.pi / Double(max(1, n))
             let rx = n == 1 ? 0.085 : 0.115, ry = n == 1 ? 0.145 : 0.195
             for (mIdx, s) in members.enumerated() {
                 let ang = baseAng + Double(mIdx) * step
                 let pt = Point2D(x: min(0.92, max(0.08, hub.pos.x + cos(ang) * rx)), y: min(0.82, max(0.18, hub.pos.y + sin(ang) * ry)))
-                posById[s.sessionId] = pt; drafts.append((s, hub, pt))
+                let sk = s.sessionKey
+                posByKey[sk] = pt
+                if let pk = s.parentSessionKey, pk != sk { parentByKey[sk] = pk }
+                drafts.append((s, hub, pt))
             }
         }
         let nodes = drafts.map { s, hub, pt -> RadarNode in
@@ -618,8 +868,32 @@ public enum InstrumentMath {
             switch SessionSurfaceBadge.from(entrypoint: s.entrypoint, surface: s.surface) {
             case .cli: code = "CLI"; case .desktop: code = "DESK"; case .ide: code = "IDE"; case .none: code = nil
             }
-            return RadarNode(id: s.sessionId, session: s, workspaceLabel: hub.label, surfaceCode: code,
-                             hubPos: hub.pos, pos: pt, parentNodePos: s.parentSessionId.flatMap { posById[$0] })
+            let sk = s.sessionKey
+            let validParentKey: SessionKey? = {
+                guard let pk = s.parentSessionKey,
+                      pk != sk,
+                      posByKey[pk] != nil,
+                      !SessionLogic.hasParentCycle(startingAt: sk, parentByKey: parentByKey),
+                      parentByKey[pk] == nil else {
+                    return nil
+                }
+                return pk
+            }()
+            return RadarNode(
+                id: s.sessionId,
+                session: s,
+                workspaceLabel: hub.label,
+                surfaceCode: code,
+                hubPos: hub.pos,
+                pos: pt,
+                parentNodePos: validParentKey.flatMap { posByKey[$0] },
+                sessionKey: sk,
+                parentSessionKey: validParentKey,
+                delegationKey: validParentKey != nil ? s.delegationJobId.map {
+                    DelegationKey(childSource: s.source, jobId: $0, round: s.delegationRound ?? 1)
+                } : nil,
+                preserveExplicitNilParent: true
+            )
         }
         return SessionRadarLayout(hubs: hubs, nodes: nodes)
     }
@@ -662,8 +936,21 @@ public enum InstrumentMath {
 
     public static func hitTestRadarNode(x: Double, y: Double, width: Double, height: Double, nodes: [RadarNode], maxRadius: Double = 18.0) -> RadarNode? {
         guard x.isFinite, y.isFinite, width.isFinite, height.isFinite, maxRadius.isFinite, width > 0, height > 0, maxRadius > 0, !nodes.isEmpty else { return nil }
-        var best: RadarNode? = nil, bestDist = maxRadius
-        for n in nodes { let d = hypot(x - n.pos.x * width, y - n.pos.y * height); if d <= bestDist { bestDist = d; best = n } }
+        var best: RadarNode? = nil
+        var bestDist = maxRadius
+        var bestDistSq = maxRadius * maxRadius
+        for n in nodes {
+            let dx = x - n.pos.x * width
+            if abs(dx) > bestDist { continue }
+            let dy = y - n.pos.y * height
+            if abs(dy) > bestDist { continue }
+            let dSq = dx * dx + dy * dy
+            if dSq <= bestDistSq {
+                bestDistSq = dSq
+                bestDist = dSq.squareRoot()
+                best = n
+            }
+        }
         return best
     }
 
@@ -673,5 +960,209 @@ public enum InstrumentMath {
         guard innerH.isFinite, rnx.isFinite, rny.isFinite else { return nil }
         let nx = min(0.9999, max(0.0, rnx)), ny = min(0.9999, max(0.0, rny))
         return (col: min(52, max(0, Int(nx * 53.0))), row: min(6, max(0, Int(ny * 7.0))), normX: nx, normY: ny)
+    }
+
+    // MARK: 6. Display Model Capping & Exact-Bucket Focus Projection (P0-6 / P1-5)
+
+    /// Caps a period's model list to at most `maxRows` display entries, collapsing any tail
+    /// beyond `maxRows - 1` into a dedicated synthetic `"other_strata"` row carrying the exact
+    /// set of collapsed member bucket IDs so it never collides with real AGY `"other"`.
+    public static func capDisplayModels(_ raw: [ModelUsage], maxRows: Int = 6, byCost: Bool = true) -> [DisplayModelEntry] {
+        guard maxRows >= 2, raw.count > maxRows else {
+            return raw.map { DisplayModelEntry(usage: $0, focusTarget: .single($0.id)) }
+        }
+        let sorted = raw.sorted {
+            if byCost {
+                if $0.cost != $1.cost { return $0.cost > $1.cost }
+                if $0.totalTokens != $1.totalTokens { return $0.totalTokens > $1.totalTokens }
+            } else {
+                if $0.totalTokens != $1.totalTokens { return $0.totalTokens > $1.totalTokens }
+                if $0.cost != $1.cost { return $0.cost > $1.cost }
+            }
+            return $0.id < $1.id
+        }
+        let head = Array(sorted.prefix(maxRows - 1))
+        let tail = Array(sorted.dropFirst(maxRows - 1))
+        let existingLower = Set(raw.map { $0.id.lowercased() })
+        let syntheticId: String = {
+            if !existingLower.contains(ModelFocusTarget.aggregatedTailPrefix) {
+                return ModelFocusTarget.aggregatedTailPrefix
+            }
+            var suffix = 2
+            while existingLower.contains("\(ModelFocusTarget.aggregatedTailPrefix)_\(suffix)") {
+                suffix += 1
+            }
+            return "\(ModelFocusTarget.aggregatedTailPrefix)_\(suffix)"
+        }()
+        let tailUsage = ModelUsage(
+            id: syntheticId,
+            name: "Other",
+            cost: tail.reduce(0.0) { $0 + CoreKit.nonNeg($1.cost) },
+            messages: tail.reduce(0) { $0 + max(0, $1.messages) },
+            inputTokens: tail.reduce(0) { $0 + max(0, $1.inputTokens) },
+            outputTokens: tail.reduce(0) { $0 + max(0, $1.outputTokens) },
+            cacheRead: tail.reduce(0) { $0 + max(0, $1.cacheRead) },
+            cacheWrite: tail.reduce(0) { $0 + max(0, $1.cacheWrite) }
+        )
+        let tailTarget = ModelFocusTarget(
+            rowId: syntheticId,
+            memberIds: Set(tail.map { $0.id.lowercased() }),
+            isAggregated: true,
+            shortCode: ModelClass.other.shortCode
+        )
+        var entries = head.map { DisplayModelEntry(usage: $0, focusTarget: .single($0.id)) }
+        entries.append(DisplayModelEntry(usage: tailUsage, focusTarget: tailTarget))
+        return entries
+    }
+}
+
+/// Identifies a focused model row across Cost/Tokens charts, preserving exact member bucket IDs
+/// for synthetic aggregated tail rows ("Other") so they never collide with real AGY `"other"`.
+public struct ModelFocusTarget: Hashable, Equatable, Sendable {
+    public static let aggregatedTailPrefix = "other_strata"
+
+    public let rowId: String
+    public let memberIds: Set<String>
+    public let isAggregated: Bool
+    public let shortCode: String
+
+    public init(rowId: String, memberIds: Set<String>? = nil, isAggregated: Bool = false, shortCode: String? = nil) {
+        self.rowId = rowId
+        if let memberIds {
+            self.memberIds = Set(memberIds.map { $0.lowercased() })
+        } else {
+            self.memberIds = [rowId.lowercased()]
+        }
+        self.isAggregated = isAggregated
+        if let shortCode, !shortCode.isEmpty {
+            self.shortCode = shortCode
+        } else if isAggregated {
+            self.shortCode = ModelClass.other.shortCode
+        } else {
+            self.shortCode = Self.defaultShortCode(for: rowId)
+        }
+    }
+
+    public static func single(_ modelId: String) -> ModelFocusTarget {
+        ModelFocusTarget(rowId: modelId, memberIds: [modelId.lowercased()], isAggregated: false)
+    }
+
+    public static func defaultShortCode(for modelId: String) -> String {
+        let lower = modelId.lowercased()
+        if let ext = ExternalModelBucket(rawValue: lower) { return ext.shortCode }
+        return (ModelClass(rawValue: lower) ?? ModelClass.classify(modelId)).shortCode
+    }
+
+    /// Stable, collision-free cache key encoding exact member sets for aggregated rows.
+    public var cacheKeyString: String {
+        if !isAggregated { return rowId }
+        return "\(rowId):\(memberIds.sorted().joined(separator: ","))"
+    }
+}
+
+public struct DisplayModelEntry: Identifiable, Equatable, Sendable {
+    public var id: String { usage.id }
+    public let usage: ModelUsage
+    public let focusTarget: ModelFocusTarget
+
+    public init(usage: ModelUsage, focusTarget: ModelFocusTarget) {
+        self.usage = usage
+        self.focusTarget = focusTarget
+    }
+}
+
+/// Pure-Core exact-bucket & aggregated-tail focus projection shared by Instrument SignalPlot,
+/// Classic DailyChart, and Hero StrataBar.
+public enum ModelFocusMatcher {
+    public struct FocusedDailySeries: Equatable, Sendable {
+        public let target: ModelFocusTarget
+        public let values: [Double]
+        public let dayTopCode: [String?]
+        public let dayCacheHit: [Int?]
+        public let matchedDayCount: Int
+    }
+
+    /// Matches `model` against `target`:
+    /// - Exact case-insensitive membership in `target.memberIds` always matches.
+    /// - Canonical `ExternalModelBucket` IDs never fall back to `ModelClass`.
+    /// - Canonical non-`.other` AGY `ModelClass` members match un-normalized legacy AGY raw IDs
+    ///   only when `model.id` is neither an `ExternalModelBucket`, a canonical `ModelClass`,
+    ///   nor a synthetic `other_strata*` ID.
+    public static func matches(_ model: ModelUsage, target: ModelFocusTarget) -> Bool {
+        let modelIdLower = model.id.lowercased()
+        if target.memberIds.contains(modelIdLower) { return true }
+        guard ExternalModelBucket(rawValue: modelIdLower) == nil,
+              ModelClass(rawValue: modelIdLower) == nil,
+              !modelIdLower.hasPrefix(ModelFocusTarget.aggregatedTailPrefix) else {
+            return false
+        }
+        let classified = ModelClass.classify(modelIdLower)
+        guard classified != .other else { return false }
+        return target.memberIds.contains(classified.rawValue)
+    }
+
+    /// Projects daily values, per-day short codes, and cache hit percentages strictly for `target`.
+    /// Days without matching usage produce `0` value, `nil` cache hit, and `target.shortCode`
+    /// so Cost and Tokens readouts never leak another model's amount or short code.
+    public static func focusedDailySeries(
+        target: ModelFocusTarget,
+        daysInMonth: Int,
+        dayLookup: [Int: DailyUsage],
+        isCost: Bool
+    ) -> FocusedDailySeries {
+        let count = max(0, daysInMonth)
+        var values = [Double](repeating: 0, count: count)
+        let topCodes = [String?](repeating: target.shortCode, count: count)
+        var hits = [Int?](repeating: nil, count: count)
+        var matchedDays = 0
+
+        if count > 0 {
+            for day in 1...count {
+                let idx = day - 1
+                guard let u = dayLookup[day] else { continue }
+                let matching = u.models.filter { matches($0, target: target) }
+                guard !matching.isEmpty else { continue }
+                matchedDays += 1
+                if isCost {
+                    values[idx] = matching.reduce(0.0) { $0 + CoreKit.nonNeg($1.cost) }
+                } else {
+                    let totalTok = matching.reduce(0) { $0 + max(0, $1.totalTokens) }
+                    let inp = matching.reduce(0) { $0 + max(0, $1.inputTokens) }
+                    let cr = matching.reduce(0) { $0 + max(0, $1.cacheRead) }
+                    values[idx] = Double(totalTok)
+                    hits[idx] = UsageTelemetryLogic.cacheHitPercent(input: inp, cacheRead: cr).map { Int($0.rounded()) }
+                }
+            }
+        }
+
+        return FocusedDailySeries(
+            target: target,
+            values: values,
+            dayTopCode: topCodes,
+            dayCacheHit: hits,
+            matchedDayCount: matchedDays
+        )
+    }
+
+    /// Normalized `(x, y)` anchor for `day` on `focusedRidge`, scaled against `baseMaxValue`.
+    /// All-zero focused curves (`focusedRidge.maxValue <= 0`) anchor strictly at `y == 0`.
+    public static func focusedDayAnchor(
+        day: Int,
+        daysInMonth: Int,
+        baseMaxValue: Double,
+        focusedRidge: TopographicRidgeResult
+    ) -> Point2D {
+        let count = max(1, daysInMonth)
+        let idx = day - 1
+        let nx = InstrumentMath.normalizedDayX(day: day, daysInMonth: count)
+        guard baseMaxValue.isFinite, baseMaxValue > 0, focusedRidge.maxValue.isFinite, focusedRidge.maxValue > 0 else {
+            return Point2D(x: nx, y: 0)
+        }
+        let scale = min(1.0, focusedRidge.maxValue / baseMaxValue)
+        if idx >= 0, idx < focusedRidge.dayAnchors.count {
+            let fa = focusedRidge.dayAnchors[idx]
+            return Point2D(x: fa.x, y: max(0.0, min(1.0, fa.y * scale)))
+        }
+        return Point2D(x: nx, y: 0)
     }
 }

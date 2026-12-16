@@ -244,14 +244,14 @@ private struct PolarChronometerData: Equatable {
         viewingYear: Int,
         viewingMonth: Int,
         resolvedWeekMonday: Date?,
-        timeData: TimeData
+        timeData: TimeData,
+        todayKey: String = AppDate.dayKey(Date())
     ) -> PolarChronometerData {
         let prefix = String(format: "%04d-%02d-", viewingYear, viewingMonth)
         let weeks = TimeLogic.weeksOfMonth(year: viewingYear, month: viewingMonth)
         let selIdx = resolvedWeekMonday.flatMap { TimeLogic.weekIndex(of: $0, in: weeks) }
         let dayKeys = resolvedWeekMonday.map(TimeLogic.weekDayKeys) ?? []
         let rendered = TimeLogic.renderedDayKeys(dayKeys, monthPrefix: prefix, days: timeData.days)
-        let todayKey = AppDate.dayKey(Date())
         let weekTotal = TimeLogic.totalSeconds(in: timeData.days, dayKeys: rendered)
         let avgDivisor = TimeLogic.avgDivisor(dayKeys: dayKeys, todayKey: todayKey, renderedCount: rendered.count)
         let avgTotal = weekTotal / avgDivisor
@@ -415,10 +415,13 @@ struct PolarChronometerWeekChart: View {
             viewingYear: store.viewingYear,
             viewingMonth: store.viewingMonth,
             resolvedWeekMonday: store.resolvedWeekMonday,
-            timeData: timeData
+            timeData: timeData,
+            todayKey: store.currentCalendarIdentity().localDayKey
         )
+        let scopeResetKey = "\(store.dataSources.usageFilter.rawValue)|\(store.dataSources.effectiveUsageSourcesMask)|\(store.deviceScopeRevision)"
         PolarChronometerPlate(
             data: data,
+            scopeResetKey: scopeResetKey,
             hoverBox: hoverBox,
             onDecrement: { store.navigateTimeWeek(offset: -1) },
             onIncrement: { store.navigateTimeWeek(offset: 1) }
@@ -429,6 +432,7 @@ struct PolarChronometerWeekChart: View {
 
 private struct PolarChronometerPlate: View, Equatable {
     let data: PolarChronometerData
+    let scopeResetKey: String
     let hoverBox: PolarChronometerHoverBox
     let onDecrement: () -> Void
     let onIncrement: () -> Void
@@ -440,7 +444,7 @@ private struct PolarChronometerPlate: View, Equatable {
     @Environment(\.telemetryReduceMotion) private var reduceMotion
 
     static func == (lhs: PolarChronometerPlate, rhs: PolarChronometerPlate) -> Bool {
-        lhs.data == rhs.data && lhs.hoverBox === rhs.hoverBox
+        lhs.data == rhs.data && lhs.scopeResetKey == rhs.scopeResetKey && lhs.hoverBox === rhs.hoverBox
     }
 
     var body: some View {
@@ -523,6 +527,7 @@ private struct PolarChronometerPlate: View, Equatable {
             SpecimenColophon(note: "* Concentric 24-hour chronometer · 00:00 meridian index (01 Mon outer → 07 Sun inner)", figure: "FIG. 03")
         }
         .onAppear { hoverBox.model.reconcile(dayKeys: data.dayKeys, validArcs: data.arcs) }
+        .onChange(of: scopeResetKey) { _ in hoverBox.model.resetAll() }
         .onChange(of: data.dayKeys) { hoverBox.model.reconcile(dayKeys: $0, validArcs: data.arcs) }
         .onChange(of: data.arcs) { hoverBox.model.reconcile(dayKeys: data.dayKeys, validArcs: $0) }
         .onChange(of: isPanelVisible) { if !$0 { hoverBox.model.resetAll() } }
@@ -833,7 +838,7 @@ private struct PolarDialInteractiveLayer: View {
             : hoverModel.resolvedFocus(dayKeys: data.dayKeys, validArcs: data.arcs)
         let gateLetters = polarGateWeekdayLetters(for: loc.language)
 
-        ZStack {
+        let dialStage = ZStack {
             PolarStaticActivityLayer(
                 data: data,
                 symbols: symbols,
@@ -849,32 +854,38 @@ private struct PolarDialInteractiveLayer: View {
             .allowsHitTesting(false)
         }
         .frame(width: stageSize.width, height: stageSize.height)
-        .contentShape(Rectangle())
-        .onContinuousHover(coordinateSpace: .local) { phase in
-            if case .active(let pt) = phase {
-                let hit = InstrumentMath.hitTestPolarArc(
-                    dx: Double(pt.x - stageSize.width * 0.5),
-                    dy: Double(pt.y - stageSize.height * 0.5),
-                    outerRadius: Double(PolarChronometerGeom.outerRadius),
-                    ringStep: Double(PolarChronometerGeom.ringStep),
-                    ringCount: 7,
-                    weekendGap: Double(PolarChronometerGeom.weekendGap),
-                    arcs: data.arcs
-                )
-                hoverModel.updateDialHover(
-                    hit: hit,
-                    dayKeys: data.dayKeys,
-                    validArcs: data.arcs,
-                    hapticsEnabled: hapticsEnabled && !isStaticRender
-                )
-            } else {
-                hoverModel.endDialHover()
-            }
+
+        if isStaticRender {
+            dialStage
+        } else {
+            dialStage
+                .contentShape(Rectangle())
+                .onContinuousHover(coordinateSpace: .local) { phase in
+                    if case .active(let pt) = phase {
+                        let hit = InstrumentMath.hitTestPolarArc(
+                            dx: Double(pt.x - stageSize.width * 0.5),
+                            dy: Double(pt.y - stageSize.height * 0.5),
+                            outerRadius: Double(PolarChronometerGeom.outerRadius),
+                            ringStep: Double(PolarChronometerGeom.ringStep),
+                            ringCount: 7,
+                            weekendGap: Double(PolarChronometerGeom.weekendGap),
+                            arcs: data.arcs
+                        )
+                        hoverModel.updateDialHover(
+                            hit: hit,
+                            dayKeys: data.dayKeys,
+                            validArcs: data.arcs,
+                            hapticsEnabled: hapticsEnabled
+                        )
+                    } else {
+                        hoverModel.endDialHover()
+                    }
+                }
+                .onTapGesture {
+                    hoverModel.tapDial(dayKeys: data.dayKeys, validArcs: data.arcs, hapticsEnabled: hapticsEnabled)
+                }
+                .onDisappear { hoverModel.endDialHover() }
         }
-        .onTapGesture {
-            hoverModel.tapDial(dayKeys: data.dayKeys, validArcs: data.arcs, hapticsEnabled: hapticsEnabled && !isStaticRender)
-        }
-        .onDisappear { hoverModel.endDialHover() }
     }
 
     private func drawActiveOverlay(in ctx: GraphicsContext, size: CGSize, focus: PolarChronometerHoverModel.ResolvedFocus, gateLetters: [String]) {
@@ -1060,7 +1071,7 @@ private struct PolarChronometerLedgerStrip: View {
                 let total = data.dayTotals.indices.contains(idx) ? data.dayTotals[idx] : 0
                 let isToday = (key == data.todayKey), isPinned = (focus.pinnedDayKey == key)
                 let focused = isPinned || focus.hoveredDayKey == key || focus.hoveredArc?.dayKey == key || (!anyFocus && isToday)
-                VStack(spacing: 2) {
+                let dayCell = VStack(spacing: 2) {
                     HStack(spacing: 2) {
                         if isToday { Rectangle().fill(focused ? theme.accent : theme.accent.opacity(0.65)).frame(width: 3.2, height: 3.2) }
                         monoText(String(format: "%02d", idx + 1), 6, weight: focused ? .semibold : .regular, color: focused ? theme.accent.opacity(0.92) : theme.inkMuted.opacity(0.78))
@@ -1079,23 +1090,29 @@ private struct PolarChronometerLedgerStrip: View {
                         Rectangle().fill(theme.accent).frame(height: isPinned ? 2.0 : 1.5)
                     } else if idx >= 5 { Rectangle().fill(theme.surface.opacity(theme.isDark ? 0.24 : 0.34)) }
                 })
-                .contentShape(Rectangle())
-                .pointingCursor("polar-ledger-\(idx)") { inside in
-                    hoverModel.setLedgerHover(
-                        dayKey: key,
-                        inside: inside,
-                        dayKeys: data.dayKeys,
-                        validArcs: data.arcs,
-                        hapticsEnabled: hapticsEnabled && !isStaticRender
-                    )
-                }
-                .onTapGesture {
-                    hoverModel.toggleLedgerPin(
-                        dayKey: key,
-                        dayKeys: data.dayKeys,
-                        validArcs: data.arcs,
-                        hapticsEnabled: hapticsEnabled && !isStaticRender
-                    )
+
+                if isStaticRender {
+                    dayCell
+                } else {
+                    dayCell
+                        .contentShape(Rectangle())
+                        .pointingCursor("polar-ledger-\(idx)") { inside in
+                            hoverModel.setLedgerHover(
+                                dayKey: key,
+                                inside: inside,
+                                dayKeys: data.dayKeys,
+                                validArcs: data.arcs,
+                                hapticsEnabled: hapticsEnabled
+                            )
+                        }
+                        .onTapGesture {
+                            hoverModel.toggleLedgerPin(
+                                dayKey: key,
+                                dayKeys: data.dayKeys,
+                                validArcs: data.arcs,
+                                hapticsEnabled: hapticsEnabled
+                            )
+                        }
                 }
                 if idx < data.dayKeys.count - 1 {
                     if idx == 4 {

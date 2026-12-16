@@ -15,6 +15,12 @@ public enum ContextWindowCatalog {
             if l.contains("5-5") || l.contains("5.5") { return 840_000 }
             return 200_000
         }
+        // Codex effective default windows (95% of 500k / 272k). Event limits win.
+        switch ExternalModelBucket.classify(l, source: .codex) {
+        case .gptSol, .gptTerra: return 475_000
+        case .gptAstra, .gptLuna: return 258_400
+        default: break
+        }
         if l.contains("flash-worker-agy") { return 512_000 }
         if l.contains("carbon") || l.contains("argon") || l.contains("neon") || l.contains("hydrogen")
             || l.contains("orchestrator") || l.contains("gemini-4") { return 512_000 }
@@ -149,6 +155,10 @@ public struct LiveWaitingToolGate: Equatable, Sendable {
         case "delete_file": return "DEL"
         case "search_web": return "WEB"
         case "swarm": return "SWARM"
+        case "cdx_err": return "CDX ERR"
+        case "cdx_stalled": return "CDX STALL"
+        case "cdx_wait": return "CDX WAIT"
+        case "stalled": return "STALLED"
         case "": return "TOOL"
         default:
             let clean = lower.replacingOccurrences(of: "_", with: " ").uppercased()
@@ -741,6 +751,16 @@ public struct LiveTPSTracker: Equatable, Sendable {
         self.sparklineCapacity = max(1, sparklineCapacity); self.windowSeconds = max(1.0, windowSeconds)
     }
 
+    /// Resets aggregate sparkline, per-session states, and hysteresis flags (R3 P1-1: called on source auth change
+    /// so disabled external source TPS peaks/curves never resurface on subsequent AGY scans).
+    public mutating func reset() {
+        sparkline.removeAll(keepingCapacity: false)
+        lastSparklineAppendAt = nil
+        sessionStates.removeAll(keepingCapacity: false)
+        isShowingInNotch = false
+        isShowingInMenuBar = false
+    }
+
     public static func mergeSamples(transcript: [OutputTokenSample], db: [OutputTokenSample]) -> [OutputTokenSample] {
         var byStep: [Int: OutputTokenSample] = [:]; byStep.reserveCapacity(transcript.count + db.count)
         for s in transcript where s.outputTokens > 0 && s.timestamp.isFinite { byStep[s.stepIndex] = s }
@@ -970,6 +990,21 @@ public enum NotchCompactRightMode: Equatable, Sendable {
     }
 }
 
+public enum NotchCompactWingPresentation: Equatable, Sendable {
+    case alert(NotchWingPresentation, abbreviatedToolTag: String?)
+    case streaming(tps: Double)
+    case thinking(count: Int)
+    case done(NotchWingPresentation)
+    case fallbackValue
+
+    public var leftWorkspace: String? {
+        switch self {
+        case .alert(let p, _), .done(let p): return p.workspace
+        case .streaming, .thinking, .fallbackValue: return nil
+        }
+    }
+}
+
 public enum NotchLiveTelemetryWingResolver {
     public static func resolve(
         activeWing: NotchWingKind?,
@@ -990,6 +1025,30 @@ public enum NotchLiveTelemetryWingResolver {
         }
         if case .done(let sid, let ws, let surf) = activeWing {
             return .done(sessionId: sid, workspace: ws, surface: surf)
+        }
+        return .fallbackValue
+    }
+
+    /// Stage 2 typed wing resolver separating `ownerSessionKey` from `triggerSource` and `delegationKey`,
+    /// preserving exact priority: `alert > streaming > thinking > done > fallbackValue`.
+    public static func resolvePresentation(
+        activePresentation: NotchWingPresentation?,
+        liveTPS: LiveTPSSnapshot
+    ) -> NotchCompactWingPresentation {
+        if let p = activePresentation, !p.isDone {
+            let rawTool = p.toolTag?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let abbr = (rawTool?.isEmpty == false) ? LiveWaitingToolGate.abbreviateToolName(rawTool!) : nil
+            return .alert(p, abbreviatedToolTag: abbr)
+        }
+        if liveTPS.shouldShowInNotch {
+            return .streaming(tps: liveTPS.currentTPS)
+        }
+        if liveTPS.isPrefillThinking {
+            let n = liveTPS.thinkingSessionCount > 0 ? liveTPS.thinkingSessionCount : liveTPS.activeGeneratingCount
+            return .thinking(count: max(1, n))
+        }
+        if let p = activePresentation, p.isDone {
+            return .done(p)
         }
         return .fallbackValue
     }

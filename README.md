@@ -5,7 +5,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/kuen54/AGYMonitor/releases/tag/v3.3.0"><img src="https://img.shields.io/badge/release-v3.3.0-1D4ED8?style=flat-square" alt="Release v3.3.0"/></a>
+  <a href="https://github.com/kuen54/AGYMonitor/releases/tag/v3.4.0"><img src="https://img.shields.io/badge/release-v3.4.0-1D4ED8?style=flat-square" alt="Release v3.4.0"/></a>
   <img src="https://img.shields.io/badge/macOS-13%2B%20Universal-111111?style=flat-square" alt="macOS 13+ Universal"/>
   <img src="https://img.shields.io/badge/runtime-Zero%20Python-0F766E?style=flat-square" alt="Zero Python Native Binary"/>
   <img src="https://img.shields.io/badge/tokens-0%20extra-0F766E?style=flat-square" alt="Zero Extra Tokens"/>
@@ -14,7 +14,7 @@
 </p>
 
 <p align="center">
-  <a href="#english">English</a> · <a href="#中文">中文</a> · <a href="https://github.com/kuen54/AGYMonitor/releases/tag/v3.3.0">Download v3.3.0</a>
+  <a href="#english">English</a> · <a href="#中文">中文</a> · <a href="https://github.com/kuen54/AGYMonitor/releases/tag/v3.4.0">Download v3.4.0</a>
 </p>
 
 <p align="center">
@@ -72,6 +72,13 @@ macOS menu bar & notch app that tracks your **Google Antigravity** (`agy` CLI, A
 Antigravity runs across multiple surfaces — the `agy` CLI in your terminal, Antigravity 2.0 Desktop, Antigravity IDE, and multi-agent Swarms / Workflows / Subagent trees spawning background worker conversations. Interactive `/usage` and `/credits` overlays only show current bucket percentages inside a single TUI session, with no cross-workspace token totals, historical trends, active-time heatmaps, real-time subagent TPS, or unified live-session switcher.
 
 `AGYMonitor` aggregates every Antigravity surface on disk into one lightweight native macOS status item (or notch pill).
+
+### What's new in v3.4.0
+
+- **Multi-Harness Brand Icons, Theme-Native Palette & Focus Polish** — Replaced text source tags with crisp monochrome pure-vector brand marks (`AGY` arch, authentic 6-petal interlocking OpenAI `Blossom` for Codex, radial spark for Claude Code), unified Codex & Claude colors strictly inside each of the 7 Studio Theme presets (with automatic `accent` promotion in single-source views and zero hardcoded cyan/purple drift), removed macOS system blue focus rings across all custom controls, and removed redundant `≈` prefixes from live TPS indicators across Notch, Radar, and session rows.
+- **Flat Multi-Source Plan Tab** — Removed the master-detail overview switcher so all enabled quota sources (`AGY`, `Codex`, `Claude Code`) stack directly in one compact glanceable deck (~444pt for AGY + Codex Instrument mode), with independent per-source loading/error/retry isolation, accurate per-source burn-rate projection, and zero synthetic 100% windows.
+- **Live Tab Delegation Trees, `agy2codex` `app-server` v2 & One-Click `codex://` Deep Link** — Canvas-connected parent→child delegation trees with direct left-click controls, live `app-server` v2 execution phases (`THINK` / `CMD` / `EDIT` / `REPLY` / `FINAL`), sandboxed read-only `stream.jsonl` tail preview inside the expanded inspector drawer, one-click `Codex ↗` deep-link navigation (`codex://threads/<threadId>`) for both delegated and standalone Codex App sessions, read-only `Copy Watch` / `Copy Steer` / `Copy Takeover` command actions, and `[AGY]→[CDX]` Black Box Replay waterfalls.
+- **Unified Single-Layer Source Filter, Magnetic Ridge Hover & Archive v7 / Scan Cache v4** — Merged the Cost & Tokens source switcher into one fixed-height `26pt` strip displaying integrated source share percentages and a `2pt` proportional color ribbon (shared with Time), added physically honest magnetic node-snap hover (`dayAnchorPoints` + deadzone lock + smoothstep crossover) to Cost & Tokens ridge plots, upgraded the local/cloud archive to UTC-exact Schema v7 (DST + date-line safe) and native scan cache to v4 with strict per-source authorization epoch gating.
 
 ### What's new in v3.3.0
 
@@ -181,7 +188,7 @@ open build/AGYMonitor.app
 ~/.gemini/antigravity/brain/<conv-id>/.system_generated/logs/transcript.jsonl
 ~/.gemini/antigravity-ide/brain/<conv-id>/.system_generated/logs/transcript.jsonl
     → NativeUsageScanner (mmap + SWAR UTF-8 + read-only SQLite gen_metadata)
-    → Binary incremental cache (~/Library/Caches/AGYMonitor/scan-cache-v3.bin)
+    → Binary incremental cache (~/Library/Caches/AGYMonitor/scan-cache-v4.bin)
     → SwiftUI Popover / Notch
 ```
 
@@ -284,6 +291,13 @@ Antigravity 同时运行在多个入口：终端里的 `agy` CLI、Antigravity 2
 
 `AGYMonitor` 将本机所有 Antigravity 数据源汇总到一个轻量的菜单栏图标（或屏幕刘海悬浮条）中。
 
+### v3.4.0 核心升级
+
+- **多 Harness 纯矢量品牌图标、全主题色板统一与交互精修** — 以高精度单色矢量图标取代文字标签（`AGY` 拱标、高度还原的 OpenAI 六瓣交织 `Blossom` Codex 图标、Claude 星芒图标）；废除固定硬编码异色，使 Codex 与 Claude 色彩 100% 遵循 7 套策展主题色板与纹理（单源筛选自动升格主题主色）；全局清除 macOS 默认蓝色焦点框；移除刘海、雷达与会话行 TPS 数值前的冗余 `≈` 符号。
+- **配额（Plan）页平铺直览** — 取消顶部摘要折叠切换层，所有已启用配额来源（`AGY`、`Codex`、`Claude Code`）直接紧凑平铺（AGY + Codex 双源仪器模式仅约 `444pt`，一屏全览），各来源独立加载/错误重试与精确燃尽预测，彻底消除伪造 100% 窗口。
+- **实时会话委托树、适配 `agy2codex` `app-server` v2 与一键唤起 Codex App** — 原生 Canvas 树形连接线呈现父 `AGY` 下挂子 `Codex` 会话，全面左键直达操作；支持 `app-server` v2 实时阶段（`THINK` / `CMD` / `EDIT` / `REPLY` / `FINAL`）、展开抽屉内安全沙箱只读 `stream.jsonl` 实时尾流预览、一键 **`Codex ↗`（`codex://threads/<threadId>`）** 精准跳转 Codex App 对应会话（同时覆盖独立 Codex 会话）、只读 `Copy Watch` / `Copy Steer` / `Copy Takeover` 命令复制，以及跨源黑匣子瀑布回放。
+- **单层源切换融合占比、曲线图点位磁吸 Hover 与归档 v7 / 扫描缓存 v4** — 将 Cost / Tokens 源切换收敛为顶部唯一固定 `26pt` 单层条并融合各源占比与 `2pt` 比例色带（与 Time 页共享）；为 Cost / Tokens 山脊曲线引入物理诚实点位磁吸（数据锚点微点 + 死区锁定 + 跨日顺滑过渡），确保准星高度与 HUD 读数、点击下钻日期严格一致；归档升级至 UTC 精确时区 Schema v7，原生扫描缓存升级至 v4 并完善原子权限撤销隔离。
+
 ### v3.3.0 核心升级
 
 - **120Hz ProMotion 连续贴脊滑行与纯 GPU CoreAnimation 交互引擎**：将 **费用**、**Tokens**、**经典柱状图**、**月度海拔**、**年度等高线** 与 **经典年热力图** 的高频悬停全面从 SwiftUI `.onContinuousHover` / 每帧 `Canvas` 重绘迁移至原生 AppKit `NSTrackingArea` + GPU `CALayer` + 懒缓存 `@2x CGImage` 读数徽章（横扫期间 SwiftUI `body` 重求值 `0` 次，单帧 `1–24 µs`）。Cost / Tokens 曲线通过按需 `CADisplayLink`（`80–120Hz`，静止 `120ms` 自动休眠至 `0%` CPU）沿 Hermite 山脊样条逐像素 **120.0Hz 连续丝滑滑行**，并结合面板展开态 `.latencyCritical` 护航，即使后台未激活态直接划开刘海同样满血 120Hz 跟手。
@@ -375,7 +389,7 @@ open build/AGYMonitor.app
 
 ### 工作原理
 
-1. **纯原生本地 Token 与时长扫描（`Core_NativeScanner.swift` + `NativeUsageScanner.swift`）**：通过单二进制原生 Swift 引擎（`mmap` + SWAR 零拷贝 UTF-8 预筛 + 只读 `libsqlite3` 双级 URI 回退 `?mode=ro` → `?mode=ro&immutable=1`）直接扫描 `~/.gemini/{antigravity-cli,antigravity,antigravity-ide}/brain/*/.system_generated/logs/transcript.jsonl` 中的 `PLANNER_RESPONSE` 与 `CHECKPOINT` 步骤（包含 Swarm 子智能体会话，自动跳过 `chunks/` 防止重复计数），按 `(conversation_id, step_index)` 去重，并通过紧凑二进制增量指纹缓存（`~/Library/Caches/AGYMonitor/scan-cache-v3.bin`）实现毫秒级热启动扫描，彻底移除常驻 Python 子进程（打包 `.app` 不含任何 `.py` 文件；原扫描脚本保留于测试期黄金参照 `Tests/Fixtures/reference_scanner.py` 以持续校验逐位等价）。严格遵循 Antigravity 的计费字段语义：`input_tokens` 仅为未缓存的新增输入，总 Token = `input_tokens + output_tokens + cache_read_tokens + cache_write`。
+1. **纯原生本地 Token 与时长扫描（`Core_NativeScanner.swift` + `NativeUsageScanner.swift`）**：通过单二进制原生 Swift 引擎（`mmap` + SWAR 零拷贝 UTF-8 预筛 + 只读 `libsqlite3` 双级 URI 回退 `?mode=ro` → `?mode=ro&immutable=1`）直接扫描 `~/.gemini/{antigravity-cli,antigravity,antigravity-ide}/brain/*/.system_generated/logs/transcript.jsonl` 中的 `PLANNER_RESPONSE` 与 `CHECKPOINT` 步骤（包含 Swarm 子智能体会话，自动跳过 `chunks/` 防止重复计数），按 `(conversation_id, step_index)` 去重，并通过紧凑二进制增量指纹缓存（`~/Library/Caches/AGYMonitor/scan-cache-v4.bin`）实现毫秒级热启动扫描，彻底移除常驻 Python 子进程（打包 `.app` 不含任何 `.py` 文件；原扫描脚本保留于测试期黄金参照 `Tests/Fixtures/reference_scanner.py` 以持续校验逐位等价）。严格遵循 Antigravity 的计费字段语义：`input_tokens` 仅为未缓存的新增输入，总 Token = `input_tokens + output_tokens + cache_read_tokens + cache_write`。
 2. **实时会话检测与终端跳转（`SessionMonitor` & `SessionJumper`）**：结合原生 Darwin `libproc` 进程文件句柄探测 `~/.gemini/antigravity-cli/presence/*.lock`（零 `lsof` 子进程派发）、多端对称 `conversation_summaries.db`（支持只读 WAL immutable 回退）、`.system_generated/subagents/*.json` 与 `transcript.jsonl` 尾部状态，实时追踪会话与子 Agent 忙闲并在点击时精准聚焦对应终端窗格。
 3. **套餐配额与积分（`QuotaService`）**：支持通过 Cloud Code PA 接口获取实时配额，并在离线或桌面端缓存场景下无缝回退读取 `state.vscdb`（`antigravityUnifiedStateSync.userStatus` / `modelCredits`）与 CLI 日志账户信息。
 

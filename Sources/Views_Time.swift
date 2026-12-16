@@ -12,6 +12,12 @@ private struct TimeStripHeightKey: PreferenceKey {
     }
 }
 
+private struct TimeInteractionScope: Hashable {
+    let usageFilter: UsageSourceFilter
+    let effectiveSourcesMask: Int
+    let deviceScopeRevision: UInt64
+}
+
 struct TimeTabView: View {
     @ObservedObject var store: UsageStore
     @Environment(\.localizer) private var loc
@@ -24,6 +30,7 @@ struct TimeTabView: View {
     init(store: UsageStore) {
         self.store = store
         _rangeTransition = State(initialValue: TabTransitionState(initial: store.timeRange))
+        _stripHeight = State(initialValue: store.dataSources.hasMultipleSources ? 51 : 25)
     }
 
     var body: some View {
@@ -32,9 +39,19 @@ struct TimeTabView: View {
         let anim: Animation? = isStaticRender ? nil : (reduceMotion ? TelemetryMotion.reduced : (theme.isNotch ? TelemetryMotion.tabContent : TelemetryMotion.popoverTabContent))
 
         VStack(spacing: 0) {
-            TelemetrySegmentedStrip(items: TimeRange.allCases, selection: $store.timeRange, label: { $0.label(loc) })
-                .background(GeometryReader { Color.clear.preference(key: TimeStripHeightKey.self, value: $0.size.height) })
-                .onPreferenceChange(TimeStripHeightKey.self) { if $0 > 1, abs($0 - stripHeight) > 0.5 { stripHeight = $0 } }
+            VStack(spacing: 0) {
+                if store.dataSources.hasMultipleSources {
+                    UsageSourceFilterStrip(
+                        filters: store.dataSources.visibleUsageFilters,
+                        selection: store.dataSources.usageFilter,
+                        onSelect: { store.selectUsageSourceFilter($0) }
+                    )
+                    .equatable()
+                }
+                TelemetrySegmentedStrip(items: TimeRange.allCases, selection: $store.timeRange, label: { $0.label(loc) })
+            }
+            .background(GeometryReader { Color.clear.preference(key: TimeStripHeightKey.self, value: $0.size.height) })
+            .onPreferenceChange(TimeStripHeightKey.self) { if $0 > 1, abs($0 - stripHeight) > 0.5 { stripHeight = $0 } }
 
             ZStack(alignment: .top) {
                 rangeContent(for: activeRange).id(activeRange)
@@ -52,19 +69,87 @@ struct TimeTabView: View {
 
     @ViewBuilder
     private func rangeContent(for range: TimeRange) -> some View {
-        let timeData = store.isCurrentMonth ? store.effectiveCurrentMonthPhase.value?.time : store.effectiveHistoricalMonthPhase.value?.time
-        switch range {
-        case .week:
-            if let data = timeData {
-                if store.visualMode == .instrument { PolarChronometerWeekChart(store: store, timeData: data) } else { WeekTimeChart(store: store, timeData: data) }
-            } else { timeStateView }
-        case .month:
-            if let data = timeData {
-                if store.visualMode == .instrument { MonthElevationInstrumentChart(timeData: data, year: store.viewingYear, month: store.viewingMonth).equatable() }
-                else { MonthTimeChart(timeData: data, year: store.viewingYear, month: store.viewingMonth).equatable() }
-            } else { timeStateView }
-        case .year:
-            if store.visualMode == .instrument { TopographicYearContourChart(store: store) } else { YearHeatmap(store: store) }
+        let timeData = store.activeTimeData(for: range)
+        let activeFilter = store.dataSources.usageFilter
+        let effectiveMask = store.dataSources.effectiveUsageSourcesMask
+        let deviceScopeRev = store.deviceScopeRevision
+        let todayKey = store.currentCalendarIdentity().localDayKey
+        let interactionScope = TimeInteractionScope(
+            usageFilter: activeFilter,
+            effectiveSourcesMask: effectiveMask,
+            deviceScopeRevision: deviceScopeRev
+        )
+        VStack(spacing: 0) {
+            switch range {
+            case .week:
+                if let data = timeData {
+                    if store.visualMode == .instrument {
+                        PolarChronometerWeekChart(store: store, timeData: data).id(interactionScope)
+                    } else {
+                        WeekTimeChart(store: store, timeData: data)
+                    }
+                    timeDisclosureFootnote(for: .week)
+                } else { timeStateView }
+            case .month:
+                if let data = timeData {
+                    if store.visualMode == .instrument {
+                        MonthElevationInstrumentChart(timeData: data, year: store.viewingYear, month: store.viewingMonth)
+                            .equatable()
+                            .id(interactionScope)
+                    } else {
+                        MonthTimeChart(
+                            timeData: data,
+                            year: store.viewingYear,
+                            month: store.viewingMonth,
+                            usageFilter: activeFilter,
+                            effectiveSourcesMask: effectiveMask,
+                            deviceScopeRevision: deviceScopeRev,
+                            todayKey: todayKey
+                        )
+                        .equatable()
+                    }
+                    timeDisclosureFootnote(for: .month)
+                } else { timeStateView }
+            case .year:
+                if store.visualMode == .instrument {
+                    TopographicYearContourChart(store: store).id(interactionScope)
+                } else {
+                    YearHeatmap(store: store)
+                }
+                if store.effectiveYearPhase.value != nil || store.effectiveYearPhase == .empty {
+                    timeDisclosureFootnote(for: .year)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func timeDisclosureFootnote(for range: TimeRange) -> some View {
+        let isMultiAll = store.dataSources.hasMultipleSources && store.dataSources.usageFilter == .all
+        let hasEstimated = store.activeTimeHasEstimatedDuration(for: range)
+        let isPartial = store.activeTimeIsPartial(for: range)
+        let hasMergedOverlaps = store.activeTimeHasMergedOverlaps(for: range)
+        if isPartial || hasEstimated || hasMergedOverlaps || isMultiAll {
+            HairlineRule(showCrosshairs: false)
+            HStack(spacing: 5) {
+                if isPartial {
+                    DiamondTagBadge(text: loc("timePartialSourcesBadge"), color: theme.signalAmber, fontSize: 7.0)
+                }
+                if hasEstimated {
+                    DiamondTagBadge(text: loc("timeEstimatedBadge"), color: theme.accentSecondary, fontSize: 7.0, showDiamond: false)
+                }
+                if !isPartial && !hasEstimated {
+                    monoText("*", 9.5, weight: .bold, color: theme.accent)
+                }
+                Text(loc(isPartial ? "timePartialSourcesNote" : (hasEstimated ? "timeEstimatedNote" : "timeOverlapMergedNote")))
+                    .font(.system(size: 8.5))
+                    .foregroundColor(theme.inkMuted)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.85)
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 5)
         }
     }
 
@@ -87,6 +172,11 @@ struct YearPhaseContainer<Content: View>: View {
     @ViewBuilder let content: ([String: Int]) -> Content
     @Environment(\.localizer) private var loc
     @Environment(\.agyTheme) private var theme
+    @Environment(\.telemetryStaticRender) private var isStaticRender
+
+    private var yearRequestKey: String {
+        "\(store.viewingTimeYear)|\(store.dataSources.effectiveUsageSourcesMask)|\(store.dataSources.enabledSourcesMask)|\(store.yearTimeDataRevision)|\(store.deviceScopeRevision)|\(store.currentCalendarIdentity().timeZoneId)"
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -100,7 +190,12 @@ struct YearPhaseContainer<Content: View>: View {
             case .idle, .loading(cached: nil): TelemetrySkeleton()
             }
         }
-        .onAppear { if case .idle = store.effectiveYearPhase { store.loadYearTime(store.viewingTimeYear) } }
+        .onAppear {
+            if !isStaticRender { store.ensureYearTimeLoaded(for: store.viewingTimeYear) }
+        }
+        .onChange(of: yearRequestKey) { _ in
+            if !isStaticRender { store.ensureYearTimeLoaded(for: store.viewingTimeYear) }
+        }
     }
 }
 
@@ -279,14 +374,14 @@ private struct WeekTimeChartData: Equatable {
         viewingYear: Int,
         viewingMonth: Int,
         resolvedWeekMonday: Date?,
-        timeData: TimeData
+        timeData: TimeData,
+        todayKey: String = AppDate.dayKey(Date())
     ) -> WeekTimeChartData {
         let monthPrefix = String(format: "%04d-%02d-", viewingYear, viewingMonth)
         let weeks = TimeLogic.weeksOfMonth(year: viewingYear, month: viewingMonth)
         let idx = resolvedWeekMonday.flatMap { TimeLogic.weekIndex(of: $0, in: weeks) }
         let dayKeys = resolvedWeekMonday.map(TimeLogic.weekDayKeys) ?? []
         let now = Date()
-        let todayKey = AppDate.dayKey(now)
         let rendered = TimeLogic.renderedDayKeys(dayKeys, monthPrefix: monthPrefix, days: timeData.days)
         let weekTotal = TimeLogic.totalSeconds(in: timeData.days, dayKeys: rendered)
         let avgTotal = weekTotal / TimeLogic.avgDivisor(dayKeys: dayKeys, todayKey: todayKey, renderedCount: rendered.count)
@@ -335,21 +430,38 @@ private struct WeekTimeChartData: Equatable {
     }
 }
 
+private struct WeekTimeHoverScope: Equatable, Sendable {
+    let dayKeys: [String]
+    let usageFilter: UsageSourceFilter
+    let effectiveSourcesMask: Int
+    let deviceScopeRevision: UInt64
+}
+
 struct WeekTimeChart: View {
     @ObservedObject var store: UsageStore
     let timeData: TimeData
 
-    @StateObject private var hoverBox = TimeIntervalHoverBox<[String]>(initialScope: [])
+    @StateObject private var hoverBox = TimeIntervalHoverBox<WeekTimeHoverScope>(
+        initialScope: WeekTimeHoverScope(dayKeys: [], usageFilter: .all, effectiveSourcesMask: 0, deviceScopeRevision: 0)
+    )
 
     var body: some View {
         let data = WeekTimeChartData.build(
             viewingYear: store.viewingYear,
             viewingMonth: store.viewingMonth,
             resolvedWeekMonday: store.resolvedWeekMonday,
-            timeData: timeData
+            timeData: timeData,
+            todayKey: store.currentCalendarIdentity().localDayKey
+        )
+        let scope = WeekTimeHoverScope(
+            dayKeys: data.dayKeys,
+            usageFilter: store.dataSources.usageFilter,
+            effectiveSourcesMask: store.dataSources.effectiveUsageSourcesMask,
+            deviceScopeRevision: store.deviceScopeRevision
         )
         WeekTimeChartPlate(
             data: data,
+            hoverScope: scope,
             hoverBox: hoverBox,
             onDecrement: { store.navigateTimeWeek(offset: -1) },
             onIncrement: { store.navigateTimeWeek(offset: 1) }
@@ -360,7 +472,8 @@ struct WeekTimeChart: View {
 
 private struct WeekTimeChartPlate: View, Equatable {
     let data: WeekTimeChartData
-    let hoverBox: TimeIntervalHoverBox<[String]>
+    let hoverScope: WeekTimeHoverScope
+    let hoverBox: TimeIntervalHoverBox<WeekTimeHoverScope>
     let onDecrement: () -> Void
     let onIncrement: () -> Void
 
@@ -371,7 +484,7 @@ private struct WeekTimeChartPlate: View, Equatable {
     fileprivate static let gridHours = [0, 6, 12, 18, 24]
 
     static func == (lhs: WeekTimeChartPlate, rhs: WeekTimeChartPlate) -> Bool {
-        lhs.data == rhs.data && lhs.hoverBox === rhs.hoverBox
+        lhs.data == rhs.data && lhs.hoverScope == rhs.hoverScope && lhs.hoverBox === rhs.hoverBox
     }
 
     var body: some View {
@@ -393,13 +506,13 @@ private struct WeekTimeChartPlate: View, Equatable {
                         onIncrement: onIncrement
                     )
                     Spacer()
-                    WeekTimeHoverReadout(scope: data.dayKeys, hoverModel: hoverBox.model)
+                    WeekTimeHoverReadout(scope: hoverScope, hoverModel: hoverBox.model)
                 }
                 VStack(spacing: 2) {
                     ForEach(data.rows, id: \.dayKey) { row in
                         WeekTimeRowView(
                             row: row,
-                            scope: data.dayKeys,
+                            scope: hoverScope,
                             symbol: symbols.indices.contains(row.index) ? symbols[row.index].uppercased() : "",
                             hoverBox: hoverBox
                         )
@@ -416,16 +529,16 @@ private struct WeekTimeChartPlate: View, Equatable {
             }
             .padding(.horizontal, 12).padding(.vertical, 9)
         }
-        .onAppear { hoverBox.model.syncScope(data.dayKeys) }
-        .onChange(of: data.dayKeys) { hoverBox.model.syncScope($0) }
+        .onAppear { hoverBox.model.syncScope(hoverScope) }
+        .onChange(of: hoverScope) { hoverBox.model.syncScope($0) }
         .onChange(of: isPanelVisible) { if !$0 { hoverBox.model.reset() } }
         .onDisappear { hoverBox.model.reset() }
     }
 }
 
 private struct WeekTimeHoverReadout: View {
-    let scope: [String]
-    @ObservedObject var hoverModel: TimeIntervalHoverModel<[String]>
+    let scope: WeekTimeHoverScope
+    @ObservedObject var hoverModel: TimeIntervalHoverModel<WeekTimeHoverScope>
 
     @Environment(\.agyTheme) private var theme
     @Environment(\.telemetryStaticRender) private var isStaticRender
@@ -446,9 +559,9 @@ private struct WeekTimeHoverReadout: View {
 
 private struct WeekTimeRowView: View {
     let row: WeekTimeRowData
-    let scope: [String]
+    let scope: WeekTimeHoverScope
     let symbol: String
-    let hoverBox: TimeIntervalHoverBox<[String]>
+    let hoverBox: TimeIntervalHoverBox<WeekTimeHoverScope>
 
     @Environment(\.agyTheme) private var theme
 
@@ -536,9 +649,9 @@ private struct WeekTimeRowView: View {
 
 private struct WeekTimeRowInteractiveLayer: View {
     let row: WeekTimeRowData
-    let scope: [String]
+    let scope: WeekTimeHoverScope
     let rowWidth: CGFloat
-    @ObservedObject var hoverModel: TimeIntervalHoverModel<[String]>
+    @ObservedObject var hoverModel: TimeIntervalHoverModel<WeekTimeHoverScope>
 
     @Environment(\.agyTheme) private var theme
     @Environment(\.telemetryStaticRender) private var isStaticRender
@@ -561,18 +674,20 @@ private struct WeekTimeRowInteractiveLayer: View {
             }
             .allowsHitTesting(false)
 
-            Color.clear.contentShape(Rectangle())
-                .onContinuousHover(coordinateSpace: .local) { phase in
-                    if case .active(let pt) = phase {
-                        if let hit = hitTestTimeInterval(x: pt.x, innerX0: 0, innerW: rowWidth, minBarW: 3, tolerance: 3, intervals: row.intervals) {
-                            hoverModel.setHovered(HoveredTimeInterval(dayKey: row.dayKey, interval: hit), scope: scope)
+            if !isStaticRender {
+                Color.clear.contentShape(Rectangle())
+                    .onContinuousHover(coordinateSpace: .local) { phase in
+                        if case .active(let pt) = phase {
+                            if let hit = hitTestTimeInterval(x: pt.x, innerX0: 0, innerW: rowWidth, minBarW: 3, tolerance: 3, intervals: row.intervals) {
+                                hoverModel.setHovered(HoveredTimeInterval(dayKey: row.dayKey, interval: hit), scope: scope)
+                            } else {
+                                hoverModel.clearIfDayMatches({ $0 == row.dayKey }, scope: scope)
+                            }
                         } else {
                             hoverModel.clearIfDayMatches({ $0 == row.dayKey }, scope: scope)
                         }
-                    } else {
-                        hoverModel.clearIfDayMatches({ $0 == row.dayKey }, scope: scope)
                     }
-                }
+            }
         }
     }
 }
@@ -598,27 +713,53 @@ private struct MonthWeekRowData: Equatable {
 }
 
 struct MonthTimeChart: View, Equatable {
-    let timeData: TimeData, year: Int, month: Int
+    let timeData: TimeData, year: Int, month: Int, usageFilter: UsageSourceFilter
+    let effectiveSourcesMask: Int, deviceScopeRevision: UInt64
     private let todayKey: String
 
-    init(timeData: TimeData, year: Int, month: Int) {
+    init(
+        timeData: TimeData,
+        year: Int,
+        month: Int,
+        usageFilter: UsageSourceFilter = .all,
+        effectiveSourcesMask: Int = 0,
+        deviceScopeRevision: UInt64 = 0,
+        todayKey: String = AppDate.dayKey(Date())
+    ) {
         self.timeData = timeData
         self.year = year
         self.month = month
-        self.todayKey = AppDate.dayKey(Date())
+        self.usageFilter = usageFilter
+        self.effectiveSourcesMask = effectiveSourcesMask
+        self.deviceScopeRevision = deviceScopeRevision
+        self.todayKey = todayKey
     }
 
     static func == (lhs: MonthTimeChart, rhs: MonthTimeChart) -> Bool {
-        lhs.year == rhs.year && lhs.month == rhs.month && lhs.todayKey == rhs.todayKey && lhs.timeData == rhs.timeData
+        lhs.year == rhs.year
+            && lhs.month == rhs.month
+            && lhs.usageFilter == rhs.usageFilter
+            && lhs.effectiveSourcesMask == rhs.effectiveSourcesMask
+            && lhs.deviceScopeRevision == rhs.deviceScopeRevision
+            && lhs.todayKey == rhs.todayKey
+            && lhs.timeData == rhs.timeData
     }
 
     var body: some View {
-        MonthTimePlateContent(timeData: timeData, year: year, month: month, todayKey: todayKey)
+        MonthTimePlateContent(
+            timeData: timeData,
+            year: year,
+            month: month,
+            usageFilter: usageFilter,
+            effectiveSourcesMask: effectiveSourcesMask,
+            deviceScopeRevision: deviceScopeRevision,
+            todayKey: todayKey
+        )
     }
 }
 
 private struct MonthTimePlateContent: View {
-    let timeData: TimeData, year: Int, month: Int
+    let timeData: TimeData, year: Int, month: Int, usageFilter: UsageSourceFilter
 
     @Environment(\.localizer) private var loc
     @Environment(\.agyTheme) private var theme
@@ -626,17 +767,28 @@ private struct MonthTimePlateContent: View {
     @StateObject private var hoverBox = TimeIntervalHoverBox<String>(initialScope: "")
 
     private let monthPrefix: String
+    private let hoverScopeKey: String
     private let monthTotal: Int
     private let avgSec: Int
     private let longestSec: Int
     private let weekRows: [MonthWeekRowData]
 
-    init(timeData: TimeData, year: Int, month: Int, todayKey: String) {
+    init(
+        timeData: TimeData,
+        year: Int,
+        month: Int,
+        usageFilter: UsageSourceFilter,
+        effectiveSourcesMask: Int,
+        deviceScopeRevision: UInt64,
+        todayKey: String
+    ) {
         self.timeData = timeData
         self.year = year
         self.month = month
+        self.usageFilter = usageFilter
         let prefix = String(format: "%04d-%02d-", year, month)
         self.monthPrefix = prefix
+        self.hoverScopeKey = "\(prefix)|\(usageFilter.rawValue)|\(effectiveSourcesMask)|\(deviceScopeRevision)"
         let cal = AppDate.gregorian
 
         let monthKeys = timeData.days.keys.filter { $0.hasPrefix(prefix) }
@@ -688,7 +840,7 @@ private struct MonthTimePlateContent: View {
                 (loc("timeLongest"), TimeLogic.formatDurationShort(longestSec)),
             ])
             VStack(alignment: .leading, spacing: 6) {
-                MonthTimeHoverReadout(scope: monthPrefix, hoverModel: hoverBox.model)
+                MonthTimeHoverReadout(scope: hoverScopeKey, hoverModel: hoverBox.model)
                 alignedChartAxis { w in
                     ZStack(alignment: .leading) {
                         ForEach(0..<7, id: \.self) { i in
@@ -698,14 +850,14 @@ private struct MonthTimePlateContent: View {
                 }
                 VStack(spacing: 2) {
                     ForEach(weekRows, id: \.weekIndex) { row in
-                        MonthTimeWeekRowView(row: row, monthPrefix: monthPrefix, year: year, month: month, hoverBox: hoverBox)
+                        MonthTimeWeekRowView(row: row, hoverScopeKey: hoverScopeKey, year: year, month: month, hoverBox: hoverBox)
                     }
                 }
             }
             .padding(.horizontal, 12).padding(.vertical, 8)
         }
-        .onAppear { hoverBox.model.syncScope(monthPrefix) }
-        .onChange(of: monthPrefix) { hoverBox.model.syncScope($0) }
+        .onAppear { hoverBox.model.syncScope(hoverScopeKey) }
+        .onChange(of: hoverScopeKey) { hoverBox.model.syncScope($0) }
         .onChange(of: isPanelVisible) { if !$0 { hoverBox.model.reset() } }
         .onDisappear { hoverBox.model.reset() }
     }
@@ -734,7 +886,7 @@ private struct MonthTimeHoverReadout: View {
 
 private struct MonthTimeWeekRowView: View {
     let row: MonthWeekRowData
-    let monthPrefix: String
+    let hoverScopeKey: String
     let year: Int
     let month: Int
     let hoverBox: TimeIntervalHoverBox<String>
@@ -765,7 +917,7 @@ private struct MonthTimeWeekRowView: View {
 
                     MonthTimeRowInteractiveLayer(
                         row: row,
-                        monthPrefix: monthPrefix,
+                        hoverScopeKey: hoverScopeKey,
                         rowWidth: geo.size.width,
                         hoverModel: hoverBox.model
                     )
@@ -831,7 +983,7 @@ private struct MonthTimeWeekRowView: View {
 
 private struct MonthTimeRowInteractiveLayer: View {
     let row: MonthWeekRowData
-    let monthPrefix: String
+    let hoverScopeKey: String
     let rowWidth: CGFloat
     @ObservedObject var hoverModel: TimeIntervalHoverModel<String>
 
@@ -839,7 +991,7 @@ private struct MonthTimeRowInteractiveLayer: View {
     @Environment(\.telemetryStaticRender) private var isStaticRender
 
     var body: some View {
-        let hovered = isStaticRender ? nil : hoverModel.hovered(for: monthPrefix)
+        let hovered = isStaticRender ? nil : hoverModel.hovered(for: hoverScopeKey)
         let activeMatch: (colIdx: Int, interval: ActiveInterval)? = hovered.flatMap { h in
             row.dayKeys.firstIndex(of: h.dayKey).map { ($0, h.interval) }
         }
@@ -857,22 +1009,24 @@ private struct MonthTimeRowInteractiveLayer: View {
             }
             .allowsHitTesting(false)
 
-            Color.clear.contentShape(Rectangle())
-                .onContinuousHover(coordinateSpace: .local) { phase in
-                    let dayW = rowWidth / 7.0
-                    if case .active(let pt) = phase, dayW > 0, !row.cells.isEmpty {
-                        let idx = min(row.cells.count - 1, max(0, Int(floor(pt.x / dayW))))
-                        let cell = row.cells[idx]
-                        if cell.inMonth,
-                           let hit = hitTestTimeInterval(x: pt.x, innerX0: dayW * CGFloat(idx) + 2, innerW: max(1, dayW - 4), minBarW: 2, tolerance: 2.5, intervals: cell.intervals) {
-                            hoverModel.setHovered(HoveredTimeInterval(dayKey: cell.dayKey, interval: hit), scope: monthPrefix)
+            if !isStaticRender {
+                Color.clear.contentShape(Rectangle())
+                    .onContinuousHover(coordinateSpace: .local) { phase in
+                        let dayW = rowWidth / 7.0
+                        if case .active(let pt) = phase, dayW > 0, !row.cells.isEmpty {
+                            let idx = min(row.cells.count - 1, max(0, Int(floor(pt.x / dayW))))
+                            let cell = row.cells[idx]
+                            if cell.inMonth,
+                               let hit = hitTestTimeInterval(x: pt.x, innerX0: dayW * CGFloat(idx) + 2, innerW: max(1, dayW - 4), minBarW: 2, tolerance: 2.5, intervals: cell.intervals) {
+                                hoverModel.setHovered(HoveredTimeInterval(dayKey: cell.dayKey, interval: hit), scope: hoverScopeKey)
+                            } else {
+                                hoverModel.clearIfDayMatches({ row.dayKeySet.contains($0) }, scope: hoverScopeKey)
+                            }
                         } else {
-                            hoverModel.clearIfDayMatches({ row.dayKeySet.contains($0) }, scope: monthPrefix)
+                            hoverModel.clearIfDayMatches({ row.dayKeySet.contains($0) }, scope: hoverScopeKey)
                         }
-                    } else {
-                        hoverModel.clearIfDayMatches({ row.dayKeySet.contains($0) }, scope: monthPrefix)
                     }
-                }
+            }
         }
     }
 }
@@ -891,7 +1045,13 @@ struct YearHeatmap: View {
 
     var body: some View {
         YearPhaseContainer(store: store) { days in
-            YearHeatmapFirewall(days: days, year: store.viewingTimeYear).equatable()
+            YearHeatmapFirewall(
+                days: days,
+                year: store.viewingTimeYear,
+                usageFilter: store.dataSources.usageFilter,
+                effectiveSourcesMask: store.dataSources.effectiveUsageSourcesMask,
+                deviceScopeRevision: store.deviceScopeRevision
+            ).equatable()
         }
     }
 }
@@ -899,19 +1059,35 @@ struct YearHeatmap: View {
 private struct YearHeatmapFirewall: View, Equatable {
     let days: [String: Int]
     let year: Int
+    let usageFilter: UsageSourceFilter
+    let effectiveSourcesMask: Int
+    let deviceScopeRevision: UInt64
 
     static func == (lhs: YearHeatmapFirewall, rhs: YearHeatmapFirewall) -> Bool {
-        lhs.year == rhs.year && lhs.days == rhs.days
+        lhs.year == rhs.year
+            && lhs.usageFilter == rhs.usageFilter
+            && lhs.effectiveSourcesMask == rhs.effectiveSourcesMask
+            && lhs.deviceScopeRevision == rhs.deviceScopeRevision
+            && lhs.days == rhs.days
     }
 
     var body: some View {
-        YearHeatmapPlate(days: days, year: year)
+        YearHeatmapPlate(
+            days: days,
+            year: year,
+            usageFilter: usageFilter,
+            effectiveSourcesMask: effectiveSourcesMask,
+            deviceScopeRevision: deviceScopeRevision
+        )
     }
 }
 
 private struct YearHeatmapPlate: View {
     let days: [String: Int]
     let year: Int
+    let usageFilter: UsageSourceFilter
+    let effectiveSourcesMask: Int
+    let deviceScopeRevision: UInt64
 
     @Environment(\.localizer) private var loc
     @Environment(\.agyTheme) private var theme
@@ -933,9 +1109,18 @@ private struct YearHeatmapPlate: View {
     private static let gridW: CGFloat = 53 * cellSize + 52 * gapSize
     private static let gridH: CGFloat = 7 * cellSize + 6 * gapSize
 
-    init(days: [String: Int], year: Int) {
+    init(
+        days: [String: Int],
+        year: Int,
+        usageFilter: UsageSourceFilter,
+        effectiveSourcesMask: Int,
+        deviceScopeRevision: UInt64
+    ) {
         self.days = days
         self.year = year
+        self.usageFilter = usageFilter
+        self.effectiveSourcesMask = effectiveSourcesMask
+        self.deviceScopeRevision = deviceScopeRevision
         self.summary = TimeLogic.yearSummary(days: days, year: year)
         self.months = TimeLogic.monthLabelColumns(year: year)
 
@@ -1007,6 +1192,9 @@ private struct YearHeatmapPlate: View {
                             YearHeatmapCAOverlayView(
                                 days: days,
                                 year: year,
+                                usageFilterRaw: usageFilter.rawValue,
+                                effectiveSourcesMask: effectiveSourcesMask,
+                                deviceScopeRevision: deviceScopeRevision,
                                 dataDigest: dataDigest,
                                 cellKeys: cellKeys,
                                 cellSize: Self.cellSize,
@@ -1056,6 +1244,9 @@ private struct YearHeatmapPlate: View {
 
 private struct YearHeatmapCAToken: Hashable {
     let year: Int
+    let usageFilterRaw: String
+    let effectiveSourcesMask: Int
+    let deviceScopeRevision: UInt64
     let dataDigest: Int
     let theme: AGYTheme.CacheKey
     let language: String
@@ -1066,6 +1257,9 @@ private struct YearHeatmapCAToken: Hashable {
 private struct YearHeatmapCAOverlayView: NSViewRepresentable {
     let days: [String: Int]
     let year: Int
+    let usageFilterRaw: String
+    let effectiveSourcesMask: Int
+    let deviceScopeRevision: UInt64
     let dataDigest: Int
     let cellKeys: [String?]
     let cellSize: CGFloat
@@ -1084,7 +1278,15 @@ private struct YearHeatmapCAOverlayView: NSViewRepresentable {
         let lang = loc.language.rawValue
         let days = self.days
         nsView.configure(
-            token: YearHeatmapCAToken(year: year, dataDigest: dataDigest, theme: theme.cacheKey, language: lang),
+            token: YearHeatmapCAToken(
+                year: year,
+                usageFilterRaw: usageFilterRaw,
+                effectiveSourcesMask: effectiveSourcesMask,
+                deviceScopeRevision: deviceScopeRevision,
+                dataDigest: dataDigest,
+                theme: theme.cacheKey,
+                language: lang
+            ),
             cellKeys: cellKeys,
             cellSize: cellSize,
             stepSize: stepSize,

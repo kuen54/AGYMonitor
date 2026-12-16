@@ -72,6 +72,9 @@ func stippleHash(_ a: Int, _ b: Int, _ salt: Int = 0) -> UInt32 {
 func fnvMix(_ acc: inout UInt64, _ value: Int) { acc = (acc ^ UInt64(bitPattern: Int64(value))) &* 1099511628211 }
 
 @inline(__always)
+func fnvMix(_ acc: inout UInt64, _ value: UInt64) { acc = (acc ^ value) &* 1099511628211 }
+
+@inline(__always)
 func fnvMix(_ acc: inout UInt64, _ string: String) { for b in string.utf8 { acc = (acc ^ UInt64(b)) &* 1099511628211 } }
 
 func sampleRidgeCrestNormY(outerPoints: [Point2D], at nx: Double) -> Double {
@@ -793,16 +796,150 @@ final class PointingCursorCoordinator {
 private struct PointingCursorModifier: ViewModifier {
     let token: String, enabled: Bool, onHoverChanged: ((Bool) -> Void)?
     @Environment(\.telemetryPanelVisible) private var isPanelVisible
+    @Environment(\.telemetryStaticRender) private var isStaticRender
     private func setActive(_ active: Bool) {
         onHoverChanged?(active)
         PointingCursorCoordinator.shared.setPointing(active, token: token)
     }
+    @ViewBuilder
     func body(content: Content) -> some View {
-        content
-            .onHover { setActive($0 && enabled) }
-            .onChange(of: enabled) { if !$0 { setActive(false) } }
-            .onChange(of: isPanelVisible) { if !$0 { setActive(false) } }
-            .onDisappear { setActive(false) }
+        if isStaticRender {
+            content
+        } else {
+            content
+                .onHover { setActive($0 && enabled) }
+                .onChange(of: enabled) { if !$0 { setActive(false) } }
+                .onChange(of: isPanelVisible) { if !$0 { setActive(false) } }
+                .onDisappear { setActive(false) }
+        }
+    }
+}
+
+/// Strictly separates pure static render trees (ZERO hover, cursor, tap, focusable, or SwiftUI Button)
+/// from interactive controls whose tap gesture, explicit VoiceOver `.accessibilityAction`, and macOS 14+
+/// Return/Space keyboard activation all route through the exact same `onActivate` closure.
+struct TelemetryStaticSafeActionModifier: ViewModifier {
+    let isStaticRender: Bool
+    let cursorToken: String?
+    let enabled: Bool
+    let helpText: String
+    let a11yLabel: String
+    let isSelected: Bool
+    let onHoverChanged: ((Bool) -> Void)?
+    let onActivate: () -> Void
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if isStaticRender {
+            content
+        } else {
+            content
+                .contentShape(Rectangle())
+                .modifier(OptionalCursor(token: cursorToken, enabled: enabled, onHoverChanged: onHoverChanged))
+                .onTapGesture {
+                    guard enabled else { return }
+                    onActivate()
+                }
+                .modifier(OptionalHelp(text: helpText))
+                .modifier(KeyboardActivate(enabled: enabled, onActivate: onActivate))
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel(a11yLabel)
+                .accessibilityAddTraits(isSelected ? [.isButton, .isSelected] : .isButton)
+                .accessibilityAction {
+                    guard enabled else { return }
+                    onActivate()
+                }
+        }
+    }
+
+    private struct OptionalCursor: ViewModifier {
+        let token: String?, enabled: Bool, onHoverChanged: ((Bool) -> Void)?
+        @ViewBuilder
+        func body(content: Content) -> some View {
+            if let token {
+                content.pointingCursor(token, enabled: enabled, onHoverChanged: onHoverChanged)
+            } else if let onHoverChanged {
+                content.onHover { onHoverChanged($0 && enabled) }
+            } else {
+                content
+            }
+        }
+    }
+
+    private struct OptionalHelp: ViewModifier {
+        let text: String
+        @ViewBuilder
+        func body(content: Content) -> some View {
+            if text.isEmpty { content } else { content.help(text) }
+        }
+    }
+
+    private struct KeyboardActivate: ViewModifier {
+        let enabled: Bool, onActivate: () -> Void
+        @ViewBuilder
+        func body(content: Content) -> some View {
+            if #available(macOS 14.0, *) {
+                content
+                    .focusable(enabled)
+                    .focusEffectDisabled(true)
+                    .onKeyPress(keys: [.return, .space]) { _ in
+                        guard enabled else { return .ignored }
+                        onActivate()
+                        return .handled
+                    }
+            } else {
+                content.background(LegacyKeyboardActionView(enabled: enabled, onActivate: onActivate))
+            }
+        }
+    }
+
+    /// macOS 13 keyboard focus + Return/Enter/Space activation fallback (interactive branch only;
+    /// never instantiated under `telemetryStaticRender == true`).
+    private struct LegacyKeyboardActionView: NSViewRepresentable {
+        let enabled: Bool
+        let onActivate: () -> Void
+
+        func makeNSView(context: Context) -> LegacyKeyboardActionNSView {
+            let v = LegacyKeyboardActionNSView()
+            v.focusRingType = .none
+            v.isActionEnabled = enabled
+            v.onActivate = onActivate
+            return v
+        }
+
+        func updateNSView(_ nsView: LegacyKeyboardActionNSView, context: Context) {
+            nsView.isActionEnabled = enabled
+            nsView.onActivate = onActivate
+        }
+    }
+
+    private final class LegacyKeyboardActionNSView: NSView {
+        var isActionEnabled: Bool = true
+        var onActivate: (() -> Void)?
+
+        override var acceptsFirstResponder: Bool { isActionEnabled }
+        override var canBecomeKeyView: Bool { isActionEnabled }
+        override var focusRingMaskBounds: NSRect { bounds }
+
+        override func drawFocusRingMask() {}
+
+        override func hitTest(_ point: NSPoint) -> NSView? {
+            nil
+        }
+
+        override func keyDown(with event: NSEvent) {
+            guard isActionEnabled else {
+                super.keyDown(with: event)
+                return
+            }
+            // Return (36), Numpad Enter (76), Space (49)
+            switch event.keyCode {
+            case 36, 76, 49:
+                onActivate?()
+            default:
+                super.keyDown(with: event)
+            }
+        }
     }
 }
 
@@ -911,22 +1048,32 @@ struct StrataSegment: Identifiable { let id: String, color: Color, pattern: Stra
 
 struct StrataBarView: View {
     let segments: [StrataSegment]
-    var focusedId: String? = nil, height: CGFloat = 5
+    var focusedId: String? = nil
+    var focusedTarget: ModelFocusTarget? = nil
+    var height: CGFloat = 5
     @Environment(\.agyTheme) private var theme
     var body: some View {
         Canvas { context, size in
             context.fillRect(CGRect(origin: .zero, size: size), color: theme.hairline)
-            let active = segments.filter { $0.fraction > 0 }
-            guard !active.isEmpty else { return }
-            let gap: CGFloat = 1.5, usable = max(1, size.width - gap * CGFloat(max(0, active.count - 1)))
-            var x: CGFloat = 0
-            for seg in active {
-                let w = max(2, CGFloat(seg.fraction) * usable)
+            let layouts = InstrumentMath.allocateSplitBarSegments(
+                values: segments.map(\.fraction),
+                totalWidth: Double(size.width),
+                gap: 1.5,
+                minSegmentWidth: 2.0
+            )
+            guard !layouts.isEmpty else { return }
+            let anyFocused = (focusedTarget != nil) || (focusedId != nil)
+            for item in layouts {
+                let seg = segments[item.index]
                 var ctx = context
-                let c = focusedId.map { $0 == seg.id ? theme.accent : theme.inkMuted.opacity(theme.isDark ? 0.28 : 0.22) } ?? seg.color
-                drawStrataRect(in: &ctx, rect: CGRect(x: x, y: 0, width: min(w, size.width - x), height: size.height), color: c, pattern: seg.pattern)
-                x += w + gap
-                if x >= size.width { break }
+                let isFocused: Bool = {
+                    if let target = focusedTarget {
+                        return target.memberIds.contains(seg.id.lowercased())
+                    }
+                    return focusedId == seg.id
+                }()
+                let c = anyFocused ? (isFocused ? theme.accent : theme.inkMuted.opacity(theme.isDark ? 0.28 : 0.22)) : seg.color
+                drawStrataRect(in: &ctx, rect: CGRect(x: CGFloat(item.x), y: 0, width: CGFloat(item.width), height: size.height), color: c, pattern: seg.pattern)
             }
         }
         .frame(height: height)
@@ -1096,17 +1243,40 @@ struct DiamondTagBadge: View {
     }
 }
 
+struct AgentSourceIcon: View, Equatable {
+    let source: AgentSource
+    var size: CGFloat = 14
+    var color: Color? = nil
+    @Environment(\.agyTheme) private var theme
+
+    static func == (lhs: AgentSourceIcon, rhs: AgentSourceIcon) -> Bool {
+        lhs.source == rhs.source && lhs.size == rhs.size && lhs.color == rhs.color
+    }
+
+    var body: some View {
+        let safeSize: CGFloat = (size.isFinite && size > 0) ? size : 0
+        let eoFill = (AgentSourceGlyph.fillRule(for: source) == .evenOdd)
+        Group {
+            if safeSize > 0 {
+                AgentSourceGlyphShape(source: source)
+                    .fill(color ?? theme.inkPrimary, style: FillStyle(eoFill: eoFill, antialiased: true))
+            } else {
+                Color.clear
+            }
+        }
+        .frame(width: safeSize, height: safeSize)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(source.displayName)
+    }
+}
+
 struct AgentSourceMicroBadge: View {
     let source: AgentSource
     var fontSize: CGFloat = 7.5
     @Environment(\.agyTheme) private var theme
 
     private var badgeColor: Color {
-        switch source {
-        case .antigravity: return theme.accent
-        case .codex:       return theme.isMultiColorSpectrum ? theme.accentQuaternary : theme.signalGreen
-        case .claudeCode:  return theme.isMultiColorSpectrum ? theme.accentSecondary : theme.signalAmber
-        }
+        theme.inkSecondary
     }
 
     var body: some View {

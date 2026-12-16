@@ -641,7 +641,7 @@ class TestNativeOracleParity(unittest.TestCase):
                 ],
                 tz="UTC",
             )
-            self.assertEqual(out["script_version"], "3.3.0")
+            self.assertEqual(out["script_version"], "3.4.0")
             self.assertEqual(out["totals_by_model"]["carbon"]["input_tokens"], 1000)
 
     # ------------------------------------------------------------------
@@ -1457,12 +1457,12 @@ class TestNativeOracleParity(unittest.TestCase):
             py_cold, sw_cold, _ = self._run_both(jan_cold_args, py_cache=py_cache, native_cache=sw_cache, tz="UTC")
             self.assertOracleEquivalent(py_cold, sw_cold, include_sessions=True, label="t5_ce08_cold")
 
-            # 2) Prime v3 cache with wider Jan-Feb scan
+            # 2) Prime v4 cache with wider Jan-Feb scan
             wide_args = ["--json", "--offline", "--data-dir", str(gemini), "--range", "2026-01-01:2026-02-28"]
             py_wide, sw_wide, _ = self._run_both(wide_args, py_cache=py_cache, native_cache=sw_cache, tz="UTC")
             self.assertOracleEquivalent(py_wide, sw_wide, include_sessions=True, label="t5_ce08_prime")
-            v3_cache_file = sw_cache / "scan-cache-v3.bin"
-            self.assertTrue(v3_cache_file.is_file() and v3_cache_file.stat().st_size > 0, "scan-cache-v3.bin must be written")
+            v4_cache_file = sw_cache / "scan-cache-v4.bin"
+            self.assertTrue(v4_cache_file.is_file() and v4_cache_file.stat().st_size > 0, "scan-cache-v4.bin must be written")
 
             # 3) Warm cached Jan scan must equal Cold Jan scan AND hit cache!
             jan_warm_args = ["--json", "--offline", "--data-dir", str(gemini), "--range", "2026-01-01:2026-01-31"]
@@ -1606,7 +1606,7 @@ class TestNativeOracleParity(unittest.TestCase):
             self.assertEqual(len(sw_yr["days"]), 365)
             self.assertEqual(sw_yr["days"]["2026-01-15"], 780)  # 300s (conv-ce08) + 480s (conv-beta 11:00..11:08)
 
-            # 8) Deleted file pruning from scan-cache-v3.bin
+            # 8) Deleted file pruning from scan-cache-v4.bin
             temp_conv_path.unlink()
             py_del, sw_del, _ = self._run_both(jan_warm_args, py_cache=py_cache, native_cache=sw_cache, tz="UTC")
             self.assertOracleEquivalent(py_del, sw_del, include_sessions=True, label="t5_deleted_pruning")

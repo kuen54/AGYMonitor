@@ -13,6 +13,11 @@ struct TokensInstrumentView: View, Equatable {
     @Binding var focusedModelId: String?
     var drillDownPhase: CostDrillDownPhase = .collapsed
     var showSourceBadge: Bool = false
+    var usageFilter: UsageSourceFilter = .all
+    var effectiveUsageSources: Set<AgentSource> = [.antigravity]
+    var deviceScopeRevision: UInt64 = 0
+    var dailyModelSources: [String: [String: Set<AgentSource>]] = [:]
+    var sourceBreakdown: UsageSourceBreakdown? = nil
     var onToggleDay: ((Int, DailyUsage?) -> Void)? = nil
     var onCollapseDrillDown: (() -> Void)? = nil
     var onOpenReplay: ((String) -> Void)? = nil
@@ -30,6 +35,11 @@ struct TokensInstrumentView: View, Equatable {
         focusedModelId: Binding<String?>,
         drillDownPhase: CostDrillDownPhase = .collapsed,
         showSourceBadge: Bool = false,
+        usageFilter: UsageSourceFilter = .all,
+        effectiveUsageSources: Set<AgentSource> = [.antigravity],
+        deviceScopeRevision: UInt64 = 0,
+        dailyModelSources: [String: [String: Set<AgentSource>]] = [:],
+        sourceBreakdown: UsageSourceBreakdown? = nil,
         onToggleDay: ((Int, DailyUsage?) -> Void)? = nil,
         onCollapseDrillDown: (() -> Void)? = nil,
         onOpenReplay: ((String) -> Void)? = nil,
@@ -44,6 +54,11 @@ struct TokensInstrumentView: View, Equatable {
         self._focusedModelId = focusedModelId
         self.drillDownPhase = drillDownPhase
         self.showSourceBadge = showSourceBadge
+        self.usageFilter = usageFilter
+        self.effectiveUsageSources = effectiveUsageSources
+        self.deviceScopeRevision = deviceScopeRevision
+        self.dailyModelSources = dailyModelSources
+        self.sourceBreakdown = sourceBreakdown
         self.onToggleDay = onToggleDay
         self.onCollapseDrillDown = onCollapseDrillDown
         self.onOpenReplay = onOpenReplay
@@ -64,18 +79,38 @@ struct TokensInstrumentView: View, Equatable {
             && (lhs.focusObservable != nil || lhs.focusedModelId == rhs.focusedModelId)
             && lhs.drillDownPhase == rhs.drillDownPhase
             && lhs.showSourceBadge == rhs.showSourceBadge
+            && lhs.usageFilter == rhs.usageFilter
+            && lhs.effectiveUsageSources == rhs.effectiveUsageSources
+            && lhs.deviceScopeRevision == rhs.deviceScopeRevision
+            && lhs.dailyModelSources == rhs.dailyModelSources
+            && lhs.sourceBreakdown == rhs.sourceBreakdown
             && (lhs.onToggleDay != nil) == (rhs.onToggleDay != nil)
             && (lhs.onCollapseDrillDown != nil) == (rhs.onCollapseDrillDown != nil)
             && (lhs.onOpenReplay != nil) == (rhs.onOpenReplay != nil)
     }
 
     var body: some View {
-        InstrumentUsageShell(metric: .tokens, usage: usage, bundle: bundle, dailyOverride: dailyOverride, selectedScope: selectedScope, year: year, month: month) { daily, activeScope in
+        let modelSources = sourceBreakdown?.modelSourcesById ?? [:]
+        let effectiveDailySources = dailyModelSources.isEmpty ? (sourceBreakdown?.dailyModelSources ?? [:]) : dailyModelSources
+        let chartScopeKey = "\(usageFilter.rawValue)-m\(AGYTheme.sourceMask(effectiveUsageSources))-d\(deviceScopeRevision)"
+        InstrumentUsageShell(
+            metric: .tokens,
+            usage: usage,
+            bundle: bundle,
+            dailyOverride: dailyOverride,
+            selectedScope: selectedScope,
+            year: year,
+            month: month,
+            effectiveUsageSources: effectiveUsageSources,
+            sourceBreakdown: sourceBreakdown
+        ) { daily, activeScope in
             HairlineRule(showCrosshairs: true)
             FoldedTokenFlowChart(
                 usage: usage,
-                scopeKey: "\(year)-\(month)-\(activeScope.rawValue)",
+                scopeKey: "\(year)-\(month)-\(activeScope.rawValue)-\(chartScopeKey)",
                 focusedModelId: $focusedModelId,
+                modelSourcesById: modelSources,
+                showSourceAttribution: showSourceBadge,
                 focusObservable: focusObservable
             )
             .equatable()
@@ -88,6 +123,9 @@ struct TokensInstrumentView: View, Equatable {
                     month: month,
                     focusedModelId: focusObservable == nil ? focusedModelId : nil,
                     selectedDay: drillDownPhase.activeDay,
+                    sourceScopeKey: chartScopeKey,
+                    modelSourcesById: modelSources,
+                    dailyModelSources: effectiveDailySources,
                     onSelectDay: onToggleDay,
                     focusObservable: focusObservable
                 )
@@ -95,6 +133,7 @@ struct TokensInstrumentView: View, Equatable {
                 if drillDownPhase.activeDay != nil {
                     CostDrillDownDrawerView(
                         phase: drillDownPhase,
+                        metric: .tokens,
                         showSourceBadge: showSourceBadge,
                         onCollapse: onCollapseDrillDown,
                         onOpenReplay: onOpenReplay
@@ -155,6 +194,8 @@ struct FoldedTokenFlowChart: View, Equatable {
     let usage: PeriodUsage
     let scopeKey: String
     @Binding var focusedModelId: String?
+    var modelSourcesById: [String: Set<AgentSource>] = [:]
+    var showSourceAttribution: Bool = false
     var focusObservable: ModelFocusObservable? = nil
 
     @Environment(\.localizer) private var loc
@@ -164,6 +205,9 @@ struct FoldedTokenFlowChart: View, Equatable {
 
     private let layout: TokenFlowLayout
     private let modelById: [String: ModelUsage]
+    private let focusTargets: [ModelFocusTarget]
+    private let targetByRowId: [String: ModelFocusTarget]
+    private let normalizedModelSources: [String: Set<AgentSource>]
     private let channelTotals: [TokenChannel: Int]
     private let dominantLinkId: String?
     private let dominantModelId: String?
@@ -181,6 +225,7 @@ struct FoldedTokenFlowChart: View, Equatable {
 
     fileprivate static let flowHeight: CGFloat = 158
     fileprivate static let leftLabelWidth: CGFloat = 88
+    fileprivate static let leftLabelWidthAttributed: CGFloat = 98
     fileprivate static let rightLabelWidth: CGFloat = 94
     fileprivate static let leftBarX: CGFloat = 15.0
     fileprivate static let barW: CGFloat = 2.5
@@ -189,17 +234,46 @@ struct FoldedTokenFlowChart: View, Equatable {
         usage: PeriodUsage,
         scopeKey: String = "",
         focusedModelId: Binding<String?>,
+        modelSourcesById: [String: Set<AgentSource>] = [:],
+        showSourceAttribution: Bool = false,
         focusObservable: ModelFocusObservable? = nil
     ) {
         self.usage = usage
         self.scopeKey = scopeKey
         self._focusedModelId = focusedModelId
+        self.modelSourcesById = modelSourcesById
+        self.showSourceAttribution = showSourceAttribution
         self.focusObservable = focusObservable
+
+        var normSources: [String: Set<AgentSource>] = [:]
+        normSources.reserveCapacity(modelSourcesById.count)
+        for (k, v) in modelSourcesById { normSources[k.lowercased(), default: []].formUnion(v) }
+        let displayEntries = InstrumentMath.tokenFlowDisplayEntries(models: usage.models, maxModels: 6)
+        let targetMap = Dictionary(displayEntries.map { ($0.id, $0.focusTarget) }, uniquingKeysWith: { _, l in l })
+        // Enrich normalizedModelSources with aggregated tail member sources so synthetic `other_strata` rows
+        // inherit all contributing sources of their rolled-up tail buckets.
+        for entry in displayEntries where entry.focusTarget.isAggregated {
+            var unionSet: Set<AgentSource> = []
+            for mid in entry.focusTarget.memberIds {
+                if let s = normSources[mid] { unionSet.formUnion(s) }
+            }
+            if !unionSet.isEmpty { normSources[entry.id.lowercased(), default: []].formUnion(unionSet) }
+        }
+        self.normalizedModelSources = normSources
+        self.focusTargets = displayEntries.map(\.focusTarget)
+        self.targetByRowId = targetMap
 
         let built = InstrumentMath.buildTokenFlowLayout(models: usage.models, maxModels: 6, nodeGap: 0.042)
         self.layout = built
-        self.modelById = Dictionary(usage.models.map { ($0.id, $0) }, uniquingKeysWith: { _, l in l })
-        self.channelTotals = [.cacheRead: usage.totalCacheRead, .input: usage.totalInput, .output: usage.totalOutput, .cacheWrite: usage.totalCacheWrite]
+        var byId = Dictionary(usage.models.map { ($0.id, $0) }, uniquingKeysWith: { _, l in l })
+        for entry in displayEntries { byId[entry.id] = entry.usage }
+        self.modelById = byId
+        // P1-05: Channel totals come strictly from the conserved `built.rightNodes` population (<= layout.totalTokens).
+        var chTotals: [TokenChannel: Int] = [:]
+        for node in built.rightNodes {
+            if let ch = Self.channelFromNodeId(node.id) { chTotals[ch] = node.value }
+        }
+        self.channelTotals = chTotals
         let dom = built.links.max(by: { $0.value < $1.value })
         self.dominantLinkId = dom?.id
         self.dominantModelId = dom?.modelId
@@ -216,13 +290,16 @@ struct FoldedTokenFlowChart: View, Equatable {
         self.leftIds = lIds
         self.rightIds = rIds
 
-        var ints: [Int] = []
-        ints.reserveCapacity(built.leftNodes.count + built.rightNodes.count + built.links.count)
-        for n in built.leftNodes { ints.append(n.value) }
-        for n in built.rightNodes { ints.append(n.value) }
-        for l in built.links { ints.append(l.value) }
-        self.flowKeyInts = ints
-        self.flowKeyStrings = lIds + rIds + [dom?.id ?? ""]
+        // P1-06: Collision-free cache key encoding every ordered link's exact `(modelId, channel)` endpoint + value.
+        let leftMasks = built.leftNodes.map { AGYTheme.sourceMask(normSources[$0.id.lowercased()] ?? []) }
+        let sig = InstrumentMath.tokenFlowCacheSignature(
+            layout: built,
+            styleRevision: AGYTheme.bucketStyleRevision,
+            leftSourceMasks: leftMasks,
+            dominantLinkId: dom?.id
+        )
+        self.flowKeyInts = sig.ints
+        self.flowKeyStrings = sig.strings
 
         var byChannel: [TokenChannel: Set<String>] = [:]
         var byModel: [String: Set<TokenChannel>] = [:]
@@ -237,6 +314,8 @@ struct FoldedTokenFlowChart: View, Equatable {
     static func == (lhs: FoldedTokenFlowChart, rhs: FoldedTokenFlowChart) -> Bool {
         lhs.usage == rhs.usage
             && lhs.scopeKey == rhs.scopeKey
+            && lhs.showSourceAttribution == rhs.showSourceAttribution
+            && lhs.normalizedModelSources == rhs.normalizedModelSources
             && lhs.focusObservable === rhs.focusObservable
             && (lhs.focusObservable != nil || lhs.focusedModelId == rhs.focusedModelId)
     }
@@ -259,6 +338,7 @@ struct FoldedTokenFlowChart: View, Equatable {
                 TokenFlowHeaderTrailing(
                     layout: layout,
                     modelById: modelById,
+                    modelSourcesById: normalizedModelSources,
                     channelTotals: channelTotals,
                     legacyFocusedModelId: usesObservable ? nil : focusedModelId,
                     usesObservable: usesObservable,
@@ -275,6 +355,10 @@ struct FoldedTokenFlowChart: View, Equatable {
                     TokenFlowLeftColumn(
                         layout: layout,
                         modelById: modelById,
+                        targetByRowId: targetByRowId,
+                        modelSourcesById: normalizedModelSources,
+                        showSourceAttribution: showSourceAttribution,
+                        labelWidth: showSourceAttribution ? Self.leftLabelWidthAttributed : Self.leftLabelWidth,
                         dominantModelId: dominantModelId,
                         leftLabelCenters: leftLabelCenters,
                         leftLabelCentersDouble: leftLabelCentersDouble,
@@ -289,7 +373,7 @@ struct FoldedTokenFlowChart: View, Equatable {
                         TokenFlowRibbonStage(
                             staticArtwork: TokenFlowStaticRibbonArtwork(
                                 layout: layout,
-                                modelById: modelById,
+                                modelSourcesById: normalizedModelSources,
                                 dominantLinkId: dominantLinkId,
                                 flowKeyInts: flowKeyInts,
                                 flowKeyStrings: flowKeyStrings,
@@ -297,6 +381,7 @@ struct FoldedTokenFlowChart: View, Equatable {
                                 height: Self.flowHeight
                             ),
                             layout: layout,
+                            modelSourcesById: normalizedModelSources,
                             leftIds: leftIds,
                             legacyFocusedModelId: usesObservable ? nil : focusedModelId,
                             usesObservable: usesObservable,
@@ -334,12 +419,16 @@ struct FoldedTokenFlowChart: View, Equatable {
             }
         }
         .onChange(of: scopeKey) { _ in resetFocus() }
-        .onChange(of: leftIds) { ids in
-            focusBox.model.reconcile(validModelIds: Set(ids))
+        .onChange(of: focusTargets) { targets in
+            let valid = Set(targets.map(\.rowId))
+            focusBox.model.reconcile(validModelIds: valid)
             if let obs = focusObservable {
-                if let fid = obs.focusedModelId, !ids.contains(fid) {
-                    obs.setFocusedModelId(focusBox.model.flowFocus.modelId)
-                }
+                let next = InstrumentMath.reconcileFocusedTarget(
+                    obs.focusedTarget,
+                    validTargets: targets,
+                    fallbackRowId: focusBox.model.flowFocus.modelId
+                )
+                if next != obs.focusedTarget { obs.setFocusedTarget(next) }
             } else if focusedModelId != focusBox.model.flowFocus.modelId {
                 focusedModelId = focusBox.model.flowFocus.modelId
             }
@@ -379,10 +468,15 @@ struct FoldedTokenFlowChart: View, Equatable {
         var stipple: [CGRect] = []
     }
 
-    fileprivate static func resolvedModelColor(_ id: String, modelById: [String: ModelUsage], theme: AGYTheme) -> Color {
-        if let m = modelById[id] { return theme.modelColor(m.modelClass) }
-        if let ext = ExternalModelBucket(rawValue: id.lowercased()) { return theme.modelColor(ext.fallbackModelClass) }
-        return theme.modelColor(id)
+    fileprivate static func resolvedModelColor(
+        _ id: String,
+        modelSourcesById: [String: Set<AgentSource>],
+        theme: AGYTheme,
+        focused: Bool = false,
+        anyFocused: Bool = false
+    ) -> Color {
+        let sources = modelSourcesById[id.lowercased()] ?? []
+        return theme.bucketColor(id: id, sources: sources, focused: focused, anyFocused: anyFocused)
     }
 
     fileprivate static func channelName(_ ch: TokenChannel, loc: Localizer) -> String {
@@ -716,7 +810,7 @@ struct FoldedTokenFlowChart: View, Equatable {
         in ctx: CGContext,
         size: CGSize,
         layout: TokenFlowLayout,
-        modelById: [String: ModelUsage],
+        modelSourcesById: [String: Set<AgentSource>],
         dominantLinkId: String?,
         theme: AGYTheme
     ) {
@@ -778,12 +872,13 @@ struct FoldedTokenFlowChart: View, Equatable {
 
         let xs = Self.ribbonBxNorm.map { x0 + spanX * $0 }
 
+        var modelColors: [String: CGColor] = [:]
+        modelColors.reserveCapacity(layout.leftNodes.count)
+        for n in layout.leftNodes {
+            modelColors[n.id] = resolveCGColor(Self.resolvedModelColor(n.id, modelSourcesById: modelSourcesById, theme: theme), isDark: isDark)
+        }
+
         if theme.isMultiColorSpectrum {
-            var modelColors: [String: CGColor] = [:]
-            modelColors.reserveCapacity(layout.leftNodes.count)
-            for n in layout.leftNodes {
-                modelColors[n.id] = resolveCGColor(Self.resolvedModelColor(n.id, modelById: modelById, theme: theme), isDark: isDark)
-            }
             var channelColors: [TokenChannel: CGColor] = [:]
             channelColors.reserveCapacity(TokenChannel.allCases.count)
             for ch in TokenChannel.allCases {
@@ -802,7 +897,7 @@ struct FoldedTokenFlowChart: View, Equatable {
                 var grp = RibbonGroup()
                 Self.appendRibbonGeom(link, size: size, into: &grp, includeStipple: avgT >= 14)
                 let srcCG = modelColors[link.modelId]
-                    ?? resolveCGColor(Self.resolvedModelColor(link.modelId, modelById: modelById, theme: theme), isDark: isDark)
+                    ?? resolveCGColor(Self.resolvedModelColor(link.modelId, modelSourcesById: modelSourcesById, theme: theme), isDark: isDark)
                 let dstCG = channelColors[link.channel] ?? resolveCGColor(theme.tokenChannelColor(link.channel), isDark: isDark)
                 normalSpecs.append(Self.makeRibbonSpec(group: grp, src: srcCG, dst: dstCG, tier: .normal, isSpectrum: true, isDark: isDark))
             }
@@ -812,13 +907,13 @@ struct FoldedTokenFlowChart: View, Equatable {
                 var grp = RibbonGroup()
                 Self.appendRibbonGeom(dom, size: size, into: &grp, includeStipple: true)
                 let srcCG = modelColors[dom.modelId]
-                    ?? resolveCGColor(Self.resolvedModelColor(dom.modelId, modelById: modelById, theme: theme), isDark: isDark)
+                    ?? resolveCGColor(Self.resolvedModelColor(dom.modelId, modelSourcesById: modelSourcesById, theme: theme), isDark: isDark)
                 let dstCG = channelColors[dom.channel] ?? resolveCGColor(theme.tokenChannelColor(dom.channel), isDark: isDark)
                 let domSpec = Self.makeRibbonSpec(group: grp, src: srcCG, dst: dstCG, tier: .dominant, isSpectrum: true, isDark: isDark)
                 Self.drawCGRibbonBatch(in: ctx, specs: [domSpec], xs: xs, size: size, x0: x0, x1: x1)
             }
             for n in layout.leftNodes {
-                ctx.setFillColor(modelColors[n.id] ?? resolveCGColor(Self.resolvedModelColor(n.id, modelById: modelById, theme: theme), isDark: isDark))
+                ctx.setFillColor(modelColors[n.id] ?? resolveCGColor(Self.resolvedModelColor(n.id, modelSourcesById: modelSourcesById, theme: theme), isDark: isDark))
                 ctx.fill(Self.barRect(x: Self.leftBarX, y0: n.y0, y1: n.y1, height: h))
             }
             for n in layout.rightNodes {
@@ -829,12 +924,18 @@ struct FoldedTokenFlowChart: View, Equatable {
             return
         }
 
-        var mono = RibbonGroup(), accent = RibbonGroup(), dom: FlowLink?
+        var mono = RibbonGroup(), externalSpecs: [StyledRibbonSpec] = [], accent = RibbonGroup(), dom: FlowLink?
         mono.geoms.reserveCapacity(layout.links.count)
         for link in layout.links {
             if link.id == dominantLinkId {
                 dom = link
                 Self.appendRibbonGeom(link, size: size, into: &accent, includeStipple: true)
+            } else if ExternalModelBucket(rawValue: link.modelId.lowercased()) != nil {
+                let avgT = CGFloat(((link.srcY1 - link.srcY0) + (link.dstY1 - link.dstY0)) * 0.5) * h
+                var grp = RibbonGroup()
+                Self.appendRibbonGeom(link, size: size, into: &grp, includeStipple: avgT >= 14)
+                let srcCG = modelColors[link.modelId] ?? inkPrimaryCG
+                externalSpecs.append(Self.makeRibbonSpec(group: grp, src: srcCG, dst: accent2CG, tier: .normal, isSpectrum: true, isDark: isDark))
             } else {
                 let avgT = CGFloat(((link.srcY1 - link.srcY0) + (link.dstY1 - link.dstY0)) * 0.5) * h
                 Self.appendRibbonGeom(link, size: size, into: &mono, includeStipple: avgT >= 14)
@@ -842,33 +943,41 @@ struct FoldedTokenFlowChart: View, Equatable {
         }
         Self.drawCGRibbonBatch(
             in: ctx,
-            specs: [Self.makeRibbonSpec(group: mono, src: inkPrimaryCG, dst: accent2CG, tier: .normal, isSpectrum: false, isDark: isDark)],
+            specs: [Self.makeRibbonSpec(group: mono, src: inkPrimaryCG, dst: accent2CG, tier: .normal, isSpectrum: false, isDark: isDark)] + externalSpecs,
             xs: xs,
             size: size,
             x0: x0,
             x1: x1
         )
+        let domSrcCG: CGColor = {
+            guard let dom else { return accentCG }
+            if ExternalModelBucket(rawValue: dom.modelId.lowercased()) != nil {
+                return modelColors[dom.modelId] ?? accentCG
+            }
+            return accentCG
+        }()
         Self.drawCGRibbonBatch(
             in: ctx,
-            specs: [Self.makeRibbonSpec(group: accent, src: accentCG, dst: accent2CG, tier: .dominant, isSpectrum: false, isDark: isDark)],
+            specs: [Self.makeRibbonSpec(group: accent, src: domSrcCG, dst: accent2CG, tier: .dominant, isSpectrum: false, isDark: isDark)],
             xs: xs,
             size: size,
             x0: x0,
             x1: x1
         )
 
-        let leftRects = layout.leftNodes.map { Self.barRect(x: Self.leftBarX, y0: $0.y0, y1: $0.y1, height: h) }
-        let rightRects = layout.rightNodes.map { Self.barRect(x: w - Self.barW, y0: $0.y0, y1: $0.y1, height: h) }
-        if !leftRects.isEmpty {
-            ctx.setFillColor(cgColorWithAlphaScale(inkPrimaryCG, isDark ? 0.68 : 0.64))
-            ctx.fill(leftRects)
+        for n in layout.leftNodes {
+            let isExternal = ExternalModelBucket(rawValue: n.id.lowercased()) != nil
+            let col = isExternal ? (modelColors[n.id] ?? inkPrimaryCG) : cgColorWithAlphaScale(inkPrimaryCG, isDark ? 0.68 : 0.64)
+            ctx.setFillColor(col)
+            ctx.fill(Self.barRect(x: Self.leftBarX, y0: n.y0, y1: n.y1, height: h))
         }
+        let rightRects = layout.rightNodes.map { Self.barRect(x: w - Self.barW, y0: $0.y0, y1: $0.y1, height: h) }
         if !rightRects.isEmpty {
             ctx.setFillColor(cgColorWithAlphaScale(accent2CG, isDark ? 0.74 : 0.68))
             ctx.fill(rightRects)
         }
         if let dom {
-            ctx.setFillColor(accentCG)
+            ctx.setFillColor(domSrcCG)
             ctx.fill(Self.barRect(x: Self.leftBarX, y0: dom.srcY0, y1: dom.srcY1, height: h))
             ctx.setFillColor(accent2CG)
             ctx.fill(Self.barRect(x: w - Self.barW, y0: dom.dstY0, y1: dom.dstY1, height: h))
@@ -1001,7 +1110,7 @@ struct FoldedTokenFlowChart: View, Equatable {
 
 private struct TokenFlowStaticRibbonArtwork: View, Equatable {
     let layout: TokenFlowLayout
-    let modelById: [String: ModelUsage]
+    let modelSourcesById: [String: Set<AgentSource>]
     let dominantLinkId: String?
     let flowKeyInts: [Int]
     let flowKeyStrings: [String]
@@ -1012,6 +1121,9 @@ private struct TokenFlowStaticRibbonArtwork: View, Equatable {
 
     static func == (lhs: TokenFlowStaticRibbonArtwork, rhs: TokenFlowStaticRibbonArtwork) -> Bool {
         lhs.layout == rhs.layout
+            && lhs.modelSourcesById == rhs.modelSourcesById
+            && lhs.flowKeyInts == rhs.flowKeyInts
+            && lhs.flowKeyStrings == rhs.flowKeyStrings
             && lhs.dominantLinkId == rhs.dominantLinkId
             && lhs.width == rhs.width
             && lhs.height == rhs.height
@@ -1025,7 +1137,7 @@ private struct TokenFlowStaticRibbonArtwork: View, Equatable {
                 in: ctx,
                 size: size,
                 layout: layout,
-                modelById: modelById,
+                modelSourcesById: modelSourcesById,
                 dominantLinkId: dominantLinkId,
                 theme: currentTheme
             )
@@ -1036,6 +1148,7 @@ private struct TokenFlowStaticRibbonArtwork: View, Equatable {
 private struct TokenFlowHeaderTrailing: View {
     let layout: TokenFlowLayout
     let modelById: [String: ModelUsage]
+    let modelSourcesById: [String: Set<AgentSource>]
     let channelTotals: [TokenChannel: Int]
     let legacyFocusedModelId: String?
     let usesObservable: Bool
@@ -1061,7 +1174,8 @@ private struct TokenFlowHeaderTrailing: View {
                 monoText("→ \(FoldedTokenFlowChart.channelName(ch, loc: loc)) · \(formatTokensShort(v).uppercased()) (\(pct)%)", 8, weight: .semibold, color: theme.accentSecondary, tabular: true)
             } else if let fid = activeFocusedModelId, let m = modelById[fid] {
                 let hit = UsageTelemetryLogic.cacheHitPercent(input: m.inputTokens, cacheRead: m.cacheRead).map { "HIT \(Int($0.rounded()))%" } ?? formatTokensShort(m.totalTokens).uppercased()
-                monoText("\(m.shortCode) · \(formatTokensShort(m.totalTokens).uppercased()) · \(hit)", 8, weight: .semibold, color: theme.accent, tabular: true)
+                let focusCol = FoldedTokenFlowChart.resolvedModelColor(m.id, modelSourcesById: modelSourcesById, theme: theme, focused: true, anyFocused: true)
+                monoText("\(m.shortCode) · \(formatTokensShort(m.totalTokens).uppercased()) · \(hit)", 8, weight: .semibold, color: focusCol, tabular: true)
             } else {
                 HStack(spacing: 3) {
                     monoText(String(format: "%02d MOD", layout.leftNodes.count), 8, color: theme.inkMuted, tabular: true)
@@ -1077,6 +1191,7 @@ private struct TokenFlowHeaderTrailing: View {
 private struct TokenFlowRibbonStage: View {
     let staticArtwork: TokenFlowStaticRibbonArtwork
     let layout: TokenFlowLayout
+    let modelSourcesById: [String: Set<AgentSource>]
     let leftIds: [String]
     let legacyFocusedModelId: String?
     let usesObservable: Bool
@@ -1113,12 +1228,18 @@ private struct TokenFlowRibbonStage: View {
                         FoldedTokenFlowChart.appendLink(link, size: size, into: &rp, includeStipple: true)
                     }
                     let isCh = (hoveredChannel != nil)
+                    let focusSrcColor: Color = {
+                        if let mid = currentModelId, !isCh {
+                            return FoldedTokenFlowChart.resolvedModelColor(mid, modelSourcesById: modelSourcesById, theme: theme, focused: true, anyFocused: true)
+                        }
+                        return theme.accent.opacity(0.85)
+                    }()
                     FoldedTokenFlowChart.drawStyledRibbon(
                         in: context,
                         paths: rp,
                         x0: FoldedTokenFlowChart.leftBarX + FoldedTokenFlowChart.barW + 1,
                         x1: w - FoldedTokenFlowChart.barW - 1,
-                        src: isCh ? theme.accent.opacity(0.85) : theme.accent,
+                        src: focusSrcColor,
                         dst: theme.accentSecondary,
                         tier: .focused,
                         isSpectrum: false,
@@ -1134,7 +1255,7 @@ private struct TokenFlowRibbonStage: View {
                             rb.addRect(FoldedTokenFlowChart.barRect(x: w - FoldedTokenFlowChart.barW, y0: n.y0, y1: n.y1, height: h))
                         }
                     }
-                    context.fillIfNonEmpty(lb, color: theme.accent)
+                    context.fillIfNonEmpty(lb, color: focusSrcColor)
                     context.fillIfNonEmpty(rb, color: theme.accentSecondary)
                 }
             }
@@ -1158,6 +1279,10 @@ private struct TokenFlowRibbonStage: View {
 private struct TokenFlowLeftColumn: View {
     let layout: TokenFlowLayout
     let modelById: [String: ModelUsage]
+    let targetByRowId: [String: ModelFocusTarget]
+    let modelSourcesById: [String: Set<AgentSource>]
+    let showSourceAttribution: Bool
+    let labelWidth: CGFloat
     let dominantModelId: String?
     let leftLabelCenters: [CGFloat]
     let leftLabelCentersDouble: [Double]
@@ -1183,48 +1308,76 @@ private struct TokenFlowLeftColumn: View {
         let anyF = (curId != nil || hoveredChannel != nil)
         let linked = hoveredChannel.flatMap { modelsByChannel[$0] } ?? []
 
-        ZStack(alignment: .topLeading) {
+        let columnContent = ZStack(alignment: .topLeading) {
             ForEach(Array(layout.leftNodes.enumerated()), id: \.element.id) { idx, node in
                 let isF = (curId == node.id), emph = isF || (node.id == dominantModelId && !anyF)
                 let dimmed = curId.map { $0 != node.id } ?? (hoveredChannel != nil && !linked.contains(node.id))
-                let nc = theme.isMultiColorSpectrum ? FoldedTokenFlowChart.resolvedModelColor(node.id, modelById: modelById, theme: theme) : theme.accent
+                let sources = modelSourcesById[node.id.lowercased()] ?? []
+                let isExternal = (ExternalModelBucket(rawValue: node.id.lowercased()) != nil)
+                let useBucketHue = theme.isMultiColorSpectrum || isExternal
+                let nc = useBucketHue
+                    ? FoldedTokenFlowChart.resolvedModelColor(node.id, modelSourcesById: modelSourcesById, theme: theme, focused: isF, anyFocused: false)
+                    : theme.accent
                 let labelCode = modelById[node.id]?.shortCode ?? ExternalModelBucket(rawValue: node.id.lowercased())?.shortCode ?? node.label
-                HStack(spacing: 3) {
+                HStack(spacing: 2.5) {
                     monoText(String(format: "%02d", idx + 1), 7,
-                             color: isF ? nc : (theme.isMultiColorSpectrum ? nc.opacity(0.88) : (emph ? theme.accent.opacity(0.88) : theme.inkMuted.opacity(0.75))))
-                        .frame(width: 12, alignment: .leading)
-                    monoText(labelCode, 8.5, weight: emph ? .medium : .regular, color: isF ? nc : (theme.isMultiColorSpectrum ? nc : theme.inkPrimary)).lineLimit(1)
+                             color: isF ? nc : (useBucketHue ? nc.opacity(0.88) : (emph ? theme.accent.opacity(0.88) : theme.inkMuted.opacity(0.75))))
+                        .frame(width: 11, alignment: .leading)
+                    if showSourceAttribution && !sources.isEmpty {
+                        SourceAttributionIconCluster(
+                            sources: sources,
+                            iconSize: 9.5,
+                            color: isF ? theme.inkPrimary : theme.inkSecondary,
+                            compactMixed: true
+                        )
+                    }
+                    monoText(labelCode, 8.5, weight: emph ? .medium : .regular, color: isF ? nc : (useBucketHue ? nc : theme.inkPrimary)).lineLimit(1)
                     Spacer(minLength: 2)
                     monoText(formatTokensShort(node.value).uppercased(), 8.5, weight: emph ? .medium : .regular,
                              color: isF ? nc : (emph ? nc.opacity(0.92) : theme.inkSecondary), tabular: true).lineLimit(1)
                 }
-                .padding(.horizontal, 3).frame(width: FoldedTokenFlowChart.leftLabelWidth, height: 15)
-                .background(isF ? theme.accent.opacity(theme.isDark ? 0.12 : 0.06) : Color.clear).opacity(dimmed ? 0.36 : 1.0)
-                .position(x: FoldedTokenFlowChart.leftLabelWidth * 0.5, y: idx < leftLabelCenters.count ? leftLabelCenters[idx] : CGFloat(node.midY) * FoldedTokenFlowChart.flowHeight)
+                .padding(.horizontal, 2.5).frame(width: labelWidth, height: 15)
+                .background(isF ? nc.opacity(theme.isDark ? 0.12 : 0.06) : Color.clear).opacity(dimmed ? 0.36 : 1.0)
+                .position(x: labelWidth * 0.5, y: idx < leftLabelCenters.count ? leftLabelCenters[idx] : CGFloat(node.midY) * FoldedTokenFlowChart.flowHeight)
                 .allowsHitTesting(false)
             }
         }
-        .frame(width: FoldedTokenFlowChart.leftLabelWidth, height: FoldedTokenFlowChart.flowHeight)
-        .contentShape(Rectangle())
-        .onContinuousHover(coordinateSpace: .local) { phase in
-            let hit: String? = {
-                if case .active(let pt) = phase {
-                    return InstrumentMath.hitTestLabelCenters(y: Double(pt.y), centers: leftLabelCentersDouble, ids: leftIds, maxDistance: 12)
+        .frame(width: labelWidth, height: FoldedTokenFlowChart.flowHeight)
+
+        if isStaticRender {
+            columnContent
+        } else {
+            columnContent
+                .contentShape(Rectangle())
+                .onContinuousHover(coordinateSpace: .local) { phase in
+                    let hit: String? = {
+                        if case .active(let pt) = phase {
+                            return InstrumentMath.hitTestLabelCenters(y: Double(pt.y), centers: leftLabelCentersDouble, ids: leftIds, maxDistance: 12)
+                        }
+                        return nil
+                    }()
+                    let prev = flowModel.flowFocus.modelId
+                    if hit == prev {
+                        if usesObservable, let activeId = hit {
+                            let expectedTarget = targetByRowId[activeId] ?? ModelFocusTarget.single(activeId)
+                            if focusObservable.focusedTarget != expectedTarget {
+                                focusObservable.setFocusedTarget(expectedTarget)
+                            }
+                        }
+                        return
+                    }
+                    flowModel.setModel(hit)
+                    let nextModelId = flowModel.flowFocus.modelId
+                    if usesObservable {
+                        let nextTarget = nextModelId.flatMap { targetByRowId[$0] ?? ModelFocusTarget.single($0) }
+                        if focusObservable.focusedTarget != nextTarget { focusObservable.setFocusedTarget(nextTarget) }
+                    } else if legacyFocusedModelId.wrappedValue != nextModelId {
+                        legacyFocusedModelId.wrappedValue = nextModelId
+                    }
+                    if let next = nextModelId, next != prev {
+                        CraftEngine.shared.perform(.tokenStreamLock, enabled: hapticsEnabled)
+                    }
                 }
-                return nil
-            }()
-            let prev = flowModel.flowFocus.modelId
-            guard hit != prev else { return }
-            flowModel.setModel(hit)
-            let nextModelId = flowModel.flowFocus.modelId
-            if usesObservable {
-                if focusObservable.focusedModelId != nextModelId { focusObservable.setFocusedModelId(nextModelId) }
-            } else if legacyFocusedModelId.wrappedValue != nextModelId {
-                legacyFocusedModelId.wrappedValue = nextModelId
-            }
-            if let next = nextModelId, next != prev {
-                CraftEngine.shared.perform(.tokenStreamLock, enabled: hapticsEnabled && !isStaticRender)
-            }
         }
     }
 }
@@ -1257,7 +1410,7 @@ private struct TokenFlowRightColumn: View {
         let anyF = (hoveredChannel != nil || curId != nil)
         let linked = curId.flatMap { channelsByModel[$0] } ?? []
 
-        ZStack(alignment: .topLeading) {
+        let columnContent = ZStack(alignment: .topLeading) {
             ForEach(Array(layout.rightNodes.enumerated()), id: \.element.id) { idx, node in
                 let ch = FoldedTokenFlowChart.channelFromNodeId(node.id)
                 let isF = (ch != nil && hoveredChannel == ch)
@@ -1277,26 +1430,32 @@ private struct TokenFlowRightColumn: View {
             }
         }
         .frame(width: FoldedTokenFlowChart.rightLabelWidth, height: FoldedTokenFlowChart.flowHeight)
-        .contentShape(Rectangle())
-        .onContinuousHover(coordinateSpace: .local) { phase in
-            let hit: TokenChannel? = {
-                if case .active(let pt) = phase {
-                    return InstrumentMath.hitTestLabelCenters(y: Double(pt.y), centers: rightLabelCentersDouble, ids: rightIds, maxDistance: 12).flatMap(FoldedTokenFlowChart.channelFromNodeId)
+
+        if isStaticRender {
+            columnContent
+        } else {
+            columnContent
+                .contentShape(Rectangle())
+                .onContinuousHover(coordinateSpace: .local) { phase in
+                    let hit: TokenChannel? = {
+                        if case .active(let pt) = phase {
+                            return InstrumentMath.hitTestLabelCenters(y: Double(pt.y), centers: rightLabelCentersDouble, ids: rightIds, maxDistance: 12).flatMap(FoldedTokenFlowChart.channelFromNodeId)
+                        }
+                        return nil
+                    }()
+                    let prev = flowModel.flowFocus.channel
+                    guard hit != prev else { return }
+                    flowModel.setChannel(hit)
+                    let nextModelId = flowModel.flowFocus.modelId
+                    if usesObservable {
+                        if focusObservable.focusedModelId != nextModelId { focusObservable.setFocusedModelId(nextModelId) }
+                    } else if legacyFocusedModelId.wrappedValue != nextModelId {
+                        legacyFocusedModelId.wrappedValue = nextModelId
+                    }
+                    if let next = flowModel.flowFocus.channel, next != prev {
+                        CraftEngine.shared.perform(.tokenStreamLock, enabled: hapticsEnabled)
+                    }
                 }
-                return nil
-            }()
-            let prev = flowModel.flowFocus.channel
-            guard hit != prev else { return }
-            flowModel.setChannel(hit)
-            let nextModelId = flowModel.flowFocus.modelId
-            if usesObservable {
-                if focusObservable.focusedModelId != nextModelId { focusObservable.setFocusedModelId(nextModelId) }
-            } else if legacyFocusedModelId.wrappedValue != nextModelId {
-                legacyFocusedModelId.wrappedValue = nextModelId
-            }
-            if let next = flowModel.flowFocus.channel, next != prev {
-                CraftEngine.shared.perform(.tokenStreamLock, enabled: hapticsEnabled && !isStaticRender)
-            }
         }
     }
 }

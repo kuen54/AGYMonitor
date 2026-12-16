@@ -453,7 +453,46 @@ public struct OperatorArchetype: Equatable, Sendable {
     }
 }
 
+public struct SpecimenCacheRating: Equatable, Sendable {
+    public let cacheGrade: String
+    public let cacheHitPercent: Int?
+    public init(cacheGrade: String, cacheHitPercent: Int?) {
+        self.cacheGrade = cacheGrade
+        self.cacheHitPercent = cacheHitPercent
+    }
+}
+
 public enum SpecimenLogic {
+    /// Independently computes cache efficiency grade & hit percentage purely from token counts,
+    /// without requiring monthly active time data.
+    public static func classifyCacheGrade(totalInputTokens: Int, totalCacheReadTokens: Int) -> SpecimenCacheRating {
+        let (inp, cr) = (Double(max(0, totalInputTokens)), Double(max(0, totalCacheReadTokens)))
+        let denom = inp + cr
+        guard denom > 0 else { return SpecimenCacheRating(cacheGrade: "--", cacheHitPercent: nil) }
+        let pct = min(100, max(0, Int((cr / denom * 100.0).rounded())))
+        let grade = pct >= 90 ? "A+" : pct >= 80 ? "A" : pct >= 65 ? "B+" : pct >= 45 ? "B" : "C"
+        return SpecimenCacheRating(cacheGrade: grade, cacheHitPercent: pct)
+    }
+
+    /// Returns a time-dependent operator craft archetype ONLY when monthly time data is genuinely available
+    /// (`hasTimeData == true`, including valid 0h periods). Returns `nil` when monthly time is missing/unknown
+    /// so we never fabricate `steadyPilot` from absent time data.
+    public static func classifyArchetypeIfTimeAvailable(
+        diurnalProfile: MonthDiurnalProfile,
+        activeHours: Double,
+        totalInputTokens: Int,
+        totalCacheReadTokens: Int,
+        hasTimeData: Bool
+    ) -> OperatorArchetype? {
+        guard hasTimeData else { return nil }
+        return classifyArchetype(
+            diurnalProfile: diurnalProfile,
+            activeHours: activeHours,
+            totalInputTokens: totalInputTokens,
+            totalCacheReadTokens: totalCacheReadTokens
+        )
+    }
+
     public static func classifyArchetype(diurnalProfile: MonthDiurnalProfile, activeHours: Double, totalInputTokens: Int, totalCacheReadTokens: Int) -> OperatorArchetype {
         let hours = CoreKit.nonNeg(activeHours)
         let bins = diurnalProfile.bins.isEmpty ? 48 : diurnalProfile.bins.count
@@ -470,13 +509,8 @@ public enum SpecimenLogic {
             (peakHour.map { (5..<9).contains($0) } == true) ? .dawnSynthesizer :
             hours >= 20 ? .daylightCraftsman : .steadyPilot
 
-        let (inp, cr) = (Double(max(0, totalInputTokens)), Double(max(0, totalCacheReadTokens)))
-        let denom = inp + cr
-        let (grade, hitPct): (String, Int?) = denom > 0 ? {
-            let pct = min(100, max(0, Int((cr / denom * 100.0).rounded())))
-            return (pct >= 90 ? "A+" : pct >= 80 ? "A" : pct >= 65 ? "B+" : pct >= 45 ? "B" : "C", pct)
-        }() : ("--", nil)
-        return OperatorArchetype(kind: kind, peakWindowLabel: peakLabel, cacheGrade: grade, cacheHitPercent: hitPct)
+        let rating = classifyCacheGrade(totalInputTokens: totalInputTokens, totalCacheReadTokens: totalCacheReadTokens)
+        return OperatorArchetype(kind: kind, peakWindowLabel: peakLabel, cacheGrade: rating.cacheGrade, cacheHitPercent: rating.cacheHitPercent)
     }
     private static func minutesOfDay(forBin bin: Int, binCount: Int) -> Int {
         ((Int((Double(bin) * 1440.0 / Double(max(1, binCount))).rounded()) % 1440) + 1440) % 1440

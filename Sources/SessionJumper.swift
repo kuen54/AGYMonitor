@@ -61,17 +61,26 @@ final class SessionJumper {
             || bundleLow.hasPrefix("com.openai.codex")
             || (target.terminal == .unknown && (appLow == "chatgpt" || appLow == "codex")) {
             let isCodexApp = bundleLow.hasPrefix("com.openai.codex") || appLow == "codex"
-            activateOrLaunch(
-                pid: target.appPid,
-                bundleIds: [
-                    target.bundleId,
-                    isCodexApp ? "com.openai.codex" : "com.openai.chat",
-                    isCodexApp ? "com.openai.chat" : "com.openai.codex",
-                ].compactMap { $0 },
-                names: isCodexApp ? ["Codex", "ChatGPT"] : ["ChatGPT", "Codex"],
-                appPaths: isCodexApp ? ["/Applications/Codex.app", "/Applications/ChatGPT.app"] : ["/Applications/ChatGPT.app", "/Applications/Codex.app"],
-                bundleId: target.bundleId, appName: target.appName, gen: gen, onSuccess: .focusedPane, completion: completion
-            )
+            let url = session.source == .codex ? SessionLogic.buildCodexThreadDeepLink(threadId: session.sessionId) : nil
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.isLatest(gen) else { return }
+                if let url, NSWorkspace.shared.urlForApplication(toOpen: url) != nil,
+                   self.isLatest(gen), NSWorkspace.shared.open(url) {
+                    completion(.focusedPane)
+                    return
+                }
+                self.activateOrLaunch(
+                    pid: target.appPid,
+                    bundleIds: [
+                        target.bundleId,
+                        isCodexApp ? "com.openai.codex" : "com.openai.chat",
+                        isCodexApp ? "com.openai.chat" : "com.openai.codex",
+                    ].compactMap { $0 },
+                    names: isCodexApp ? ["Codex", "ChatGPT"] : ["ChatGPT", "Codex"],
+                    appPaths: isCodexApp ? ["/Applications/Codex.app", "/Applications/ChatGPT.app"] : ["/Applications/ChatGPT.app", "/Applications/Codex.app"],
+                    bundleId: target.bundleId, appName: target.appName, gen: gen, onSuccess: .focusedPane, completion: completion
+                )
+            }
             return
         }
         switch target.terminal {

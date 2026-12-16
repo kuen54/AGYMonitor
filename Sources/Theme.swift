@@ -28,12 +28,26 @@ enum StrataPattern: Equatable {
     case solid, dense, diagonalHatch, stipple, horizontalHatch, outline, muted
 }
 
+enum BoreholeLithology: Int, Equatable, Hashable, CaseIterable {
+    // Antigravity native classes (preserved)
+    case carbon, argon, neon, hydrogen, claude, flash, other
+    // Codex GPT external buckets (distinct architectural/mineral lithologies)
+    case gptAstra, gptSol, gptTerra, gptLuna, gptCodex
+    // Claude external buckets (distinct masonry/bedding lithologies)
+    case claudeFable, claudeOpus, claudeSonnet, claudeHaiku
+    // External fallback
+    case externalOther
+}
+
 /// Swiss Precision Telemetry palette supporting 7 studio presets across Light, Dark, and Notch modes.
 struct AGYTheme: Equatable {
+    static let bucketStyleRevision: Int = 4
+
     struct CacheKey: Hashable {
         let preset: TelemetryThemePreset
         let isDark: Bool
         let isNotch: Bool
+        let singleSourcePrimary: ExternalModelBucket?
     }
 
     private typealias Palette = (
@@ -47,7 +61,23 @@ struct AGYTheme: Equatable {
     let preset: TelemetryThemePreset
     let isDark: Bool
     let isNotch: Bool
-    var cacheKey: CacheKey { CacheKey(preset: preset, isDark: isDark, isNotch: isNotch) }
+    private var singleSourcePrimary: ExternalModelBucket? = nil
+
+    var cacheKey: CacheKey {
+        CacheKey(preset: preset, isDark: isDark, isNotch: isNotch, singleSourcePrimary: singleSourcePrimary)
+    }
+
+    /// Scope the entire chart tree (including cached artwork and hover layers)
+    /// to the selected filter. A one-source row in ALL must keep its normal ink.
+    func forUsageFilter(_ filter: UsageSourceFilter, hasFable: Bool) -> Self {
+        var copy = self
+        switch filter {
+        case .all, .antigravity: copy.singleSourcePrimary = nil
+        case .codex: copy.singleSourcePrimary = .gptAstra
+        case .claudeCode: copy.singleSourcePrimary = hasFable ? .claudeFable : .claudeOpus
+        }
+        return copy
+    }
 
     let canvas, surface, surfaceRaised: Color
     let hairline, hairlineStrong, reticle: Color
@@ -127,7 +157,9 @@ struct AGYTheme: Equatable {
         self.isMultiColorSpectrum = google
         self.accentTertiary = google ? Color(rgb: dark ? 0xFBBC04 : 0xEB9E00) : self.accentSecondary
         self.accentQuaternary = google ? Color(rgb: dark ? 0x34A853 : 0x188038) : self.accent
-        self.signalAmber = google ? self.accentTertiary : Color(rgb: dark ? 0xF5A623 : 0xDA8505)
+        // Dark Amber already uses the standard warning amber as its working ink.
+        let warningAmber: UInt32 = preset == .amber ? 0xFFCE69 : 0xF5A623
+        self.signalAmber = google ? self.accentTertiary : Color(rgb: dark ? warningAmber : 0xDA8505)
         self.signalRed = Color(rgb: google ? (dark ? 0xEA4335 : 0xD93025) : (dark ? 0xFF4D4F : 0xDE3739))
         self.signalGreen = google ? self.accentQuaternary : Color(rgb: dark ? 0x2FD47A : 0x16A357)
     }
@@ -140,6 +172,27 @@ struct AGYTheme: Equatable {
     func elevationColor(normalized: Double) -> Color {
         guard isMultiColorSpectrum else { return normalized < 0.55 ? accentSecondary : accent }
         return normalized < 0.28 ? accentQuaternary : (normalized < 0.54 ? accentTertiary : (normalized < 0.78 ? accentSecondary : accent))
+    }
+
+    private var graphiteInk: Color { inkPrimary.opacity(isDark ? 0.74 : 0.68) }
+
+    /// Split strip, source badges and primary model swatches share an ink.
+    func sourceAccent(for source: AgentSource) -> Color {
+        if singleSourcePrimary != nil { return accent }
+        switch source {
+        case .antigravity: return accent
+        case .codex: return accentSecondary
+        case .claudeCode: return isMultiColorSpectrum ? accentQuaternary : graphiteInk
+        }
+    }
+
+    /// Google reserves red, yellow and green for replay status signals.
+    func replayHarnessAccent(for source: AgentSource) -> Color {
+        switch source {
+        case .antigravity: return accent
+        case .codex: return isMultiColorSpectrum ? Color(rgb: isDark ? 0x8AB4F8 : 0x174EA6) : accentSecondary
+        case .claudeCode: return graphiteInk
+        }
     }
 
     func tokenChannelColor(_ channel: TokenChannel) -> Color {
@@ -178,8 +231,8 @@ struct AGYTheme: Equatable {
     }
 
     func modelColor(_ id: String?, focused: Bool = false, anyFocused: Bool = false) -> Color {
-        let mc = id.flatMap { $0.isEmpty ? nil : (ModelClass(rawValue: $0.lowercased()) ?? ModelClass.classify($0)) } ?? .other
-        return modelColor(mc, focused: focused, anyFocused: anyFocused)
+        guard let raw = id, !raw.isEmpty else { return modelColor(.other, focused: focused, anyFocused: anyFocused) }
+        return bucketColor(id: raw, sources: [], focused: focused, anyFocused: anyFocused)
     }
 
     func modelPattern(_ mc: ModelClass) -> StrataPattern {
@@ -192,6 +245,148 @@ struct AGYTheme: Equatable {
         case .flash:    return .muted
         case .claude:   return .horizontalHatch
         case .other:    return .outline
+        }
+    }
+
+    // MARK: - Bucket-Aware Multi-Harness Model Styling (Unified Across Classic & Instrument)
+
+    private enum ResolvedBucket {
+        case agy(ModelClass)
+        case external(ExternalModelBucket)
+    }
+
+    private static func resolveBucket(id: String, sources: Set<AgentSource>) -> ResolvedBucket {
+        let lower = id.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !lower.isEmpty else { return .agy(.other) }
+        if let ext = ExternalModelBucket(rawValue: lower) { return .external(ext) }
+        if let mc = ModelClass(rawValue: lower) { return .agy(mc) }
+        if lower.hasPrefix(ModelFocusTarget.aggregatedTailPrefix) { return .agy(.other) }
+        if lower.contains("gpt") || lower.contains("codex") || lower.contains("astra")
+            || lower.contains("-sol") || lower.hasSuffix("sol")
+            || lower.contains("-terra") || lower.contains("-luna")
+            || lower.hasPrefix("o1") || lower.hasPrefix("o3") || lower.hasPrefix("o4") {
+            return .external(ExternalModelBucket.classify(lower, source: .codex))
+        }
+        if lower.contains("fable") || sources == [.claudeCode] {
+            return .external(ExternalModelBucket.classify(lower, source: .claudeCode))
+        }
+        if sources == [.codex] {
+            return .external(ExternalModelBucket.classify(lower, source: .codex))
+        }
+        return .agy(ModelClass.classify(lower))
+    }
+
+    /// Color, pattern and lithology jointly identify a bucket within the preset.
+    func bucketColor(
+        id: String,
+        sources: Set<AgentSource> = [],
+        focused: Bool = false,
+        anyFocused: Bool = false,
+        singleSourceMode: Bool = false
+    ) -> Color {
+        if anyFocused && !focused { return inkMuted.opacity(isDark ? 0.32 : 0.25) }
+        switch Self.resolveBucket(id: id, sources: sources) {
+        case .agy(let mc):
+            if anyFocused && focused {
+                return isMultiColorSpectrum ? modelColor(mc) : accent
+            }
+            return modelColor(mc)
+        case .external(let ext):
+            let base = externalBucketColor(ext, sources: sources, singleSourceMode: singleSourceMode)
+            if anyFocused && focused {
+                return ext == .externalOther ? accent : base
+            }
+            return base
+        }
+    }
+
+    /// Distinct hatch / stipple / outline pattern for every bucket, preserving Monolith's monochrome ink-and-texture language
+    /// and giving external Codex/Claude buckets immediately recognizable non-solid textures across themes.
+    func bucketPattern(id: String, sources: Set<AgentSource> = []) -> StrataPattern {
+        switch Self.resolveBucket(id: id, sources: sources) {
+        case .agy(let mc):
+            return modelPattern(mc)
+        case .external(let ext):
+            switch ext {
+            case .gptAstra:      return .diagonalHatch
+            case .gptSol:        return .stipple
+            case .gptTerra:      return preset.usesMonochromeStrata ? .horizontalHatch : .diagonalHatch
+            case .gptLuna:       return .outline
+            case .gptCodex:      return .dense
+            case .claudeFable:   return preset.usesMonochromeStrata ? .stipple : .horizontalHatch
+            case .claudeOpus:    return .horizontalHatch
+            case .claudeSonnet:  return preset.usesMonochromeStrata ? .diagonalHatch : .stipple
+            case .claudeHaiku:   return .muted
+            case .externalOther: return .stipple
+            }
+        }
+    }
+
+    /// Distinct geological core lithology texture for Borehole strata so Codex GPT & Claude external models never collide
+    /// with AGY Gemini Carbon/Argon/Neon/Hydrogen/Flash/Claude textures.
+    func bucketLithology(id: String, sources: Set<AgentSource> = []) -> BoreholeLithology {
+        switch Self.resolveBucket(id: id, sources: sources) {
+        case .agy(let mc):
+            switch mc {
+            case .carbon:   return .carbon
+            case .argon:    return .argon
+            case .neon:     return .neon
+            case .hydrogen: return .hydrogen
+            case .claude:   return .claude
+            case .flash:    return .flash
+            case .other:    return .other
+            }
+        case .external(let ext):
+            switch ext {
+            case .gptAstra:      return .gptAstra
+            case .gptSol:        return .gptSol
+            case .gptTerra:      return .gptTerra
+            case .gptLuna:       return .gptLuna
+            case .gptCodex:      return .gptCodex
+            case .claudeFable:   return .claudeFable
+            case .claudeOpus:    return .claudeOpus
+            case .claudeSonnet:  return .claudeSonnet
+            case .claudeHaiku:   return .claudeHaiku
+            case .externalOther: return .externalOther
+            }
+        }
+    }
+
+    /// Deterministic integer bitmask for source sets (used in Equatable / TelemetryArtKey cache keys).
+    static func sourceMask(_ sources: Set<AgentSource>) -> Int {
+        sources.reduce(0) { $0 | $1.maskBit }
+    }
+
+    private func externalBucketColor(
+        _ bucket: ExternalModelBucket, sources: Set<AgentSource>, singleSourceMode: Bool
+    ) -> Color {
+        if singleSourceMode || singleSourcePrimary != nil {
+            switch bucket {
+            case .gptAstra: return accent
+            case .claudeFable: return singleSourcePrimary == .claudeOpus ? accentSecondary : accent
+            case .claudeOpus: return singleSourcePrimary == .claudeOpus ? accent : accentSecondary
+            case .gptSol: return accentSecondary
+            case .gptTerra, .claudeSonnet: return isMultiColorSpectrum ? accentTertiary : accent.opacity(0.72)
+            case .gptLuna, .claudeHaiku: return isMultiColorSpectrum ? accentQuaternary : accentSecondary.opacity(0.68)
+            case .gptCodex: return inkPrimary.opacity(0.72)
+            case .externalOther: return inkMuted
+            }
+        }
+
+        switch bucket {
+        case .gptAstra: return sourceAccent(for: .codex)
+        case .gptSol: return isMultiColorSpectrum ? accentTertiary : accentSecondary.opacity(0.84)
+        case .gptTerra: return accentSecondary.opacity(0.70)
+        case .gptLuna: return isMultiColorSpectrum ? accentTertiary.opacity(0.72) : accentSecondary.opacity(0.56)
+        case .gptCodex: return isMultiColorSpectrum ? modelColor(.hydrogen) : accentSecondary.opacity(0.44)
+        case .claudeFable: return sourceAccent(for: .claudeCode)
+        case .claudeOpus: return isMultiColorSpectrum ? accentQuaternary.opacity(0.76) : inkPrimary.opacity(isDark ? 0.56 : 0.52)
+        case .claudeSonnet: return inkSecondary
+        case .claudeHaiku: return inkSecondary.opacity(isDark ? 0.76 : 0.68)
+        case .externalOther:
+            if sources == [.codex] { return accentSecondary.opacity(0.50) }
+            if sources == [.claudeCode] { return inkPrimary.opacity(0.46) }
+            return inkMuted
         }
     }
 

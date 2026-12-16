@@ -256,6 +256,9 @@ struct OptionsMenu: NSViewRepresentable {
                 statusItem.toolTip = errMsg
             }
             menu.addItem(statusItem)
+            let aggregation = makeItem(loc("cloudSyncAggregation"), enabled: false)
+            aggregation.toolTip = loc("cloudSyncSourceScope")
+            menu.addItem(aggregation)
             if let migration = store.pendingHardwareMigration {
                 menu.addItem(makeItem(loc("cloudSyncResolveMigration")) { [self] in
                     CloudSyncAlertPresenter.presentHardwareMigration(

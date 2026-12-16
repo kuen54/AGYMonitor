@@ -18,13 +18,13 @@ enum SignalPlotKind: Hashable {
 
 private enum SignalRidgeCache {
     struct Key: Hashable {
-        let scaled: [Int]
+        let bits: [UInt64]
         let layerCount: Int
         let samplesPerDay: Int
     }
     private static let lru = ThreadSafeLRU<Key, TopographicRidgeResult>(maxEntries: 32)
-    static func ridge(values: [Double], scaleFactor: Double, layerCount: Int, samplesPerDay: Int) -> TopographicRidgeResult {
-        lru.getOrBuild(Key(scaled: values.map { safeRoundedInt($0 * scaleFactor) }, layerCount: layerCount, samplesPerDay: samplesPerDay)) {
+    static func ridge(values: [Double], layerCount: Int, samplesPerDay: Int) -> TopographicRidgeResult {
+        lru.getOrBuild(Key(bits: InstrumentMath.canonicalPositiveDoubleBitsSeries(values), layerCount: layerCount, samplesPerDay: samplesPerDay)) {
             InstrumentMath.buildTopographicRidges(dailyValues: values, layerCount: layerCount, samplesPerDay: samplesPerDay)
         }
     }
@@ -160,6 +160,8 @@ private struct SignalOverlayInputs {
     let baseCacheHit: [Int?]
     let dayCacheCliffs: [Int]
     let dayLookup: [Int: DailyUsage]
+    let modelSourcesById: [String: Set<AgentSource>]
+    let dailyModelSources: [String: [String: Set<AgentSource>]]
     let dataDigest: UInt64
     let maxValue: Double
     let ridge: TopographicRidgeResult
@@ -168,12 +170,33 @@ private struct SignalOverlayInputs {
     let cursorToken: String
     let staticFocusedModelId: String?
     let usesObservable: Bool
+
+    func focusSources(for target: ModelFocusTarget) -> Set<AgentSource> {
+        var out: Set<AgentSource> = []
+        if !dailyModelSources.isEmpty {
+            for u in dayLookup.values {
+                guard let dayMap = dailyModelSources[u.dateString] else { continue }
+                for m in u.models where ModelFocusMatcher.matches(m, target: target) {
+                    if let s = dayMap[m.id.lowercased()] { out.formUnion(s) }
+                }
+            }
+        }
+        if out.isEmpty {
+            out = modelSourcesById[target.rowId.lowercased()] ?? []
+            if out.isEmpty {
+                for id in target.memberIds {
+                    if let s = modelSourcesById[id] { out.formUnion(s) }
+                }
+            }
+        }
+        return out
+    }
 }
 
 private struct SignalPlotFocusedSnapshot {
-    let modelId: String
+    let target: ModelFocusTarget
     let focusedCode: String
-    let focusedKey: [Int]
+    let focusedKeyBits: [UInt64]
     let focusedRidge: TopographicRidgeResult
     let activeValues: [Double]
     let dayTopCode: [String?]
@@ -185,52 +208,34 @@ private final class SignalPlotFocusCache {
     private var lastDigest: UInt64 = 0
     private var entries: [String: SignalPlotFocusedSnapshot] = [:]
 
-    func snapshot(for fid: String, inputs: SignalOverlayInputs) -> SignalPlotFocusedSnapshot {
+    func snapshot(for target: ModelFocusTarget, inputs: SignalOverlayInputs) -> SignalPlotFocusedSnapshot {
         if lastDigest != inputs.dataDigest {
             lastDigest = inputs.dataDigest
             entries.removeAll(keepingCapacity: true)
         }
-        if let hit = entries[fid] { return hit }
+        let cacheKey = target.cacheKeyString
+        if let hit = entries[cacheKey] { return hit }
 
-        let kind = inputs.kind, daysInMonth = inputs.daysInMonth
-        let scale: Double = kind.isCost ? 1000.0 : 1.0
-        var focusedVals = [Double](repeating: 0, count: daysInMonth)
-        var topCodes: [String?] = kind.isCost ? inputs.baseTopCode : [String?](repeating: nil, count: daysInMonth)
-        var hits: [Int?] = kind.isCost ? inputs.baseCacheHit : [Int?](repeating: nil, count: daysInMonth)
-        let fidLower = fid.lowercased()
-        let targetClass = ExternalModelBucket(rawValue: fidLower)?.fallbackModelClass ?? ModelClass.parse(fidLower)
-
-        for day in 1...daysInMonth {
-            let idx = day - 1
-            guard let u = inputs.dayLookup[day] else { continue }
-            if kind.isCost {
-                if let exact = u.models.first(where: { $0.id == fid || $0.id.lowercased() == fidLower }) {
-                    focusedVals[idx] = exact.cost
-                } else if let cls = targetClass {
-                    focusedVals[idx] = u.models.filter { $0.modelClass == cls }.reduce(0) { $0 + $1.cost }
-                }
-            } else if let m = u.models.first(where: { $0.id == fid }) {
-                focusedVals[idx] = Double(m.totalTokens)
-                hits[idx] = UsageTelemetryLogic.cacheHitPercent(input: m.inputTokens, cacheRead: m.cacheRead).map { Int($0.rounded()) }
-                topCodes[idx] = m.shortCode
-            }
-        }
-
-        let focusedCode = ExternalModelBucket(rawValue: fidLower)?.shortCode
-            ?? (ModelClass(rawValue: fidLower) ?? ModelClass.classify(fid)).shortCode
-        let focusedKey = focusedVals.map { safeRoundedInt($0 * scale) }
-        let focusedRidge = SignalRidgeCache.ridge(values: focusedVals, scaleFactor: scale, layerCount: 4, samplesPerDay: 6)
+        let kind = inputs.kind
+        let series = ModelFocusMatcher.focusedDailySeries(
+            target: target,
+            daysInMonth: inputs.daysInMonth,
+            dayLookup: inputs.dayLookup,
+            isCost: kind.isCost
+        )
+        let focusedKeyBits = InstrumentMath.canonicalPositiveDoubleBitsSeries(series.values)
+        let focusedRidge = SignalRidgeCache.ridge(values: series.values, layerCount: 4, samplesPerDay: 6)
         let built = SignalPlotFocusedSnapshot(
-            modelId: fid,
-            focusedCode: focusedCode,
-            focusedKey: focusedKey,
+            target: target,
+            focusedCode: target.shortCode,
+            focusedKeyBits: focusedKeyBits,
             focusedRidge: focusedRidge,
-            activeValues: kind.isCost ? inputs.totalVals : focusedVals,
-            dayTopCode: topCodes,
-            dayCacheHit: hits
+            activeValues: series.values,
+            dayTopCode: series.dayTopCode,
+            dayCacheHit: series.dayCacheHit
         )
         if entries.count >= 12 { entries.removeAll(keepingCapacity: true) }
-        entries[fid] = built
+        entries[cacheKey] = built
         return built
     }
 }
@@ -254,6 +259,9 @@ struct TopographicSignalPlot: View, Equatable {
     var focusedModelId: String? = nil
     var selectedDay: Int? = nil
     var plotHeightOverride: CGFloat? = nil
+    var sourceScopeKey: String = ""
+    var modelSourcesById: [String: Set<AgentSource>] = [:]
+    var dailyModelSources: [String: [String: Set<AgentSource>]] = [:]
     var onSelectDay: ((Int, DailyUsage?) -> Void)? = nil
     var focusObservable: ModelFocusObservable? = nil
 
@@ -268,12 +276,14 @@ struct TopographicSignalPlot: View, Equatable {
     private let avgText: String
     private let maxText: String
     private let daysInMonth: Int
-    private let dailyKey: [Int]
+    private let dailyKeyBits: [UInt64]
     private let totalVals: [Double]
     private let baseTopCode: [String?]
     private let baseCacheHit: [Int?]
     private let dayCacheCliffs: [Int]
     private let dayLookup: [Int: DailyUsage]
+    private let normalizedModelSources: [String: Set<AgentSource>]
+    private let normalizedDailyModelSources: [String: [String: Set<AgentSource>]]
     private let maxValue: Double, avgValue: Double, ridge: TopographicRidgeResult
     private let labelDays: [Int], todayDay: Int?
     private let dataDigest: UInt64
@@ -286,6 +296,9 @@ struct TopographicSignalPlot: View, Equatable {
         focusedModelId: String? = nil,
         selectedDay: Int? = nil,
         plotHeightOverride: CGFloat? = nil,
+        sourceScopeKey: String = "",
+        modelSourcesById: [String: Set<AgentSource>] = [:],
+        dailyModelSources: [String: [String: Set<AgentSource>]] = [:],
         onSelectDay: ((Int, DailyUsage?) -> Void)? = nil,
         focusObservable: ModelFocusObservable? = nil
     ) {
@@ -296,25 +309,46 @@ struct TopographicSignalPlot: View, Equatable {
         self.focusedModelId = focusedModelId
         self.selectedDay = selectedDay
         self.plotHeightOverride = plotHeightOverride
+        self.sourceScopeKey = sourceScopeKey
+        self.modelSourcesById = modelSourcesById
+        self.dailyModelSources = dailyModelSources
         self.onSelectDay = onSelectDay
         self.focusObservable = focusObservable
-        self.inspectionScope = "\(year)-\(month)-\(kind.isCost ? 0 : 1)"
+        self.inspectionScope = "\(year)-\(month)-\(kind.isCost ? 0 : 1)-\(sourceScopeKey)"
         self.cursorToken = kind.isCost ? "signalPlot-cost" : "signalPlot-tokens"
         self.titleSuffix = String(format: "%04d.%02d", year, month)
 
+        var normSources: [String: Set<AgentSource>] = [:]
+        normSources.reserveCapacity(modelSourcesById.count)
+        for (k, v) in modelSourcesById { normSources[k.lowercased(), default: []].formUnion(v) }
+        self.normalizedModelSources = normSources
+
+        var normDaily: [String: [String: Set<AgentSource>]] = [:]
+        normDaily.reserveCapacity(dailyModelSources.count)
+        for (dayKey, dayMap) in dailyModelSources {
+            var inner: [String: Set<AgentSource>] = [:]
+            inner.reserveCapacity(dayMap.count)
+            for (mid, srcs) in dayMap { inner[mid.lowercased(), default: []].formUnion(srcs) }
+            normDaily[dayKey] = inner
+        }
+        self.normalizedDailyModelSources = normDaily
+
         let totalDays = AppDate.daysInMonth(year: year, month: month) ?? 30
         self.daysInMonth = totalDays
-        let lookup = Dictionary(data.map { ($0.day, $0) }, uniquingKeysWith: { _, l in l }), scale: Double = kind.isCost ? 1000.0 : 1.0
+        let lookup = Dictionary(data.map { ($0.day, $0) }, uniquingKeysWith: { _, l in l })
         self.dayLookup = lookup
         var vals = [Double](repeating: 0, count: totalDays)
         var topCodes = [String?](repeating: nil, count: totalDays), hits = [Int?](repeating: nil, count: totalDays)
         var cliffs = [Int](repeating: 0, count: totalDays)
 
+        // Collision-free digest using canonical finite Double.bitPattern + per-day source masks (P1-06 / P1-07).
         var digest: UInt64 = 14695981039346656037
+        fnvMix(&digest, AGYTheme.bucketStyleRevision)
         fnvMix(&digest, kind.isCost ? 1 : 0)
         fnvMix(&digest, year)
         fnvMix(&digest, month)
         fnvMix(&digest, totalDays)
+        fnvMix(&digest, sourceScopeKey)
 
         for day in 1...totalDays {
             let idx = day - 1
@@ -323,12 +357,19 @@ struct TopographicSignalPlot: View, Equatable {
             let dayTotal = kind.isCost ? u.cost : Double(u.totalTokens)
             vals[idx] = dayTotal
             cliffs[idx] = max(0, u.cacheCliffs)
-            fnvMix(&digest, safeRoundedInt(dayTotal * scale, min: 0))
+            fnvMix(&digest, InstrumentMath.canonicalPositiveDoubleBits(dayTotal))
             fnvMix(&digest, u.models.count)
+            let daySourceMap = normDaily[u.dateString]
             for m in u.models {
+                let lower = m.id.lowercased()
+                let mSources: Set<AgentSource> = {
+                    if let s = daySourceMap?[lower], !s.isEmpty { return s }
+                    return normSources[lower] ?? []
+                }()
                 fnvMix(&digest, m.id)
+                fnvMix(&digest, AGYTheme.sourceMask(mSources))
                 if kind.isCost {
-                    fnvMix(&digest, safeRoundedInt(m.cost * scale, min: 0))
+                    fnvMix(&digest, InstrumentMath.canonicalPositiveDoubleBits(m.cost))
                 } else {
                     fnvMix(&digest, m.totalTokens)
                     fnvMix(&digest, m.inputTokens)
@@ -345,9 +386,22 @@ struct TopographicSignalPlot: View, Equatable {
                 topCodes[idx] = u.models.max(by: { $0.totalTokens < $1.totalTokens })?.shortCode
             }
         }
+        for key in normSources.keys.sorted() {
+            fnvMix(&digest, key)
+            fnvMix(&digest, AGYTheme.sourceMask(normSources[key] ?? []))
+        }
+        for dayKey in normDaily.keys.sorted() {
+            fnvMix(&digest, dayKey)
+            if let dayMap = normDaily[dayKey] {
+                for mid in dayMap.keys.sorted() {
+                    fnvMix(&digest, mid)
+                    fnvMix(&digest, AGYTheme.sourceMask(dayMap[mid] ?? []))
+                }
+            }
+        }
         self.dataDigest = digest
         self.totalVals = vals
-        self.dailyKey = vals.map { safeRoundedInt($0 * scale) }
+        self.dailyKeyBits = InstrumentMath.canonicalPositiveDoubleBitsSeries(vals)
         self.baseTopCode = topCodes
         self.baseCacheHit = hits
         self.dayCacheCliffs = cliffs
@@ -357,7 +411,7 @@ struct TopographicSignalPlot: View, Equatable {
         self.avgValue = computedAvg
         self.avgText = kind.isCost ? formatCost(computedAvg) : formatTokensShort(safeRoundedInt(computedAvg, min: 0)).uppercased()
         self.maxText = kind.isCost ? formatCost(computedMax) : formatTokensShort(safeRoundedInt(computedMax, min: 0)).uppercased()
-        self.ridge = SignalRidgeCache.ridge(values: vals, scaleFactor: scale, layerCount: kind.layerCount, samplesPerDay: kind.samplesPerDay)
+        self.ridge = SignalRidgeCache.ridge(values: vals, layerCount: kind.layerCount, samplesPerDay: kind.samplesPerDay)
         var labels: Set<Int> = [1, totalDays]
         if totalDays >= 8 { for d in stride(from: 5, through: totalDays - 3, by: 5) { labels.insert(d) } }
         self.labelDays = labels.sorted()
@@ -372,6 +426,9 @@ struct TopographicSignalPlot: View, Equatable {
             && lhs.todayDay == rhs.todayDay
             && lhs.selectedDay == rhs.selectedDay
             && lhs.plotHeightOverride == rhs.plotHeightOverride
+            && lhs.sourceScopeKey == rhs.sourceScopeKey
+            && lhs.normalizedModelSources == rhs.normalizedModelSources
+            && lhs.normalizedDailyModelSources == rhs.normalizedDailyModelSources
             && lhs.focusObservable === rhs.focusObservable
             && (lhs.focusObservable != nil || lhs.focusedModelId == rhs.focusedModelId)
             && (lhs.onSelectDay != nil) == (rhs.onSelectDay != nil)
@@ -389,6 +446,8 @@ struct TopographicSignalPlot: View, Equatable {
             baseCacheHit: baseCacheHit,
             dayCacheCliffs: dayCacheCliffs,
             dayLookup: dayLookup,
+            modelSourcesById: normalizedModelSources,
+            dailyModelSources: normalizedDailyModelSources,
             dataDigest: dataDigest,
             maxValue: maxValue,
             ridge: ridge,
@@ -422,7 +481,7 @@ struct TopographicSignalPlot: View, Equatable {
                     SignalPlotFocusedLayer(
                         staticArtwork: SignalPlotStaticArtwork(
                             kind: kind,
-                            dailyKey: dailyKey,
+                            dailyKeyBits: dailyKeyBits,
                             avgValue: avgValue,
                             ridge: ridge,
                             width: geo.size.width,
@@ -818,11 +877,22 @@ struct TopographicSignalPlot: View, Equatable {
         kind: SignalPlotKind,
         baseMaxValue: Double,
         fRidge: TopographicRidgeResult,
+        focusColor: Color,
         theme: AGYTheme
     ) {
         let topPad = kind.topPad, baseY = size.height - 1, usableH = max(20, baseY - topPad), isDark = theme.isDark
-        guard baseMaxValue > 0, (kind.isCost ? fRidge.maxValue > 0 : true), let fOuter = fRidge.layers.first, fOuter.points.count >= 2 else { return }
-        let accentCG = resolveCGColor(theme.accent, isDark: isDark)
+        guard baseMaxValue > 0 else { return }
+        let accentCG = resolveCGColor(focusColor, isDark: isDark)
+        guard fRidge.maxValue > 0, let fOuter = fRidge.layers.first, fOuter.points.count >= 2 else {
+            // Explicit zero-elevation baseline in accent so all-zero focused Cost/Tokens series
+            // render cleanly at y = 0 rather than vanishing ambiguously.
+            ctx.setStrokeColor(cgColorWithAlphaScale(accentCG, isDark ? 0.72 : 0.65))
+            ctx.setLineWidth(1.1)
+            ctx.move(to: CGPoint(x: 0, y: baseY))
+            ctx.addLine(to: CGPoint(x: size.width, y: baseY))
+            ctx.strokePath()
+            return
+        }
         let scale = min(1.0, fRidge.maxValue / baseMaxValue)
         func toPt(_ p: Point2D) -> CGPoint { CGPoint(x: CGFloat(p.x) * size.width, y: baseY - CGFloat(p.y * scale) * usableH) }
         let mapped = fOuter.points.map(toPt)
@@ -901,7 +971,7 @@ struct TopographicSignalPlot: View, Equatable {
 
 private struct SignalPlotStaticArtwork: View, Equatable {
     let kind: SignalPlotKind
-    let dailyKey: [Int]
+    let dailyKeyBits: [UInt64]
     let avgValue: Double
     let ridge: TopographicRidgeResult
     let width: CGFloat
@@ -911,15 +981,24 @@ private struct SignalPlotStaticArtwork: View, Equatable {
 
     static func == (lhs: SignalPlotStaticArtwork, rhs: SignalPlotStaticArtwork) -> Bool {
         lhs.kind == rhs.kind
-            && lhs.dailyKey == rhs.dailyKey
-            && lhs.avgValue == rhs.avgValue
+            && lhs.dailyKeyBits == rhs.dailyKeyBits
+            && InstrumentMath.canonicalPositiveDoubleBits(lhs.avgValue) == InstrumentMath.canonicalPositiveDoubleBits(rhs.avgValue)
             && lhs.width == rhs.width
             && lhs.height == rhs.height
     }
 
     var body: some View {
-        let scale: Double = kind.isCost ? 1000.0 : 1.0
-        let artKey = TelemetryArtKey("signalPlot", ints: [kind.isCost ? 0 : 1, safeRoundedInt(avgValue * scale, min: 0)] + dailyKey, theme: theme.cacheKey)
+        let keyInts: [Int] = {
+            var out: [Int] = [kind.isCost ? 0 : 1]
+            out.reserveCapacity(3 + dailyKeyBits.count * 2)
+            InstrumentMath.appendCanonicalDoubleBits(avgValue, into: &out)
+            for bits in dailyKeyBits {
+                out.append(Int(truncatingIfNeeded: bits & 0xFFFF_FFFF))
+                out.append(Int(truncatingIfNeeded: (bits >> 32) & 0xFFFF_FFFF))
+            }
+            return out
+        }()
+        let artKey = TelemetryArtKey("signalPlot", ints: keyInts, theme: theme.cacheKey)
         let currentTheme = theme
         CachedCGTelemetryArtwork(key: artKey, width: width, height: height) { ctx, size in
             TopographicSignalPlot.drawStaticPlot(in: ctx, size: size, kind: kind, ridge: ridge, avgValue: avgValue, theme: currentTheme)
@@ -939,24 +1018,39 @@ private struct SignalPlotFocusedLayer: View {
     @Environment(\.telemetryStaticRender) private var isStaticRender
 
     var body: some View {
-        let effectiveFocusedId: String? = inputs.usesObservable
-            ? (isStaticRender ? inputs.staticFocusedModelId : focusObservable.focusedModelId)
-            : inputs.staticFocusedModelId
-        let focusedSnapshot = effectiveFocusedId.map { focusCache.snapshot(for: $0, inputs: inputs) }
-        let scale: Double = inputs.kind.isCost ? 1000.0 : 1.0
+        let effectiveFocusedTarget: ModelFocusTarget? = inputs.usesObservable
+            ? (isStaticRender ? inputs.staticFocusedModelId.map(ModelFocusTarget.single) : focusObservable.focusedTarget)
+            : inputs.staticFocusedModelId.map(ModelFocusTarget.single)
+        let focusedSnapshot = effectiveFocusedTarget.map { focusCache.snapshot(for: $0, inputs: inputs) }
         let currentTheme = theme
 
         ZStack {
             staticArtwork
                 .equatable()
-                .opacity(effectiveFocusedId != nil ? 0.24 : 1.0)
+                .opacity(effectiveFocusedTarget != nil ? 0.24 : 1.0)
                 .allowsHitTesting(false)
 
             if let snap = focusedSnapshot {
+                let focusedSources = inputs.focusSources(for: snap.target)
+                let focusColor = currentTheme.bucketColor(id: snap.target.rowId, sources: focusedSources, focused: true, anyFocused: true)
+                let focusInts: [Int] = {
+                    var out: [Int] = [
+                        AGYTheme.bucketStyleRevision,
+                        AGYTheme.sourceMask(focusedSources),
+                        inputs.kind.isCost ? 0 : 1,
+                    ]
+                    out.reserveCapacity(5 + snap.focusedKeyBits.count * 2)
+                    InstrumentMath.appendCanonicalDoubleBits(inputs.ridge.maxValue, into: &out)
+                    for bits in snap.focusedKeyBits {
+                        out.append(Int(truncatingIfNeeded: bits & 0xFFFF_FFFF))
+                        out.append(Int(truncatingIfNeeded: (bits >> 32) & 0xFFFF_FFFF))
+                    }
+                    return out
+                }()
                 let focusArtKey = TelemetryArtKey(
                     "signalPlotFocus",
-                    ints: [inputs.kind.isCost ? 0 : 1, safeRoundedInt(inputs.ridge.maxValue * scale, min: 0)] + snap.focusedKey,
-                    strings: [snap.modelId],
+                    ints: focusInts,
+                    strings: [snap.target.cacheKeyString],
                     theme: currentTheme.cacheKey
                 )
                 CachedCGTelemetryArtwork(key: focusArtKey, width: width, height: height) { ctx, size in
@@ -966,6 +1060,7 @@ private struct SignalPlotFocusedLayer: View {
                         kind: inputs.kind,
                         baseMaxValue: inputs.ridge.maxValue,
                         fRidge: snap.focusedRidge,
+                        focusColor: focusColor,
                         theme: currentTheme
                     )
                 }
@@ -989,10 +1084,13 @@ private struct SignalHoverHeaderText {
 }
 
 /// Shared hover/pinned header readout text (identical formatting to the legacy SwiftUI header).
+/// Day-aggregate `cacheCliffs` cannot be attributed to an individual focused model/bucket, so
+/// `CLIFF` is suppressed whenever `isFocused == true`.
 private func signalHeaderText(
     kind: SignalPlotKind,
     day: Int,
     pinned: Bool,
+    isFocused: Bool,
     activeValues: [Double],
     dayTopCode: [String?],
     dayCacheHit: [Int?],
@@ -1004,10 +1102,10 @@ private func signalHeaderText(
     let hit: Int? = (idx >= 0 && idx < dayCacheHit.count) ? dayCacheHit[idx] : nil
     let top: String? = (idx >= 0 && idx < dayTopCode.count) ? dayTopCode[idx] : nil
     let suffix = (!kind.isCost ? hit.map { " · HIT \($0)%" } : nil) ?? top.map { " · \($0)" } ?? ""
-    let cliffs = (idx >= 0 && idx < dayCacheCliffs.count) ? dayCacheCliffs[idx] : 0
+    let cliffs = (!kind.isCost && !isFocused && idx >= 0 && idx < dayCacheCliffs.count) ? dayCacheCliffs[idx] : 0
     return SignalHoverHeaderText(
         main: String(format: "%@D%02d · %@%@", pinned ? "◆ " : "", day, formatted, suffix),
-        cliff: (!kind.isCost && cliffs > 0) ? "· CLIFF \(cliffs)" : nil
+        cliff: cliffs > 0 ? "· CLIFF \(cliffs)" : nil
     )
 }
 
@@ -1056,17 +1154,22 @@ private struct SignalPlotHeaderTrailing: View {
     @Environment(\.telemetryStaticRender) private var isStaticRender
 
     var body: some View {
-        let effectiveFocusedId: String? = inputs.usesObservable
-            ? (isStaticRender ? inputs.staticFocusedModelId : focusObservable.focusedModelId)
-            : inputs.staticFocusedModelId
-        let focusedSnap = effectiveFocusedId.map { focusCache.snapshot(for: $0, inputs: inputs) }
+        let effectiveFocusedTarget: ModelFocusTarget? = inputs.usesObservable
+            ? (isStaticRender ? inputs.staticFocusedModelId.map(ModelFocusTarget.single) : focusObservable.focusedTarget)
+            : inputs.staticFocusedModelId.map(ModelFocusTarget.single)
+        let focusedSnap = effectiveFocusedTarget.map { focusCache.snapshot(for: $0, inputs: inputs) }
+        let isFocused = (focusedSnap != nil)
         let activeValues = focusedSnap?.activeValues ?? inputs.totalVals
         let dayTopCode = focusedSnap?.dayTopCode ?? inputs.baseTopCode
         let dayCacheHit = focusedSnap?.dayCacheHit ?? inputs.baseCacheHit
+        let focusAccent: Color = focusedSnap.map {
+            theme.bucketColor(id: $0.target.rowId, sources: inputs.focusSources(for: $0.target), focused: true, anyFocused: true)
+        } ?? theme.accent
         let resting: SignalHeaderResting = {
             if let day = inputs.selectedDay, day >= 1, day <= inputs.daysInMonth {
-                let t = signalHeaderText(kind: inputs.kind, day: day, pinned: true, activeValues: activeValues, dayTopCode: dayTopCode, dayCacheHit: dayCacheHit, dayCacheCliffs: inputs.dayCacheCliffs)
-                return .pinned(text: t.main, cliffs: inputs.kind.isCost ? 0 : inputs.dayCacheCliffs[day - 1])
+                let t = signalHeaderText(kind: inputs.kind, day: day, pinned: true, isFocused: isFocused, activeValues: activeValues, dayTopCode: dayTopCode, dayCacheHit: dayCacheHit, dayCacheCliffs: inputs.dayCacheCliffs)
+                let cliffs = (!inputs.kind.isCost && !isFocused) ? inputs.dayCacheCliffs[day - 1] : 0
+                return .pinned(text: t.main, cliffs: cliffs)
             } else if let code = focusedSnap?.focusedCode {
                 return .isolated(code: code)
             }
@@ -1074,31 +1177,31 @@ private struct SignalPlotHeaderTrailing: View {
         }()
 
         if isStaticRender {
-            fallback(resting)
+            fallback(resting, accent: focusAccent)
         } else {
-            let resolved = badgeMemo.resolve(resting: resting, theme: theme, dataDigest: inputs.dataDigest, focusedId: effectiveFocusedId) {
-                buildResting(resting, activeValues: activeValues, dayTopCode: dayTopCode, dayCacheHit: dayCacheHit)
+            let resolved = badgeMemo.resolve(resting: resting, theme: theme, dataDigest: inputs.dataDigest, focusedId: effectiveFocusedTarget?.cacheKeyString) {
+                buildResting(resting, accent: focusAccent, isFocused: isFocused, activeValues: activeValues, dayTopCode: dayTopCode, dayCacheHit: dayCacheHit)
             }
             DirectHeaderBadgeView(channel: headerChannel, restingBadge: resolved.badge, height: 12) {
-                fallback(resting)
+                fallback(resting, accent: focusAccent)
             }
             .frame(width: resolved.slotWidth, height: 12, alignment: .trailing)
         }
     }
 
     @ViewBuilder
-    private func fallback(_ resting: SignalHeaderResting) -> some View {
+    private func fallback(_ resting: SignalHeaderResting, accent: Color) -> some View {
         Group {
             switch resting {
             case .pinned(let text, let cliffs):
                 HStack(spacing: 3) {
-                    monoText(text, 8, weight: .semibold, color: theme.accent, tabular: true).lineLimit(1)
+                    monoText(text, 8, weight: .semibold, color: accent, tabular: true).lineLimit(1)
                     if cliffs > 0 {
                         monoText("· CLIFF \(cliffs)", 8, weight: .semibold, color: theme.signalAmber, tabular: true).lineLimit(1)
                     }
                 }
             case .isolated(let code):
-                monoText("\(code) · ISOLATED", 8, weight: .semibold, color: theme.accent).lineLimit(1)
+                monoText("\(code) · ISOLATED", 8, weight: .semibold, color: accent).lineLimit(1)
             case .summary(let avg, let max):
                 HStack(spacing: 3) {
                     monoText(avg, 8, color: (theme.isMultiColorSpectrum ? theme.accentQuaternary : theme.accentSecondary).opacity(theme.isDark ? 0.90 : 0.86), tabular: true).lineLimit(1)
@@ -1111,12 +1214,14 @@ private struct SignalPlotHeaderTrailing: View {
 
     private func buildResting(
         _ resting: SignalHeaderResting,
+        accent: Color,
+        isFocused: Bool,
         activeValues: [Double],
         dayTopCode: [String?],
         dayCacheHit: [Int?]
     ) -> (badge: CGRasterizedBadge?, slotWidth: CGFloat) {
         let isDark = theme.isDark
-        let accentCG = resolveCGColor(theme.accent, isDark: isDark)
+        let accentCG = resolveCGColor(accent, isDark: isDark)
         let runs: [CGBadgeTextRun]
         switch resting {
         case .pinned(let text, let cliffs):
@@ -1142,7 +1247,7 @@ private struct SignalPlotHeaderTrailing: View {
         // Widest hover readout across the month keeps the slot width stable during sweeps.
         let mainW8 = measureCGMonoText("0", size: 8, weight: .semibold).width
         for day in 1...max(1, inputs.daysInMonth) where day <= inputs.daysInMonth {
-            let t = signalHeaderText(kind: inputs.kind, day: day, pinned: false, activeValues: activeValues, dayTopCode: dayTopCode, dayCacheHit: dayCacheHit, dayCacheCliffs: inputs.dayCacheCliffs)
+            let t = signalHeaderText(kind: inputs.kind, day: day, pinned: false, isFocused: isFocused, activeValues: activeValues, dayTopCode: dayTopCode, dayCacheHit: dayCacheHit, dayCacheCliffs: inputs.dayCacheCliffs)
             var w = CGFloat(t.main.count) * mainW8
             if let c = t.cliff { w += 3 + CGFloat(c.count) * mainW8 }
             widest = max(widest, w)
@@ -1227,12 +1332,13 @@ private func signalAnchorFor(
     snapshot: SignalPlotFocusedSnapshot?
 ) -> Point2D {
     let idx = day - 1, ridge = inputs.ridge, count = max(1, inputs.daysInMonth)
-    if !inputs.kind.isCost, let fRidge = snapshot?.focusedRidge {
-        if idx >= 0, idx < fRidge.dayAnchors.count {
-            let fa = fRidge.dayAnchors[idx]
-            return Point2D(x: fa.x, y: fa.y * (inputs.maxValue > 0 ? min(1.0, fRidge.maxValue / inputs.maxValue) : 0))
-        }
-        return Point2D(x: InstrumentMath.normalizedDayX(day: day, daysInMonth: count), y: 0)
+    if let fRidge = snapshot?.focusedRidge {
+        return ModelFocusMatcher.focusedDayAnchor(
+            day: day,
+            daysInMonth: count,
+            baseMaxValue: inputs.maxValue,
+            focusedRidge: fRidge
+        )
     } else if idx >= 0, idx < ridge.dayAnchors.count {
         return ridge.dayAnchors[idx]
     }
@@ -1254,11 +1360,11 @@ private struct SignalOverlayPalette {
         backdrop: CGColor(gray: 0, alpha: 0.85)
     )
 
-    init(_ theme: AGYTheme) {
+    init(_ theme: AGYTheme, accentOverride: Color? = nil) {
         let dark = theme.isDark
         let cv = resolveCGColor(theme.canvas, isDark: dark)
         self.isDark = dark
-        self.accent = resolveCGColor(theme.accent, isDark: dark)
+        self.accent = resolveCGColor(accentOverride ?? theme.accent, isDark: dark)
         self.canvas = cv
         self.inkSecondary = resolveCGColor(theme.inkSecondary, isDark: dark)
         self.inkMuted = resolveCGColor(theme.inkMuted, isDark: dark)
@@ -1306,7 +1412,15 @@ private func makeSignalSelectedDaySpec(
     let valStr = kind.isCost ? formatCostTabular(val) : formatTokensShort(safeRoundedInt(val, min: 0)).uppercased()
     let l1 = String(format: "◆ D%02d  %@", sel, valStr)
     let hit: Int? = (idx >= 0 && idx < hits.count) ? hits[idx] : nil
-    let l2 = (!kind.isCost ? hit.map { String(format: "HIT %d%%  PIN", $0) } : nil) ?? String(format: "X%.2f  Y%.2f", sAnchor.x, sAnchor.y)
+    let l2: String = {
+        if !kind.isCost, let h = hit {
+            return String(format: "HIT %d%%  PIN", h)
+        }
+        if let code = snapshot?.focusedCode {
+            return String(format: "%@  Y%.2f  PIN", code, sAnchor.y)
+        }
+        return String(format: "X%.2f  Y%.2f", sAnchor.x, sAnchor.y)
+    }()
     let hud = layoutSignalHUD(
         l1: l1, l2: l2, l1Color: palette.accent, l2Color: palette.inkMuted, right: sAnchor.x < 0.62,
         refX: sPt.x, refY: max(11, min(by - 18, sPt.y - 7)), gap: 10, withBackdrop: true,
@@ -1404,7 +1518,10 @@ private func drawSignalSelectedDay(_ spec: SignalSelectedDaySpec, in ctx: CGCont
 private func drawSignalStaticOverlay(
     in ctx: CGContext, size: CGSize, inputs: SignalOverlayInputs, snapshot: SignalPlotFocusedSnapshot?, theme: AGYTheme
 ) {
-    let pal = SignalOverlayPalette(theme)
+    let focusColor: Color? = snapshot.map {
+        theme.bucketColor(id: $0.target.rowId, sources: inputs.focusSources(for: $0.target), focused: true, anyFocused: true)
+    }
+    let pal = SignalOverlayPalette(theme, accentOverride: focusColor)
     if let selSpec = makeSignalSelectedDaySpec(size: size, inputs: inputs, snapshot: snapshot, palette: pal) {
         drawSignalSelectedDay(selSpec, in: ctx)
     } else if let peakSpec = makeSignalRestingPeakSpec(size: size, inputs: inputs, isFocused: snapshot != nil, palette: pal) {
@@ -1422,7 +1539,7 @@ private struct SignalPlotStaticOverlay: View {
     @Environment(\.agyTheme) private var theme
 
     var body: some View {
-        let focusedSnap = inputs.staticFocusedModelId.map { focusCache.snapshot(for: $0, inputs: inputs) }
+        let focusedSnap = inputs.staticFocusedModelId.map { focusCache.snapshot(for: .single($0), inputs: inputs) }
         let safeW = width.isFinite ? max(0, width) : 0
         let safeH = height.isFinite ? max(0, height) : 0
         let fullWidth = safeW + 2 * signalOverlayBleedX
@@ -1507,12 +1624,12 @@ private final class SignalPlotCAOverlayNSView: ChartTrackingOverlayNSView {
         let dataDigest: UInt64
         let theme: AGYTheme.CacheKey
         let selectedDay: Int?
-        let focusedId: String?
+        let focusedTarget: ModelFocusTarget?
         let width: CGFloat
         let height: CGFloat
         let scale: CGFloat
     }
-    private struct SnapshotKey: Equatable { let focusedId: String?; let dataDigest: UInt64; let kind: SignalPlotKind }
+    private struct SnapshotKey: Equatable { let focusedTarget: ModelFocusTarget?; let dataDigest: UInt64; let kind: SignalPlotKind }
     private struct StateKey: Equatable { let hovering: Bool; let onSelected: Bool }
 
     private var inputs: SignalOverlayInputs?
@@ -1523,8 +1640,8 @@ private final class SignalPlotCAOverlayNSView: ChartTrackingOverlayNSView {
     private weak var headerChannel: DirectHeaderBadgeChannel?
     private weak var observedFocus: ModelFocusObservable?
     private var focusSubscription: AnyCancellable?
-    private var observedFocusedId: String?
-    private var focusedId: String?
+    private var observedFocusedTarget: ModelFocusTarget?
+    private var focusedTarget: ModelFocusTarget?
     private var snapshotKey: SnapshotKey?
     private var snapshot: SignalPlotFocusedSnapshot?
 
@@ -1540,7 +1657,8 @@ private final class SignalPlotCAOverlayNSView: ChartTrackingOverlayNSView {
     private var selActiveDiamond: CGPath?
     private var selDimDiamond: CGPath?
 
-    // 120Hz continuous ridge glide state.
+    // 120Hz magnetic ridge glide state.
+    private var dayAnchorPoints: [CGPoint] = []
     private var activeOuterPoints: [Point2D] = []
     private var activeYScale: Double = 1.0
     private var builtScale: CGFloat = 2.0
@@ -1555,6 +1673,7 @@ private final class SignalPlotCAOverlayNSView: ChartTrackingOverlayNSView {
 
     private var palette = SignalOverlayPalette.fallback
 
+    private let nodeDotsLayer = makeNoActionShapeLayer()
     private let peakLayer = makeNoActionLayer()
     private let selGlowLayer = makeNoActionShapeLayer()
     private let selUpperLayer = makeNoActionShapeLayer()
@@ -1566,14 +1685,15 @@ private final class SignalPlotCAOverlayNSView: ChartTrackingOverlayNSView {
     private let hDashLayer = makeNoActionShapeLayer()
     private let dropBarLayer = makeNoActionLayer()
     private let reticleLayer = makeNoActionShapeLayer()
+    private let snapHaloLayer = makeNoActionShapeLayer()
     private let dotLayer = makeNoActionLayer()
     private let hudLayer = makeNoActionLayer()
 
     private var allLayers: [CALayer] {
-        [peakLayer, selGlowLayer, selUpperLayer, selLowerLayer, selDiamondLayer, selBaseDiamondLayer, selHUDLayer,
-         vLineLayer, hDashLayer, dropBarLayer, reticleLayer, dotLayer, hudLayer]
+        [nodeDotsLayer, peakLayer, selGlowLayer, selUpperLayer, selLowerLayer, selDiamondLayer, selBaseDiamondLayer, selHUDLayer,
+         vLineLayer, hDashLayer, dropBarLayer, reticleLayer, snapHaloLayer, dotLayer, hudLayer]
     }
-    private var hoverLayers: [CALayer] { [vLineLayer, hDashLayer, dropBarLayer, reticleLayer, dotLayer, hudLayer] }
+    private var hoverLayers: [CALayer] { [vLineLayer, hDashLayer, dropBarLayer, reticleLayer, snapHaloLayer, dotLayer, hudLayer] }
     private var selLayers: [CALayer] { [selGlowLayer, selUpperLayer, selLowerLayer, selDiamondLayer, selBaseDiamondLayer, selHUDLayer] }
 
     private var plotMinX: CGFloat { Self.bleedX }
@@ -1599,7 +1719,7 @@ private final class SignalPlotCAOverlayNSView: ChartTrackingOverlayNSView {
             l.isHidden = true
             root.addSublayer(l)
         }
-        for l in [hDashLayer, reticleLayer] as [CALayer] {
+        for l in [hDashLayer, reticleLayer, snapHaloLayer] as [CALayer] {
             l.anchorPoint = .zero
             l.bounds = .zero
         }
@@ -1608,6 +1728,8 @@ private final class SignalPlotCAOverlayNSView: ChartTrackingOverlayNSView {
         hDashLayer.lineDashPattern = [2, 2.5]
         reticleLayer.fillColor = nil
         reticleLayer.lineWidth = 0.85
+        snapHaloLayer.fillColor = nil
+        snapHaloLayer.path = CGPath(ellipseIn: .centered(at: .zero, radius: 4), transform: nil)
         selUpperLayer.fillColor = nil
         selUpperLayer.lineWidth = 0.75
         selUpperLayer.lineDashPattern = [2, 2.5]
@@ -1652,20 +1774,20 @@ private final class SignalPlotCAOverlayNSView: ChartTrackingOverlayNSView {
         if next.usesObservable {
             if observedFocus !== focusObservable {
                 observedFocus = focusObservable
-                observedFocusedId = focusObservable.focusedModelId
-                focusSubscription = focusObservable.$focusedModelId
+                observedFocusedTarget = focusObservable.focusedTarget
+                focusSubscription = focusObservable.$focusedTarget
                     .removeDuplicates()
-                    .sink { [weak self] id in
+                    .sink { [weak self] target in
                         guard let self else { return }
-                        guard id != self.observedFocusedId else { return }
-                        self.observedFocusedId = id
+                        guard target != self.observedFocusedTarget else { return }
+                        self.observedFocusedTarget = target
                         self.refreshFocus()
                     }
             }
         } else if focusSubscription != nil || observedFocus != nil {
             focusSubscription = nil
             observedFocus = nil
-            observedFocusedId = nil
+            observedFocusedTarget = nil
         }
         syncCursor()
         refreshFocus()
@@ -1681,12 +1803,12 @@ private final class SignalPlotCAOverlayNSView: ChartTrackingOverlayNSView {
 
     private func refreshFocus() {
         guard let inputs else { return }
-        let fid = inputs.usesObservable ? observedFocusedId : inputs.staticFocusedModelId
-        let key = SnapshotKey(focusedId: fid, dataDigest: inputs.dataDigest, kind: inputs.kind)
+        let target = inputs.usesObservable ? observedFocusedTarget : inputs.staticFocusedModelId.map(ModelFocusTarget.single)
+        let key = SnapshotKey(focusedTarget: target, dataDigest: inputs.dataDigest, kind: inputs.kind)
         if key != snapshotKey {
             snapshotKey = key
-            focusedId = fid
-            snapshot = fid.flatMap { focusCache?.snapshot(for: $0, inputs: inputs) }
+            focusedTarget = target
+            snapshot = target.flatMap { focusCache?.snapshot(for: $0, inputs: inputs) }
         }
         rebuildIfNeeded()
     }
@@ -1697,7 +1819,7 @@ private final class SignalPlotCAOverlayNSView: ChartTrackingOverlayNSView {
         guard let inputs, let theme, bounds.width > 2 * Self.bleedX, bounds.height > 2 else { return }
         let key = BuildKey(
             kind: inputs.kind, daysInMonth: inputs.daysInMonth, dataDigest: inputs.dataDigest, theme: theme.cacheKey,
-            selectedDay: inputs.selectedDay, focusedId: focusedId, width: bounds.width, height: bounds.height, scale: currentBackingScale
+            selectedDay: inputs.selectedDay, focusedTarget: focusedTarget, width: bounds.width, height: bounds.height, scale: currentBackingScale
         )
         guard key != builtKey else { return }
         builtKey = key
@@ -1713,7 +1835,10 @@ private final class SignalPlotCAOverlayNSView: ChartTrackingOverlayNSView {
     }
 
     private func buildStaticLayers(inputs: SignalOverlayInputs, theme: AGYTheme) {
-        let pal = SignalOverlayPalette(theme)
+        let focusColor: Color? = snapshot.map {
+            theme.bucketColor(id: $0.target.rowId, sources: inputs.focusSources(for: $0.target), focused: true, anyFocused: true)
+        }
+        let pal = SignalOverlayPalette(theme, accentOverride: focusColor)
         palette = pal
         let scale = currentBackingScale
         builtScale = scale
@@ -1722,16 +1847,33 @@ private final class SignalPlotCAOverlayNSView: ChartTrackingOverlayNSView {
 
         let kind = inputs.kind
 
-        // Continuous glide curve: the exact outer crest the static artwork strokes (focused Tokens ridge is
-        // rescaled against the base max exactly like `drawFocusedSubPlot` / `signalAnchorFor`; a 0-token focused
-        // model keeps an empty curve and 0 scale so it never floats on the dimmed total curve).
-        if !kind.isCost, let fRidge = snapshot?.focusedRidge {
+        // Continuous glide curve: tracks the exact focused ridge for BOTH Cost and Tokens
+        // (rescaled against baseMaxValue like `drawFocusedSubPlot` / `signalAnchorFor`; an
+        // all-zero focused series keeps an empty curve and 0 scale so it stays on y = 0).
+        if let fRidge = snapshot?.focusedRidge {
             activeOuterPoints = fRidge.layers.first?.points ?? []
             activeYScale = (inputs.maxValue > 0 && fRidge.maxValue > 0) ? min(1.0, fRidge.maxValue / inputs.maxValue) : 0
         } else {
             activeOuterPoints = inputs.ridge.layers.first?.points ?? []
             activeYScale = 1.0
         }
+
+        // Rebuild nodes with the active ridge so focus, selection and hover share the same anchors.
+        let values = snapshot?.activeValues ?? inputs.totalVals
+        let nodes = CGMutablePath()
+        dayAnchorPoints.removeAll(keepingCapacity: true)
+        dayAnchorPoints.reserveCapacity(max(1, inputs.daysInMonth))
+        for day in 1...max(1, inputs.daysInMonth) {
+            let anchor = signalAnchorFor(day: day, inputs: inputs, snapshot: snapshot)
+            let point = signalPlotPoint(anchor, kind: kind, size: bounds.size)
+            dayAnchorPoints.append(point)
+            if day <= values.count, values[day - 1] > 0 {
+                nodes.addEllipse(in: .centered(at: point, radius: 1.6))
+            }
+        }
+        nodeDotsLayer.path = nodes
+        nodeDotsLayer.fillColor = cgColorWithAlphaScale(pal.accent, 0.42)
+        nodeDotsLayer.isHidden = nodes.isEmpty
 
         // Hover crosshair layers (moved via frame/position only during sweeps).
         vLineLayer.backgroundColor = cgColorWithAlphaScale(pal.accent, 0.55)
@@ -1743,6 +1885,8 @@ private final class SignalPlotCAOverlayNSView: ChartTrackingOverlayNSView {
         dropBarLayer.backgroundColor = pal.accent
         reticleLayer.strokeColor = pal.accent
         reticleLayer.path = signalReticleCGPath(center: .zero, radius: kind.isCost ? 6.5 : 6.0, arm: 3.1)
+        snapHaloLayer.strokeColor = cgColorWithAlphaScale(pal.accent, 0.75)
+        snapHaloLayer.lineWidth = 1 / max(1, scale)
         dotLayer.backgroundColor = pal.accent
 
         // Selected-day marker layers (geometry & HUD shared with static overlay renderer).
@@ -1770,7 +1914,7 @@ private final class SignalPlotCAOverlayNSView: ChartTrackingOverlayNSView {
         // Resting peak annotation (single pre-rasterized CGImage shared with static overlay, hidden while hovering).
         peakAvailable = false
         peakLayer.contents = nil
-        if let peakSpec = makeSignalRestingPeakSpec(size: bounds.size, inputs: inputs, isFocused: focusedId != nil, palette: pal) {
+        if let peakSpec = makeSignalRestingPeakSpec(size: bounds.size, inputs: inputs, isFocused: focusedTarget != nil, palette: pal) {
             if let art = renderCGPlacedImage(rect: peakSpec.bbox, scale: scale, draw: { drawSignalRestingPeak(peakSpec, in: $0) }) {
                 peakLayer.contents = art.image
                 peakLayer.frame = art.frame
@@ -1783,6 +1927,14 @@ private final class SignalPlotCAOverlayNSView: ChartTrackingOverlayNSView {
     private func applyState(hoverDay: Int?, force: Bool = false) {
         let key = StateKey(hovering: hoverDay != nil, onSelected: hoverDay != nil && hoverDay == selectedValid)
         guard force || key != appliedState else { return }
+        // Crossing a pinned node during a sweep only toggles the diamonds. Keep the existing
+        // dimmed colors and paths instead of allocating new CGColors on a warm day change.
+        if !force, key.hovering, appliedState?.hovering == true {
+            appliedState = key
+            selDiamondLayer.isHidden = key.onSelected
+            selBaseDiamondLayer.isHidden = key.onSelected
+            return
+        }
         appliedState = key
         peakLayer.isHidden = key.hovering || !peakAvailable
         if selectedValid != nil {
@@ -1809,19 +1961,40 @@ private final class SignalPlotCAOverlayNSView: ChartTrackingOverlayNSView {
         }
     }
 
-    // MARK: 120Hz continuous ridge glide hot path
+    // MARK: 120Hz magnetic ridge glide hot path
 
-    /// Glides every hover layer to the continuous crest point under `pt` (pure frame/position moves, zero
+    private func daySnap(at x: CGFloat, daysInMonth: Int) -> InstrumentMath.MagneticDaySnapResult {
+        let rawNx = Double(x - plotMinX) / Double(plotW)
+        return InstrumentMath.magneticSnapDayPosition(normalizedX: rawNx, daysInMonth: max(1, daysInMonth))
+    }
+
+    /// Moves the hover layers together around the day's anchor (pure frame/position moves, zero
     /// allocations on warm frames) and runs the day-snapped work (state, HUD/header `CGImage` swap, cursor,
     /// haptic tick) only when the nearest calendar day changes.
     private func applyGlide(at pt: CGPoint, silent: Bool = false) {
         guard let inputs else { return }
-        let w = plotW, by = baseY
-        let nx = min(1.0, max(0.0, Double(pt.x - Self.bleedX) / max(1.0, Double(w))))
-        let usableH = max(20, by - inputs.kind.topPad)
-        let rawNormY = max(0, sampleRidgeCrestNormY(outerPoints: activeOuterPoints, at: nx) * activeYScale)
-        let glidePt = CGPoint(x: plotMinX + CGFloat(nx) * w, y: by - CGFloat(rawNormY) * usableH)
-        let nextDay = InstrumentMath.nearestDay(normalizedX: nx, daysInMonth: max(1, inputs.daysInMonth))
+        let snap = daySnap(at: pt.x, daysInMonth: inputs.daysInMonth)
+        let nextDay = snap.snappedDay, idx = nextDay - 1
+        guard dayAnchorPoints.indices.contains(idx) else { return }
+        let nx = snap.snappedNormalizedX
+        let anchor = dayAnchorPoints[idx]
+        let by = baseY, usableH = max(20, by - inputs.kind.topPad)
+        let glidePt: CGPoint
+        if snap.isLockedToNode {
+            glidePt = anchor
+        } else {
+            let x = plotMinX + CGFloat(nx) * plotW
+            let crest = sampleRidgeCrestNormY(outerPoints: activeOuterPoints, at: nx)
+            // X snaps from 0.22 to 0.78 steps at crossover. Ease both sides toward the same
+            // midpoint height so a steep ridge doesn't introduce a vertical step there.
+            let neighbor = x < anchor.x ? idx - 1 : idx + 1
+            let midpoint = Double(idx + neighbor) * 0.5 / Double(inputs.daysInMonth - 1)
+            let middle = sampleRidgeCrestNormY(outerPoints: activeOuterPoints, at: midpoint)
+            let blend = snap.blendToNeighbor * snap.blendToNeighbor
+            let y = by - CGFloat((crest + (middle - crest) * blend) * activeYScale) * usableH
+            glidePt = CGPoint(x: x, y: y)
+        }
+        let rawNormY = Double((by - glidePt.y) / usableH)
         lastGlidedX = pt.x
         lastGlidePt = pt
 
@@ -1835,7 +2008,6 @@ private final class SignalPlotCAOverlayNSView: ChartTrackingOverlayNSView {
         }
 
         let dayChanged = nextDay != currentHoveredDay
-        let idx = nextDay - 1
         let values = snapshot?.activeValues ?? inputs.totalVals
         let dayVal = (idx >= 0 && idx < values.count) ? values[idx] : 0
         if dayChanged {
@@ -1845,7 +2017,9 @@ private final class SignalPlotCAOverlayNSView: ChartTrackingOverlayNSView {
                 let activeRidge = snapshot?.focusedRidge ?? inputs.ridge
                 let isPeak = activeRidge.peakValue > 0 && activeRidge.peakIndex == idx
                 if inputs.kind.isCost {
-                    CraftEngine.shared.perform(isPeak ? .costRidgePeak : .costRidgeDay, enabled: hapticsEnabled)
+                    if snapshot == nil || dayVal > 0 {
+                        CraftEngine.shared.perform(isPeak ? .costRidgePeak : .costRidgeDay, enabled: hapticsEnabled)
+                    }
                 } else if dayVal > 0 {
                     CraftEngine.shared.perform(isPeak ? .tokenMatrixPeak : .tokenMatrixCell, enabled: hapticsEnabled)
                 }
@@ -1854,16 +2028,19 @@ private final class SignalPlotCAOverlayNSView: ChartTrackingOverlayNSView {
 
         caWithoutActions {
             if dayChanged { applyState(hoverDay: nextDay) }
-            renderGlide(day: nextDay, glidePt: glidePt, rawNormY: rawNormY, dayVal: dayVal, inputs: inputs)
+            renderGlide(snap: snap, glidePt: glidePt, rawNormY: rawNormY, dayVal: dayVal, inputs: inputs)
             if dayChanged { headerChannel?.setHoverBadge(headerBadge(for: nextDay)) }
         }
     }
 
-    private func renderGlide(day: Int, glidePt: CGPoint, rawNormY: Double, dayVal: Double, inputs: SignalOverlayInputs) {
+    private func renderGlide(snap: InstrumentMath.MagneticDaySnapResult, glidePt: CGPoint, rawNormY: Double, dayVal: Double, inputs: SignalOverlayInputs) {
         let by = baseY
         if vLineLayer.isHidden { vLineLayer.isHidden = false }
         vLineLayer.frame = CGRect(x: glidePt.x - 0.375, y: 0, width: 0.75, height: max(0, by))
-        let showBar = inputs.kind.isCost || rawNormY > 0.002 || dayVal > 0
+        let showBar = (inputs.kind.isCost && snapshot == nil) || rawNormY > 0.002 || dayVal > 0
+        let showHalo = showBar && snap.isLockedToNode
+        if snapHaloLayer.isHidden == showHalo { snapHaloLayer.isHidden = !showHalo }
+        if showHalo { snapHaloLayer.position = glidePt }
         if hDashLayer.isHidden == showBar {
             hDashLayer.isHidden = !showBar
             dropBarLayer.isHidden = !showBar
@@ -1877,7 +2054,7 @@ private final class SignalPlotCAOverlayNSView: ChartTrackingOverlayNSView {
             dotLayer.position = glidePt
         }
 
-        guard let entry = glideHUD(day: day, right: hudRight, dayVal: dayVal, inputs: inputs) else {
+        guard let entry = glideHUD(day: snap.snappedDay, right: hudRight, dayVal: dayVal, inputs: inputs) else {
             hudLayer.isHidden = true
             return
         }
@@ -1904,7 +2081,15 @@ private final class SignalPlotCAOverlayNSView: ChartTrackingOverlayNSView {
         let hits = snapshot?.dayCacheHit ?? inputs.baseCacheHit
         let hit: Int? = (idx >= 0 && idx < hits.count) ? hits[idx] : nil
         let l1 = String(format: "D%02d  %@", day, kind.isCost ? formatCostTabular(dayVal) : formatTokensShort(safeRoundedInt(dayVal, min: 0)).uppercased())
-        let l2 = (!kind.isCost ? hit.map { String(format: "HIT %d%%  Y%.2f", $0, anchor.y) } : nil) ?? String(format: "X%.2f  Y%.2f", anchor.x, anchor.y)
+        let l2: String = {
+            if !kind.isCost, let h = hit {
+                return String(format: "HIT %d%%  Y%.2f", h, anchor.y)
+            }
+            if let code = snapshot?.focusedCode {
+                return String(format: "%@  Y%.2f", code, anchor.y)
+            }
+            return String(format: "X%.2f  Y%.2f", anchor.x, anchor.y)
+        }()
         let hud = layoutSignalHUD(
             l1: l1, l2: l2, l1Color: palette.accent, l2Color: palette.inkSecondary, right: right,
             refX: 0, refY: 0, gap: 11, withBackdrop: false,
@@ -1922,6 +2107,7 @@ private final class SignalPlotCAOverlayNSView: ChartTrackingOverlayNSView {
         guard let inputs else { return nil }
         let t = signalHeaderText(
             kind: inputs.kind, day: day, pinned: false,
+            isFocused: snapshot != nil,
             activeValues: snapshot?.activeValues ?? inputs.totalVals,
             dayTopCode: snapshot?.dayTopCode ?? inputs.baseTopCode,
             dayCacheHit: snapshot?.dayCacheHit ?? inputs.baseCacheHit,
@@ -1974,7 +2160,7 @@ private final class SignalPlotCAOverlayNSView: ChartTrackingOverlayNSView {
             }
             engageGlideLoop(in: win)
         }
-        if currentHoveredDay != nil, abs(targetPt.x - lastGlidedX) < 0.25 { return }
+        if currentHoveredDay != nil, targetPt.x == lastGlidedX { return }
         applyGlide(at: targetPt)
     }
 
@@ -2019,7 +2205,7 @@ private final class SignalPlotCAOverlayNSView: ChartTrackingOverlayNSView {
             handleHoverExit()
             return false
         }
-        if abs(pt.x - lastGlidedX) < 0.25, currentHoveredDay != nil { return false }
+        if pt.x == lastGlidedX, currentHoveredDay != nil { return false }
         applyGlide(at: pt)
         return true
     }
@@ -2030,7 +2216,7 @@ private final class SignalPlotCAOverlayNSView: ChartTrackingOverlayNSView {
 
     override func handleClickRelease(at point: CGPoint) {
         guard let inputs, let onSelectDay else { return }
-        let day = InstrumentMath.nearestDay(normalizedX: Double(point.x - Self.bleedX) / max(1.0, Double(plotW)), daysInMonth: max(1, inputs.daysInMonth))
+        let day = daySnap(at: point.x, daysInMonth: inputs.daysInMonth).snappedDay
         CraftEngine.shared.perform(.chronometerPin, enabled: hapticsEnabled)
         onSelectDay(day, inputs.dayLookup[day])
     }

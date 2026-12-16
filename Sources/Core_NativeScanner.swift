@@ -7,7 +7,7 @@ public enum NativePricingSource: String, Codable, Equatable, Sendable {
     case litellm = "litellm"
 }
 
-public struct NativeTokenRates: Codable, Equatable, Sendable {
+public struct NativeTokenRates: Codable, Equatable, Hashable, Sendable {
     public let inputPerM: Double
     public let outputPerM: Double
     public let cacheWritePerM: Double
@@ -102,6 +102,14 @@ public struct NativePricingCatalog: Equatable, Sendable {
         "-tiered", "-xhigh", "-high", "-medium", "-low", "-minimal",
     ]
 
+    /// Content signature for process-local replay caches, including provider-specific rates.
+    public var replaySignature: Int {
+        var hasher = Hasher()
+        hasher.combine(source.rawValue)
+        hasher.combine(classPricing)
+        hasher.combine(litellmEntries)
+        return hasher.finalize()
+    }
     public let source: NativePricingSource
     public let classPricing: [ModelClass: NativeTokenRates]
     public let litellmEntries: [String: NativeTokenRates]
@@ -1017,6 +1025,13 @@ public struct NativeScanReport: Equatable, Sendable {
     public let time: TimeData
     public let sessions: [NativeSessionReport]?
     public let diagnostics: NativeScanDiagnostics
+    public let workspaceDistinctPathsByName: [String: Set<String>]
+    /// Exact per-day contributing local workspace paths (`dayKey -> workspaceName -> canonicalPaths`) — strictly in-memory, never persisted (M6).
+    public let workspacePathsByDay: [String: [String: Set<String>]]
+
+    public var ambiguousWorkspaceNames: Set<String> {
+        Set(workspaceDistinctPathsByName.compactMap { $0.value.count > 1 ? $0.key : nil })
+    }
 
     public init(
         scriptVersion: String = NativeScannerLogic.version,
@@ -1026,7 +1041,9 @@ public struct NativeScanReport: Equatable, Sendable {
         dailyBreakdown: [DailyUsage],
         time: TimeData,
         sessions: [NativeSessionReport]? = nil,
-        diagnostics: NativeScanDiagnostics = NativeScanDiagnostics()
+        diagnostics: NativeScanDiagnostics = NativeScanDiagnostics(),
+        workspaceDistinctPathsByName: [String: Set<String>] = [:],
+        workspacePathsByDay: [String: [String: Set<String>]] = [:]
     ) {
         self.scriptVersion = scriptVersion
         self.pricingSource = pricingSource
@@ -1036,6 +1053,30 @@ public struct NativeScanReport: Equatable, Sendable {
         self.time = time
         self.sessions = sessions
         self.diagnostics = diagnostics
+        self.workspaceDistinctPathsByName = workspaceDistinctPathsByName
+        self.workspacePathsByDay = workspacePathsByDay
+    }
+
+    /// Returns contributing local workspace paths scoped strictly to days within `[startDayKey...endDayKey]` (M6).
+    public func workspacePaths(forDayRange startDayKey: String, endDayKey: String) -> [String: Set<String>] {
+        if !workspacePathsByDay.isEmpty {
+            var out: [String: Set<String>] = [:]
+            for (dk, dayMap) in workspacePathsByDay where AppDate.isValidDayKey(dk) && dk >= startDayKey && dk <= endDayKey {
+                for (name, paths) in dayMap where !name.isEmpty && !paths.isEmpty {
+                    out[name, default: []].formUnion(paths)
+                }
+            }
+            return out
+        }
+        guard !workspaceDistinctPathsByName.isEmpty else { return [:] }
+        var activeNames = Set<String>()
+        for d in dailyBreakdown where AppDate.isValidDayKey(d.dateString) && d.dateString >= startDayKey && d.dateString <= endDayKey {
+            for w in d.workspaces where w.cost > 0 || w.tokens > 0 || w.sessions > 0 {
+                activeNames.insert(w.name)
+            }
+        }
+        if activeNames.isEmpty { return [:] }
+        return workspaceDistinctPathsByName.filter { activeNames.contains($0.key) }
     }
 
     public func dailyBreakdown(forYearMonth yearMonth: String) -> [DailyUsage]? {
@@ -1690,14 +1731,14 @@ private final class LocalDayBracketCache {
         return bracket(forEpoch: probe).startUTC
     }
 
-    func splitEpochInterval(startEpoch sEp: Int, endEpoch eEp: Int) -> [(dayKey: String, wallStart: Int, wallEnd: Int, duration: Int)] {
-        var pieces: [(String, Int, Int, Int)] = []
+    func splitEpochInterval(startEpoch sEp: Int, endEpoch eEp: Int) -> [(dayKey: String, wallStart: Int, wallEnd: Int, duration: Int, utcStart: Int, utcEnd: Int)] {
+        var pieces: [(String, Int, Int, Int, Int, Int)] = []
         var cur = sEp
         while true {
             let br = bracket(forEpoch: cur)
             let segE = eEp <= br.endUTC ? eEp : br.endUTC
             if !br.hasDST {
-                pieces.append((br.dayKey, cur &- br.startUTC, segE &- br.startUTC, segE &- cur))
+                pieces.append((br.dayKey, cur &- br.startUTC, segE &- br.startUTC, segE &- cur, cur, segE))
             } else {
                 let comps = AppDate.parseDayKeyComponents(br.dayKey, minYear: 1970, maxYear: 9999)
                 let dayEp = comps.map { AppDate.daysFromCivil(year: $0.year, month: $0.month, day: $0.day) &* 86_400 } ?? (localCivilDay(forEpoch: cur) &* 86_400)
@@ -1708,7 +1749,7 @@ private final class LocalDayBracketCache {
                     let nxt = (eOff == sOff) ? segE : Self.bsearchFirst(sub, segE) { offsetSec(forEpoch: $0) != sOff }
                     let ws = min(max(sub &+ sOff &- dayEp, 0), 86_400)
                     let we = min(max(nxt &+ sOff &- dayEp, 0), 86_400)
-                    pieces.append((br.dayKey, ws, we, nxt &- sub))
+                    pieces.append((br.dayKey, ws, we, nxt &- sub, sub, nxt))
                     if nxt >= segE { break }
                     sub = nxt
                 }
@@ -1723,8 +1764,8 @@ private final class LocalDayBracketCache {
 // MARK: - Core Pure Scanner Logic
 
 public enum NativeScannerLogic {
-    public static let version = "3.3.0"
-    public static let scanCacheFormatVersion: UInt32 = 3
+    public static let version = "3.4.0"
+    public static let scanCacheFormatVersion: UInt32 = 4
     public static let defaultGapMinutes = 10
 
     private static let timeEpochMin = 0
@@ -3597,6 +3638,7 @@ public enum NativeScannerLogic {
         let merged = mergeTimeTriples(timeTriples, gapSeconds: gapSec, useMax: false)
 
         var dayPieces: [String: [(start: Int, end: Int, model: String?)]] = [:]
+        var dayUTCPieces: [String: [UTCEpochInterval]] = [:]
         var dayUTCSecs: [String: Int] = [:]
         var curS = -1
         var curE = -1
@@ -3617,6 +3659,7 @@ public enum NativeScannerLogic {
             if !curDST && curS <= sEp && eEp <= curE {
                 if days[curKey] != nil {
                     dayPieces[curKey, default: []].append((sEp &- curS, eEp &- curS, mdl))
+                    dayUTCPieces[curKey, default: []].append(UTCEpochInterval(startEpoch: sEp, endEpoch: eEp, model: mdl))
                     dayUTCSecs[curKey, default: 0] &+= (eEp &- sEp)
                 }
                 continue
@@ -3624,6 +3667,7 @@ public enum NativeScannerLogic {
             for piece in tzCache.splitEpochInterval(startEpoch: sEp, endEpoch: eEp) {
                 if days[piece.dayKey] != nil {
                     dayPieces[piece.dayKey, default: []].append((piece.wallStart, piece.wallEnd, mdl))
+                    dayUTCPieces[piece.dayKey, default: []].append(UTCEpochInterval(startEpoch: piece.utcStart, endEpoch: piece.utcEnd, model: mdl))
                     dayUTCSecs[piece.dayKey, default: 0] &+= piece.duration
                 }
             }
@@ -3645,7 +3689,8 @@ public enum NativeScannerLogic {
                     union.append(ActiveInterval(startSec: p.start, endSec: p.end, model: p.model))
                 }
             }
-            days[dk] = DayTimeUsage(intervals: union, totalSeconds: dayUTCSecs[dk] ?? 0)
+            let utcMerged = UTCEpochInterval.union(dayUTCPieces[dk] ?? []).intervals
+            days[dk] = DayTimeUsage(intervals: union, totalSeconds: dayUTCSecs[dk] ?? 0, utcIntervals: utcMerged)
         }
         return days
     }
@@ -4045,6 +4090,9 @@ public enum NativeScannerLogic {
         var wsTotals: [String: MutableWorkspaceAccum] = [:]
         var dayWs: [String: [String: MutableWorkspaceAccum]] = [:]
         var wsNameCache: [String: String] = [:]
+        var wsNormPathCache: [String: String] = [:]
+        var wsDistinctPaths: [String: Set<String>] = [:]
+        var wsPathsByDay: [String: [String: Set<String>]] = [:]
         var totalCliffs = 0
         var totalCliffCost = 0.0
         var sessionReports: [NativeSessionReport]? = includeSessions ? [] : nil
@@ -4058,6 +4106,29 @@ public enum NativeScannerLogic {
                 let computed = workspaceDisplayName(sd.project, homeDir: homeDir)
                 wsNameCache[sd.project] = computed
                 wsName = computed
+            }
+
+            let resolvedNormPath: String?
+            if !wsName.isEmpty && wsName != "unknown" && wsName != "~" {
+                if let cachedPath = wsNormPathCache[sd.project] {
+                    resolvedNormPath = cachedPath.isEmpty ? nil : cachedPath
+                } else {
+                    let trimmedProj = CoreKit.trim(sd.project)
+                    let computedPath: String
+                    if trimmedProj.isEmpty || trimmedProj == "unknown" {
+                        computedPath = ""
+                    } else if trimmedProj.hasPrefix("/") {
+                        computedPath = URL(fileURLWithPath: trimmedProj).standardizedFileURL.path
+                    } else if trimmedProj.hasPrefix("~/") && !homeDir.isEmpty {
+                        computedPath = URL(fileURLWithPath: homeDir + "/" + trimmedProj.dropFirst(2)).standardizedFileURL.path
+                    } else {
+                        computedPath = trimmedProj
+                    }
+                    wsNormPathCache[sd.project] = computedPath
+                    resolvedNormPath = computedPath.isEmpty ? nil : computedPath
+                }
+            } else {
+                resolvedNormPath = nil
             }
 
             for (dk, dm) in sd.dailyModels {
@@ -4081,6 +4152,9 @@ public enum NativeScannerLogic {
                     cur.sessions &+= 1
                     dwMap[wsName] = cur
                     dayWs[dk] = dwMap
+                    if let normPath = resolvedNormPath, AppDate.isValidDayKey(dk) {
+                        wsPathsByDay[dk, default: [:]][wsName, default: []].insert(normPath)
+                    }
                 }
             }
 
@@ -4116,6 +4190,9 @@ public enum NativeScannerLogic {
                 cur.tokens &+= sTokAcc
                 cur.sessions &+= 1
                 wsTotals[wsName] = cur
+                if let normPath = resolvedNormPath {
+                    wsDistinctPaths[wsName, default: []].insert(normPath)
+                }
             }
 
             totalCliffs &+= sd.cacheCliffs
@@ -4175,7 +4252,9 @@ public enum NativeScannerLogic {
             dailyBreakdown: dailyBreakdown,
             time: TimeData(gapMinutes: gapMinutes, days: timeDays),
             sessions: sessionReports,
-            diagnostics: diag
+            diagnostics: diag,
+            workspaceDistinctPathsByName: wsDistinctPaths,
+            workspacePathsByDay: wsPathsByDay
         )
     }
 
@@ -4222,7 +4301,7 @@ public enum NativeScannerLogic {
         "\(tz.identifier)|\(tz.secondsFromGMT(for: Date(timeIntervalSince1970: 1_767_225_600)))|\(tz.secondsFromGMT(for: Date(timeIntervalSince1970: 1_782_864_000)))"
     }
 
-    // MARK: - Compact Deterministic Binary Scan Cache v3 Codec ("AGY3")
+    // MARK: - Compact Deterministic Binary Scan Cache v4 Codec ("AGY3" + fmtVer=4)
 
     private static let cacheMagic: (UInt8, UInt8, UInt8, UInt8) = (0x41, 0x47, 0x59, 0x33) // "AGY3"
 
@@ -4364,11 +4443,13 @@ public enum NativeScannerLogic {
 
         var remaining: Int { end &- pos }
 
+        @inline(__always)
         mutating func readUInt8() -> UInt8? {
             guard pos < end else { return nil }
             let v = buf[pos]; pos &+= 1; return v
         }
 
+        @inline(__always)
         mutating func readBool() -> Bool? {
             guard let b = readUInt8() else { return nil }
             if b == 0 { return false }
@@ -4376,39 +4457,39 @@ public enum NativeScannerLogic {
             return nil
         }
 
+        @inline(__always)
         mutating func readUInt32LE() -> UInt32? {
             guard remaining >= 4 else { return nil }
-            let v = UInt32(buf[pos])
-                | (UInt32(buf[pos &+ 1]) << 8)
-                | (UInt32(buf[pos &+ 2]) << 16)
-                | (UInt32(buf[pos &+ 3]) << 24)
+            let v = UnsafeRawPointer(buf.baseAddress!.advanced(by: pos)).loadUnaligned(as: UInt32.self).littleEndian
             pos &+= 4
             return v
         }
 
+        @inline(__always)
         mutating func readUInt64LE() -> UInt64? {
             guard remaining >= 8 else { return nil }
-            var v: UInt64 = 0
-            for k in 0..<8 {
-                v |= UInt64(buf[pos &+ k]) << UInt64(k &* 8)
-            }
+            let v = UnsafeRawPointer(buf.baseAddress!.advanced(by: pos)).loadUnaligned(as: UInt64.self).littleEndian
             pos &+= 8
             return v
         }
 
+        @inline(__always)
         mutating func readInt64LE() -> Int64? {
             readUInt64LE().map(Int64.init(bitPattern:))
         }
 
+        @inline(__always)
         mutating func readVarint() -> UInt64? {
             NativeScannerLogic.readProtoVarint(buf, pos: &pos, end: end)
         }
 
+        @inline(__always)
         mutating func readNonNegInt() -> Int? {
             guard let v = readVarint(), v <= UInt64(Int.max) else { return nil }
             return Int(v)
         }
 
+        @inline(__always)
         mutating func readBoundedCount(minBytesPerItem: Int = 1) -> Int? {
             guard let raw = readVarint() else { return nil }
             let maxPossible = remaining / max(1, minBytesPerItem)
@@ -4421,7 +4502,17 @@ public enum NativeScannerLogic {
             if len == 0 { return "" }
             let s = pos
             pos &+= len
-            return String(bytes: UnsafeBufferPointer(rebasing: buf[s..<pos]), encoding: .utf8)
+            var isASCII = true
+            var i = s
+            while i < pos {
+                if buf[i] >= 0x80 { isASCII = false; break }
+                i &+= 1
+            }
+            let slice = UnsafeBufferPointer(rebasing: buf[s..<pos])
+            if isASCII {
+                return String(decoding: slice, as: UTF8.self)
+            }
+            return String(bytes: slice, encoding: .utf8)
         }
 
         @inline(__always)
@@ -4627,9 +4718,12 @@ public enum NativeScannerLogic {
             guard let internCount = r.readBoundedCount(minBytesPerItem: 1) else { return nil }
             var stringTable: [String] = []
             stringTable.reserveCapacity(internCount)
+            var validModelClassTable: [Bool] = []
+            validModelClassTable.reserveCapacity(internCount)
             for _ in 0..<internCount {
                 guard let s = r.readString() else { return nil }
                 stringTable.append(s)
+                validModelClassTable.append(modelClassRank[s] != nil)
             }
             guard let fileCount = r.readBoundedCount(minBytesPerItem: 32) else { return nil }
 
@@ -4725,10 +4819,11 @@ public enum NativeScannerLogic {
                     var mc: [String: Int] = [:]
                     mc.reserveCapacity(mcCount)
                     for _ in 0..<mcCount {
-                        guard let cls = r.readInterned(stringTable),
-                              modelClassRank[cls] != nil,
+                        guard let clsId = r.readNonNegInt(),
+                              clsId < stringTable.count,
+                              validModelClassTable[clsId],
                               let n = r.readNonNegInt(), n >= 1 else { return nil }
-                        mc[cls] = n
+                        mc[stringTable[clsId]] = n
                     }
                     timeIvs.append(NativeTimeIntervalTriple(startEpoch: Int(startEp64), endEpoch: Int(endEp64), modelCounts: mc))
                 }
@@ -4766,5 +4861,146 @@ public enum NativeScannerLogic {
             guard r.pos == payloadEnd else { return nil }
             return files
         }
+    }
+}
+
+// MARK: - External catalog pricing shared by replay and the ledger
+// Kept separate from the native AGY fallback tables mirrored by the Golden Oracle.
+
+public struct ExternalTokenRates: Codable, Equatable, Sendable {
+    public let inputPerM: Double
+    public let outputPerM: Double
+    public let cacheWritePerM: Double
+    public let cacheWrite1hPerM: Double
+    public let cacheReadPerM: Double
+
+    public init(
+        inputPerM: Double,
+        outputPerM: Double,
+        cacheWritePerM: Double,
+        cacheWrite1hPerM: Double? = nil,
+        cacheReadPerM: Double
+    ) {
+        self.inputPerM = inputPerM
+        self.outputPerM = outputPerM
+        self.cacheWritePerM = cacheWritePerM
+        self.cacheWrite1hPerM = cacheWrite1hPerM ?? (inputPerM * 2.0)
+        self.cacheReadPerM = cacheReadPerM
+    }
+
+    public init(from native: NativeTokenRates, cacheWrite1hPerM: Double? = nil) {
+        self.inputPerM = native.inputPerM
+        self.outputPerM = native.outputPerM
+        self.cacheWritePerM = native.cacheWritePerM
+        self.cacheWrite1hPerM = cacheWrite1hPerM ?? (native.inputPerM * 2.0)
+        self.cacheReadPerM = native.cacheReadPerM
+    }
+
+    @inline(__always)
+    public func costUSD(input: Int, output: Int, cacheWrite5m: Int, cacheWrite1h: Int, cacheRead: Int) -> Double {
+        Double(max(0, input)) * (inputPerM * 1e-6)
+            + Double(max(0, output)) * (outputPerM * 1e-6)
+            + Double(max(0, cacheWrite5m)) * (cacheWritePerM * 1e-6)
+            + Double(max(0, cacheWrite1h)) * (cacheWrite1hPerM * 1e-6)
+            + Double(max(0, cacheRead)) * (cacheReadPerM * 1e-6)
+    }
+
+    @inline(__always)
+    public func costUSD(input: Int, output: Int, cacheWrite: Int, cacheRead: Int) -> Double {
+        costUSD(input: input, output: output, cacheWrite5m: cacheWrite, cacheWrite1h: 0, cacheRead: cacheRead)
+    }
+}
+
+public enum ExternalPricing {
+    public static let fallbackBucketPricing: [ExternalModelBucket: ExternalTokenRates] = [
+        .gptAstra:      ExternalTokenRates(inputPerM: 8.00,  outputPerM: 40.00, cacheWritePerM: 10.00,  cacheWrite1hPerM: 16.00, cacheReadPerM: 0.40),
+        .gptSol:        ExternalTokenRates(inputPerM: 2.00,  outputPerM: 10.00, cacheWritePerM: 2.50,   cacheWrite1hPerM: 4.00,  cacheReadPerM: 0.10),
+        // No independently verified offline list price for Terra/Luna. Retain the
+        // Codex estimate per family until an exact provider catalog entry is available.
+        .gptTerra:      ExternalTokenRates(inputPerM: 1.75, outputPerM: 14, cacheWritePerM: 2.1875, cacheWrite1hPerM: 3.5, cacheReadPerM: 0.175),
+        .gptLuna:       ExternalTokenRates(inputPerM: 1.75, outputPerM: 14, cacheWritePerM: 2.1875, cacheWrite1hPerM: 3.5, cacheReadPerM: 0.175),
+        .gptCodex:      ExternalTokenRates(inputPerM: 1.75,  outputPerM: 14.00, cacheWritePerM: 2.1875, cacheWrite1hPerM: 3.50,  cacheReadPerM: 0.175),
+        .claudeFable:   ExternalTokenRates(inputPerM: 10.00, outputPerM: 50.00, cacheWritePerM: 12.50,  cacheWrite1hPerM: 20.00, cacheReadPerM: 1.00),
+        .claudeOpus:    ExternalTokenRates(inputPerM: 5.00,  outputPerM: 25.00, cacheWritePerM: 6.25,   cacheWrite1hPerM: 10.00, cacheReadPerM: 0.50),
+        .claudeSonnet:  ExternalTokenRates(inputPerM: 3.00,  outputPerM: 15.00, cacheWritePerM: 3.75,   cacheWrite1hPerM: 6.00,  cacheReadPerM: 0.30),
+        .claudeHaiku:   ExternalTokenRates(inputPerM: 1.00,  outputPerM: 5.00,  cacheWritePerM: 1.25,   cacheWrite1hPerM: 2.00,  cacheReadPerM: 0.10),
+        .externalOther: ExternalTokenRates(inputPerM: 0.15,  outputPerM: 0.60,  cacheWritePerM: 0.1875, cacheWrite1hPerM: 0.30,  cacheReadPerM: 0.0375),
+    ]
+
+    public static let fallbackFamilyPricing: [(pattern: String, rates: ExternalTokenRates)] = [
+        ("gpt-6*-terra*", fallbackBucketPricing[.gptTerra]!),
+        ("gpt-6*-luna*", fallbackBucketPricing[.gptLuna]!),
+        ("gpt-5.6-terra*", fallbackBucketPricing[.gptTerra]!),
+        ("gpt-5.6-luna*", fallbackBucketPricing[.gptLuna]!),
+        ("gpt-6.2-astra*",      ExternalTokenRates(inputPerM: 8.00,  outputPerM: 40.00, cacheWritePerM: 10.00,  cacheWrite1hPerM: 16.00, cacheReadPerM: 0.40)),
+        ("gpt-6*-astra*",       ExternalTokenRates(inputPerM: 10.00, outputPerM: 50.00, cacheWritePerM: 12.50,  cacheWrite1hPerM: 20.00, cacheReadPerM: 1.00)),
+        ("gpt-6.2-sol*",        ExternalTokenRates(inputPerM: 2.00,  outputPerM: 10.00, cacheWritePerM: 2.50,   cacheWrite1hPerM: 4.00,  cacheReadPerM: 0.10)),
+        ("gpt-6.1-sol*",        ExternalTokenRates(inputPerM: 2.00,  outputPerM: 10.00, cacheWritePerM: 2.50,   cacheWrite1hPerM: 4.00,  cacheReadPerM: 0.10)),
+        ("gpt-6*-sol*",         ExternalTokenRates(inputPerM: 2.00,  outputPerM: 10.00, cacheWritePerM: 2.50,   cacheWrite1hPerM: 4.00,  cacheReadPerM: 0.20)),
+        ("gpt-5.6-sol*",        ExternalTokenRates(inputPerM: 5.00,  outputPerM: 30.00, cacheWritePerM: 6.25,   cacheWrite1hPerM: 10.00, cacheReadPerM: 0.50)),
+        ("gpt-5.4-mini*",       ExternalTokenRates(inputPerM: 0.75,  outputPerM: 4.50,  cacheWritePerM: 0.9375, cacheWrite1hPerM: 1.50,  cacheReadPerM: 0.075)),
+        ("gpt-5.4*",            ExternalTokenRates(inputPerM: 2.50,  outputPerM: 15.00, cacheWritePerM: 3.125,  cacheWrite1hPerM: 5.00,  cacheReadPerM: 0.25)),
+        ("gpt-5.3*",            ExternalTokenRates(inputPerM: 1.75,  outputPerM: 14.00, cacheWritePerM: 2.1875, cacheWrite1hPerM: 3.50,  cacheReadPerM: 0.175)),
+        ("gpt-5.2*",            ExternalTokenRates(inputPerM: 1.75,  outputPerM: 14.00, cacheWritePerM: 2.1875, cacheWrite1hPerM: 3.50,  cacheReadPerM: 0.175)),
+        ("gpt-5.1-codex-mini*", ExternalTokenRates(inputPerM: 0.25,  outputPerM: 2.00,  cacheWritePerM: 0.3125, cacheWrite1hPerM: 0.50,  cacheReadPerM: 0.025)),
+        ("gpt-5.1*",            ExternalTokenRates(inputPerM: 1.25,  outputPerM: 10.00, cacheWritePerM: 1.5625, cacheWrite1hPerM: 2.50,  cacheReadPerM: 0.125)),
+        ("gpt-5-mini*",         ExternalTokenRates(inputPerM: 0.25,  outputPerM: 2.00,  cacheWritePerM: 0.3125, cacheWrite1hPerM: 0.50,  cacheReadPerM: 0.025)),
+        ("gpt-5*",              ExternalTokenRates(inputPerM: 1.25,  outputPerM: 10.00, cacheWritePerM: 1.5625, cacheWrite1hPerM: 2.50,  cacheReadPerM: 0.125)),
+        ("codex-mini*",         ExternalTokenRates(inputPerM: 0.25,  outputPerM: 2.00,  cacheWritePerM: 0.3125, cacheWrite1hPerM: 0.50,  cacheReadPerM: 0.025)),
+        ("codex*",              ExternalTokenRates(inputPerM: 1.75,  outputPerM: 14.00, cacheWritePerM: 2.1875, cacheWrite1hPerM: 3.50,  cacheReadPerM: 0.175)),
+        ("claude-fable-5-2*",   ExternalTokenRates(inputPerM: 8.00,  outputPerM: 40.00, cacheWritePerM: 10.00,  cacheWrite1hPerM: 16.00, cacheReadPerM: 0.20)),
+        ("claude-fable*",       ExternalTokenRates(inputPerM: 10.00, outputPerM: 50.00, cacheWritePerM: 12.50,  cacheWrite1hPerM: 20.00, cacheReadPerM: 1.00)),
+        ("claude-opus-5-5*",    ExternalTokenRates(inputPerM: 4.00,  outputPerM: 20.00, cacheWritePerM: 5.00,   cacheWrite1hPerM: 8.00,  cacheReadPerM: 0.20)),
+        ("claude-opus*",        ExternalTokenRates(inputPerM: 5.00,  outputPerM: 25.00, cacheWritePerM: 6.25,   cacheWrite1hPerM: 10.00, cacheReadPerM: 0.50)),
+        ("claude-sonnet*",      ExternalTokenRates(inputPerM: 3.00,  outputPerM: 15.00, cacheWritePerM: 3.75,   cacheWrite1hPerM: 6.00,  cacheReadPerM: 0.30)),
+        ("claude-haiku*",       ExternalTokenRates(inputPerM: 1.00,  outputPerM: 5.00,  cacheWritePerM: 1.25,   cacheWrite1hPerM: 2.00,  cacheReadPerM: 0.10)),
+    ]
+
+    private static let dotProviderPrefixes: Set<String> = [
+        "aws", "anthropic", "bedrock", "vertex_ai", "azure_ai", "perplexity",
+        "us", "eu", "au", "apac", "global",
+    ]
+
+    private static func stripDotProviderPrefixes(_ raw: String) -> String {
+        var cur = raw
+        while let dot = cur.firstIndex(of: ".") {
+            let head = cur[..<dot].lowercased()
+            if dotProviderPrefixes.contains(head) {
+                cur = String(cur[cur.index(after: dot)...])
+            } else {
+                break
+            }
+        }
+        return cur
+    }
+
+    public static func lookupRates(
+        for modelStr: String,
+        source: AgentSource,
+        pricing: NativePricingCatalog = .fallback
+    ) -> ExternalTokenRates {
+        let trimmed = CoreKit.trim(modelStr)
+        if !trimmed.isEmpty {
+            if let hit = pricing.lookupLiteLLMPricing(trimmed) {
+                return ExternalTokenRates(from: hit)
+            }
+            let dotStripped = stripDotProviderPrefixes(trimmed)
+            if dotStripped != trimmed, let hit = pricing.lookupLiteLLMPricing(dotStripped) {
+                return ExternalTokenRates(from: hit)
+            }
+            let lower = trimmed.lowercased()
+            let bareSlash = lower.lastIndex(of: "/").map { String(lower[lower.index(after: $0)...]) } ?? lower
+            let bare = stripDotProviderPrefixes(bareSlash)
+            let bareHyphen = bare.contains("claude") ? bare.replacingOccurrences(of: ".", with: "-") : bare
+            for (pat, rates) in fallbackFamilyPricing {
+                if NativePricingCatalog.fnmatchCase(bare, pattern: pat)
+                    || NativePricingCatalog.fnmatchCase(bareHyphen, pattern: pat)
+                    || NativePricingCatalog.fnmatchCase(lower, pattern: pat) {
+                    return rates
+                }
+            }
+        }
+        let bucket = ExternalModelBucket.classify(trimmed, source: source)
+        return fallbackBucketPricing[bucket] ?? fallbackBucketPricing[.externalOther]!
     }
 }

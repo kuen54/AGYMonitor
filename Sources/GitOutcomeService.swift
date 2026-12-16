@@ -50,6 +50,10 @@ final class GitOutcomeService {
         let repoRoot: String
         let gitStamp: GitStamp
         let rangeKey: String
+        // P1-02: Include exact absolute [start, end) epoch bounds so TZ switches on identical rangeKey
+        // (e.g. "month:2026-12" UTC vs Asia/Shanghai) never return stale cached commit counts!
+        let windowStartEpoch: Int64
+        let windowEndEpoch: Int64
     }
 
     private let homeDir: String
@@ -78,6 +82,7 @@ final class GitOutcomeService {
     func queryOutcomesAsync(
         workspaces: [WorkspaceUsage],
         window: GitOutcomeQueryWindow,
+        localPathsByName: [String: Set<String>]? = nil,
         isCurrent: (@Sendable () -> Bool)? = nil,
         completion: @escaping ([String: WorkspaceGitOutcome]) -> Void
     ) {
@@ -94,7 +99,12 @@ final class GitOutcomeService {
 
         queue.async { [weak self] in
             guard let self, isCurrent?() ?? true else { return }
-            let outcomes = self.queryOutcomesSync(workspaces: topWorkspaces, window: window, isCurrent: isCurrent)
+            let outcomes = self.queryOutcomesSync(
+                workspaces: topWorkspaces,
+                window: window,
+                localPathsByName: localPathsByName,
+                isCurrent: isCurrent
+            )
             guard isCurrent?() ?? true else { return }
             DispatchQueue.main.async {
                 guard isCurrent?() ?? true else { return }
@@ -103,15 +113,33 @@ final class GitOutcomeService {
         }
     }
 
+    /// Synchronous test seam for evaluating exact in-memory local repo root matching without global timers.
+    func queryOutcomesSyncForTesting(
+        workspaces: [WorkspaceUsage],
+        window: GitOutcomeQueryWindow,
+        localPathsByName: [String: Set<String>]? = nil
+    ) -> [String: WorkspaceGitOutcome] {
+        queue.sync {
+            queryOutcomesSync(
+                workspaces: Array(workspaces.prefix(Self.maxWorkspaces)),
+                window: window,
+                localPathsByName: localPathsByName,
+                isCurrent: nil
+            )
+        }
+    }
+
     // MARK: - Background Evaluation (`queue` only)
 
     private func queryOutcomesSync(
         workspaces: [WorkspaceUsage],
         window: GitOutcomeQueryWindow,
+        localPathsByName: [String: Set<String>]?,
         isCurrent: (@Sendable () -> Bool)?
     ) -> [String: WorkspaceGitOutcome] {
-        let needsResolver = workspaces.contains { !$0.name.isEmpty && $0.name != "unknown" && $0.name != "~" }
-        let candidatesByName = needsResolver ? loadWorkspaceCandidatesCached() : [:]
+        let needsFallbackResolver = (localPathsByName == nil)
+            && workspaces.contains { !$0.name.isEmpty && $0.name != "unknown" && $0.name != "~" }
+        let candidatesByName = needsFallbackResolver ? loadWorkspaceCandidatesCached() : [:]
 
         var results: [String: WorkspaceGitOutcome] = [:]
         results.reserveCapacity(workspaces.count)
@@ -123,6 +151,7 @@ final class GitOutcomeService {
             if let outcome = evaluateWorkspace(
                 name: ws.name,
                 window: window,
+                explicitLocalPaths: localPathsByName,
                 candidatesByName: candidatesByName,
                 isCurrent: isCurrent
             ) {
@@ -135,47 +164,155 @@ final class GitOutcomeService {
     private func evaluateWorkspace(
         name: String,
         window: GitOutcomeQueryWindow,
+        explicitLocalPaths: [String: Set<String>]?,
         candidatesByName: [String: [WorkspaceCandidate]],
         isCurrent: (@Sendable () -> Bool)?
     ) -> WorkspaceGitOutcome? {
         guard !name.isEmpty, name != "unknown", name != "~" else {
-            return WorkspaceGitOutcome(workspaceName: name, status: .nonGitDirectory)
+            return WorkspaceGitOutcome(workspaceName: name, status: .nonGitDirectory, hasVerifiedMatchingRepoRoot: false)
         }
 
-        guard let resolved = selectBestCandidate(for: name, in: candidatesByName) else {
-            return WorkspaceGitOutcome(workspaceName: name, status: .nonGitDirectory)
-        }
+        let repoRoot: String
+        let isAmbiguousRepoName: Bool
+        let hasVerifiedMatchingRepoRoot: Bool
 
-        guard resolved.exists else {
-            return WorkspaceGitOutcome(workspaceName: name, status: .missingDirectory)
-        }
+        if let explicitMap = explicitLocalPaths {
+            // Strict P0-07 provenance: resolve Git root EXCLUSIVELY from in-memory local cost-contributing paths
+            // for the active effective scope (NEVER attach an unrelated AGY same-basename repo to Codex/historical names!).
+            let contributingPaths = explicitMap[name] ?? []
+            guard !contributingPaths.isEmpty else {
+                return WorkspaceGitOutcome(
+                    workspaceName: name,
+                    status: .nonGitDirectory,
+                    isAmbiguousRepoName: false,
+                    hasVerifiedMatchingRepoRoot: false
+                )
+            }
 
-        let stdPath = Self.standardizePath(resolved.path)
-        guard !stdPath.isEmpty, stdPath != standardizedHomeDir else {
-            return WorkspaceGitOutcome(workspaceName: name, status: .nonGitDirectory)
-        }
+            var resolvedRoots = Set<String>()
+            var existingCount = 0
+            var missingCount = 0
+            var nonGitCount = 0
 
-        guard let rawTopLevel = AppFS.gitTopLevel(for: stdPath) else {
-            return WorkspaceGitOutcome(workspaceName: name, status: .nonGitDirectory)
-        }
-        let repoRoot = Self.standardizePath(rawTopLevel)
-        guard !repoRoot.isEmpty, repoRoot != standardizedHomeDir else {
-            return WorkspaceGitOutcome(workspaceName: name, status: .nonGitDirectory)
+            for rawPath in contributingPaths.sorted() {
+                let stdPath = Self.standardizePath(rawPath)
+                guard !stdPath.isEmpty, stdPath != standardizedHomeDir else {
+                    nonGitCount += 1
+                    continue
+                }
+                guard AppFS.isDir(stdPath) else {
+                    missingCount += 1
+                    continue
+                }
+                existingCount += 1
+                if let rawTop = AppFS.gitTopLevel(for: stdPath) {
+                    let root = Self.standardizePath(rawTop)
+                    if !root.isEmpty && root != standardizedHomeDir {
+                        resolvedRoots.insert(root)
+                    } else {
+                        nonGitCount += 1
+                    }
+                } else {
+                    nonGitCount += 1
+                }
+            }
+
+            if existingCount == 0 && missingCount > 0 {
+                return WorkspaceGitOutcome(
+                    workspaceName: name,
+                    status: .missingDirectory,
+                    isAmbiguousRepoName: false,
+                    hasVerifiedMatchingRepoRoot: false
+                )
+            }
+            if resolvedRoots.count > 1 {
+                // Multiple distinct local Git roots share this display name in the active scope:
+                // omit misleading single-repo commits & mark ambiguous!
+                return WorkspaceGitOutcome(
+                    workspaceName: name,
+                    status: .nonGitDirectory,
+                    isAmbiguousRepoName: true,
+                    hasVerifiedMatchingRepoRoot: false
+                )
+            }
+            guard let onlyRoot = resolvedRoots.first else {
+                return WorkspaceGitOutcome(
+                    workspaceName: name,
+                    status: .nonGitDirectory,
+                    isAmbiguousRepoName: false,
+                    hasVerifiedMatchingRepoRoot: false
+                )
+            }
+            repoRoot = onlyRoot
+            isAmbiguousRepoName = false
+            // Verified only when EVERY contributing local path resolves cleanly into this single Git root!
+            hasVerifiedMatchingRepoRoot = (missingCount == 0 && nonGitCount == 0)
+        } else {
+            // Legacy fallback without cost-path provenance: never claim verified root match for $/commit.
+            guard let resolved = selectBestCandidate(for: name, in: candidatesByName) else {
+                return WorkspaceGitOutcome(workspaceName: name, status: .nonGitDirectory, hasVerifiedMatchingRepoRoot: false)
+            }
+            guard resolved.exists else {
+                return WorkspaceGitOutcome(workspaceName: name, status: .missingDirectory, hasVerifiedMatchingRepoRoot: false)
+            }
+            let stdPath = Self.standardizePath(resolved.path)
+            guard !stdPath.isEmpty, stdPath != standardizedHomeDir else {
+                return WorkspaceGitOutcome(workspaceName: name, status: .nonGitDirectory, hasVerifiedMatchingRepoRoot: false)
+            }
+            guard let rawTopLevel = AppFS.gitTopLevel(for: stdPath) else {
+                return WorkspaceGitOutcome(workspaceName: name, status: .nonGitDirectory, hasVerifiedMatchingRepoRoot: false)
+            }
+            let root = Self.standardizePath(rawTopLevel)
+            guard !root.isEmpty, root != standardizedHomeDir else {
+                return WorkspaceGitOutcome(workspaceName: name, status: .nonGitDirectory, hasVerifiedMatchingRepoRoot: false)
+            }
+            var distinctRepoRoots: Set<String> = [root]
+            if let allCandidates = candidatesByName[name], allCandidates.count > 1 {
+                for cand in allCandidates where AppFS.isDir(cand.path) {
+                    let s = Self.standardizePath(cand.path)
+                    guard !s.isEmpty, s != standardizedHomeDir, s != stdPath else { continue }
+                    if let top = AppFS.gitTopLevel(for: s) {
+                        let r = Self.standardizePath(top)
+                        if !r.isEmpty && r != standardizedHomeDir {
+                            distinctRepoRoots.insert(r)
+                            if distinctRepoRoots.count > 1 { break }
+                        }
+                    }
+                }
+            }
+            repoRoot = root
+            isAmbiguousRepoName = distinctRepoRoots.count > 1
+            hasVerifiedMatchingRepoRoot = false
         }
 
         guard let gitStamp = readGitStamp(repoRoot: repoRoot) else {
-            return WorkspaceGitOutcome(workspaceName: name, status: .nonGitDirectory)
+            return WorkspaceGitOutcome(
+                workspaceName: name,
+                status: .nonGitDirectory,
+                isAmbiguousRepoName: isAmbiguousRepoName,
+                hasVerifiedMatchingRepoRoot: false
+            )
         }
 
-        let cacheKey = CacheKey(repoRoot: repoRoot, gitStamp: gitStamp, rangeKey: window.rangeKey)
+        let cacheKey = CacheKey(
+            repoRoot: repoRoot,
+            gitStamp: gitStamp,
+            rangeKey: window.rangeKey,
+            windowStartEpoch: Int64(floor(window.startDate.timeIntervalSince1970)),
+            windowEndEpoch: Int64(floor(window.endDate.timeIntervalSince1970))
+        )
         if let hit = outcomeCache.get(cacheKey) {
-            return hit.workspaceName == name ? hit : WorkspaceGitOutcome(
+            return (hit.workspaceName == name
+                    && hit.isAmbiguousRepoName == isAmbiguousRepoName
+                    && hit.hasVerifiedMatchingRepoRoot == hasVerifiedMatchingRepoRoot) ? hit : WorkspaceGitOutcome(
                 workspaceName: name,
                 status: hit.status,
                 commitCount: hit.commitCount,
                 insertions: hit.insertions,
                 deletions: hit.deletions,
-                hasUncommittedChanges: hit.hasUncommittedChanges
+                hasUncommittedChanges: hit.hasUncommittedChanges,
+                isAmbiguousRepoName: isAmbiguousRepoName,
+                hasVerifiedMatchingRepoRoot: hasVerifiedMatchingRepoRoot
             )
         }
 
@@ -226,9 +363,11 @@ final class GitOutcomeService {
             commitCount: parsed.commitCount,
             insertions: parsed.insertions,
             deletions: parsed.deletions,
-            hasUncommittedChanges: hasUncommitted
+            hasUncommittedChanges: hasUncommitted,
+            isAmbiguousRepoName: isAmbiguousRepoName,
+            hasVerifiedMatchingRepoRoot: hasVerifiedMatchingRepoRoot
         )
-        // Cache commit-bearing outcomes strictly by gitStamp; 0-commit repos re-check working-tree dirtiness on next explicit probe.
+        // Cache commit-bearing outcomes strictly by (repoRoot, gitStamp, rangeKey); 0-commit repos re-check working-tree dirtiness.
         if parsed.commitCount > 0 {
             outcomeCache.set(outcome, for: cacheKey)
         }

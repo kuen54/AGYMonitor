@@ -7,21 +7,41 @@ private func scannerPosixStat(_ path: String, _ out: inout Darwin.stat) -> Int32
 // MARK: - Self-Contained Read-Only SQLite Helper (Zero AppKit / ProcessRunner Coupling)
 
 private enum ScannerSQLite {
-    static func withReadOnly<T>(at path: String, _ body: (OpaquePointer) -> T?) -> T? {
+    enum ReadOnlyAttempt<T> {
+        case ok(T)
+        case retryNextURI
+        case abortIOError
+    }
+
+    static func withReadOnlyOutcome<T>(at path: String, _ body: (OpaquePointer) -> ReadOnlyAttempt<T>) -> T? {
         let flags = SQLITE_OPEN_READONLY | SQLITE_OPEN_URI | SQLITE_OPEN_NOMUTEX
         for (idx, uri) in AGYLocator.sqliteReadOnlyURIs(forPath: path).enumerated() {
             var db: OpaquePointer?
             if sqlite3_open_v2(uri, &db, flags, nil) == SQLITE_OK, let opened = db {
                 if idx == 0 { sqlite3_busy_timeout(opened, 200) }
                 _ = sqlite3_exec(opened, "PRAGMA cache_size = -256; PRAGMA temp_store = MEMORY; PRAGMA mmap_size = 0;", nil, nil, nil)
-                let res = body(opened)
+                let attempt = body(opened)
                 sqlite3_close_v2(opened)
-                if let valid = res { return valid }
+                switch attempt {
+                case .ok(let valid):
+                    return valid
+                case .retryNextURI:
+                    continue
+                case .abortIOError:
+                    return nil
+                }
             } else if let opened = db {
                 sqlite3_close_v2(opened)
             }
         }
         return nil
+    }
+
+    static func withReadOnly<T>(at path: String, _ body: (OpaquePointer) -> T?) -> T? {
+        withReadOnlyOutcome(at: path) { db in
+            if let valid = body(db) { return .ok(valid) }
+            return .retryNextURI
+        }
     }
 
     static func tableColumns(in db: OpaquePointer, table: String) -> Set<String>? {
@@ -62,11 +82,12 @@ private enum ScannerSQLite {
     }
 }
 
-// MARK: - Zero-Python Native Usage Scanner Shell (mmap + POSIX dir/stat + Read-Only SQLite + v3 Cache)
+// MARK: - Zero-Python Native Usage Scanner Shell (mmap + POSIX dir/stat + Read-Only SQLite + v4 Cache)
 
 final class NativeUsageScanner: @unchecked Sendable {
     static let shared = NativeUsageScanner()
-    static let scanCacheFileName = "scan-cache-v3.bin"
+    static let scanCacheFileName = "scan-cache-v4.bin"
+    private static let legacyV3ScanCacheFileName = "scan-cache-v3.bin"
     static let workspaceCacheFileName = "workspace-cache-v3.bin"
     static let pricingCacheFileName = "litellm_pricing.json"
     static let pricingBackoffFileName = "litellm_pricing.json.backoff"
@@ -80,6 +101,10 @@ final class NativeUsageScanner: @unchecked Sendable {
 
     let homeDir: String
 
+    /// Test-only hook for injecting `sqlite3_blob_read` return codes on >32 KiB streaming rows (`nil` in production).
+    /// Parameters: `(blobHandle, dst, byteCount, offset, windowIndex)` -> SQLite return code (e.g. `SQLITE_OK`, `SQLITE_IOERR`).
+    var sqliteBlobReadHook: ((_ blob: OpaquePointer, _ dst: UnsafeMutableRawPointer, _ length: Int32, _ offset: Int32, _ windowIndex: Int) -> Int32)?
+
     // MARK: - Internal Memoization & State (Protected by Locks)
 
     private struct SurfaceRoot {
@@ -89,15 +114,31 @@ final class NativeUsageScanner: @unchecked Sendable {
     }
 
     private struct FileStatInfo {
+        let dev: dev_t
         let inode: UInt64
         let mtimeNs: Int64
         let mtimeSec: Double
+        let ctimeNs: Int64
         let birthSec: Double?
         let size: Int64
         let mode: mode_t
+        let uid: uid_t
+        let gid: gid_t
+        let flags: UInt32
 
         var isRegularFile: Bool { (mode & S_IFMT) == S_IFREG }
         var isDirectory: Bool { (mode & S_IFMT) == S_IFDIR }
+
+        var readableStamp: ReadableStatStamp {
+            ReadableStatStamp(
+                dev: dev,
+                ctimeNs: ctimeNs,
+                mode: mode & 0o7777,
+                uid: uid,
+                gid: gid,
+                flags: flags
+            )
+        }
     }
 
     private struct DBStampKey: Hashable {
@@ -190,43 +231,47 @@ final class NativeUsageScanner: @unchecked Sendable {
 
     private struct ScanCacheSlot {
         let path: String
-        let pathUTF8: [UInt8]
+        let pathOffset: Int
+        let pathLen: Int
         let pathHash: UInt64
-        let firstTsUTCEpoch: Int?
+        let convIdHash: UInt64
         let entry: NativeParsedFileEntry
     }
 
     private final class ScanCacheIndex {
         let files: [String: NativeParsedFileEntry]
+        let pathBytes: [UInt8]
         let slots: [ScanCacheSlot]
         let byInode: [UInt64: Int]
         let byInodeOverflow: [UInt64: [Int]]
         let byPathHash: [UInt64: Int]
         let byPathHashOverflow: [UInt64: [Int]]
+        private var lazyByPath: [String: Int]? = nil
+        private var lazyFirstTsEpoch: [Int: Int] = [:]
+        private let lazyLock = NSLock()
 
         init(files: [String: NativeParsedFileEntry]) {
             self.files = files
+            var flatPaths: [UInt8] = []
+            flatPaths.reserveCapacity(files.count &* 112)
             var slotArr: [ScanCacheSlot] = []
             slotArr.reserveCapacity(files.count)
             var inodeMap: [UInt64: Int] = [:]
             inodeMap.reserveCapacity(files.count)
             var inodeOv: [UInt64: [Int]] = [:]
             var pathHashMap: [UInt64: Int] = [:]
-            pathHashMap.reserveCapacity(files.count)
             var pathHashOv: [UInt64: [Int]] = [:]
 
             for (path, entry) in files {
                 let idx = slotArr.count
-                let utf8 = Array(path.utf8)
-                let pHash = utf8.withUnsafeBufferPointer { NativeUsageScanner.fnv1a64($0) }
-                let firstEp = entry.firstTs.flatMap { NativeScannerLogic.parseISOTimestamp($0)?.epochSec }
-                slotArr.append(ScanCacheSlot(path: path, pathUTF8: utf8, pathHash: pHash, firstTsUTCEpoch: firstEp, entry: entry))
-                if let prev = pathHashMap[pHash] {
-                    if pathHashOv[pHash] == nil { pathHashOv[pHash] = [prev, idx] }
-                    else { pathHashOv[pHash]!.append(idx) }
-                } else {
-                    pathHashMap[pHash] = idx
+                let off = flatPaths.count
+                let pHash: UInt64 = AppDate.withReadOnlyUTF8(path) { buf in
+                    flatPaths.append(contentsOf: buf)
+                    return NativeUsageScanner.fnv1a64(buf)
                 }
+                let cHash: UInt64 = AppDate.withReadOnlyUTF8(entry.convId) { NativeUsageScanner.fastHash64($0) }
+                let len = flatPaths.count &- off
+                slotArr.append(ScanCacheSlot(path: path, pathOffset: off, pathLen: len, pathHash: pHash, convIdHash: cHash, entry: entry))
                 if entry.inode != 0 {
                     if let prev = inodeMap[entry.inode] {
                         if inodeOv[entry.inode] == nil { inodeOv[entry.inode] = [prev, idx] }
@@ -234,19 +279,57 @@ final class NativeUsageScanner: @unchecked Sendable {
                     } else {
                         inodeMap[entry.inode] = idx
                     }
+                } else {
+                    if let prev = pathHashMap[pHash] {
+                        if pathHashOv[pHash] == nil { pathHashOv[pHash] = [prev, idx] }
+                        else { pathHashOv[pHash]!.append(idx) }
+                    } else {
+                        pathHashMap[pHash] = idx
+                    }
                 }
             }
+            self.pathBytes = flatPaths
             self.slots = slotArr
             self.byInode = inodeMap
             self.byInodeOverflow = inodeOv
             self.byPathHash = pathHashMap
             self.byPathHashOverflow = pathHashOv
         }
+
+        func firstTsUTCEpoch(forSlot sIdx: Int) -> Int? {
+            lazyLock.lock()
+            if let cached = lazyFirstTsEpoch[sIdx] {
+                lazyLock.unlock()
+                return cached == Int.min ? nil : cached
+            }
+            lazyLock.unlock()
+            let parsed = slots[sIdx].entry.firstTs.flatMap { NativeScannerLogic.parseISOTimestamp($0)?.epochSec }
+            lazyLock.lock()
+            lazyFirstTsEpoch[sIdx] = parsed ?? Int.min
+            lazyLock.unlock()
+            return parsed
+        }
+
+        func lookupByPath(_ path: String) -> Int? {
+            lazyLock.lock()
+            defer { lazyLock.unlock() }
+            if let map = lazyByPath {
+                return map[path]
+            }
+            var map: [String: Int] = [:]
+            map.reserveCapacity(slots.count)
+            for (i, s) in slots.enumerated() {
+                map[s.path] = i
+            }
+            lazyByPath = map
+            return map[path]
+        }
     }
 
     private struct DiscoveredItem {
         let file: NativeDiscoveredFile
         let cacheHitSlotIdx: Int?
+        let dbAccessFailed: Bool
     }
 
     private struct DiscoveryResult {
@@ -255,6 +338,49 @@ final class NativeUsageScanner: @unchecked Sendable {
         let staleKeys: [String]
         let skippedEncryptedPB: Int
         let fsSig: FSSig
+        let failedDirectoryCount: Int
+        let failedFileCount: Int
+    }
+
+    private static func buildScanDiagnostics(
+        discoveredItems: Int,
+        failedResolveFiles: Int,
+        failedDiscoveryFiles: Int,
+        failedDirs: Int,
+        missingDateRanges: [String] = []
+    ) -> SourceScanDiagnostics {
+        let totalFailedFiles = max(0, failedResolveFiles) &+ max(0, failedDiscoveryFiles)
+        let clampedDirs = max(0, failedDirs)
+        let readable = max(0, discoveredItems &- max(0, failedResolveFiles))
+        let discoveredTotal = discoveredItems &+ max(0, failedDiscoveryFiles)
+        if totalFailedFiles == 0 && clampedDirs == 0 && missingDateRanges.isEmpty {
+            return SourceScanDiagnostics(
+                status: .complete,
+                discoveredFileCount: discoveredTotal,
+                readableFileCount: readable,
+                failedFileCount: 0,
+                failedDirectoryCount: 0,
+                missingDateRanges: []
+            )
+        }
+        if readable == 0 && (totalFailedFiles > 0 || clampedDirs > 0) {
+            return SourceScanDiagnostics(
+                status: .failed,
+                discoveredFileCount: discoveredTotal,
+                readableFileCount: 0,
+                failedFileCount: totalFailedFiles,
+                failedDirectoryCount: clampedDirs,
+                missingDateRanges: missingDateRanges
+            )
+        }
+        return SourceScanDiagnostics(
+            status: .partial,
+            discoveredFileCount: discoveredTotal,
+            readableFileCount: readable,
+            failedFileCount: totalFailedFiles,
+            failedDirectoryCount: clampedDirs,
+            missingDateRanges: missingDateRanges
+        )
     }
 
     private struct RangeResponseCacheKey: Hashable {
@@ -285,6 +411,9 @@ final class NativeUsageScanner: @unchecked Sendable {
     private let stateLock = NSLock()
     private let pricingLock = NSLock()
     private let largeBlobFallbackLock = NSLock()
+    private let attrBulkBufLock = NSLock()
+    private var attrBulkScratchPtr: UnsafeMutableRawPointer? = nil
+    private static let attrBulkScratchBytes = 196_608
 
     private var memScanCacheKey: ScanCacheMemKey?
     private var memScanCacheIndex: ScanCacheIndex?
@@ -306,20 +435,43 @@ final class NativeUsageScanner: @unchecked Sendable {
         let dirEntries: [(offset: Int, len: Int, dType: UInt8)]
     }
 
+    private struct DevInodeKey: Hashable {
+        let dev: dev_t
+        let inode: UInt64
+    }
+
+    private struct ReadableStatStamp: Equatable {
+        let dev: dev_t
+        let ctimeNs: Int64
+        let mode: mode_t
+        let uid: uid_t
+        let gid: gid_t
+        let flags: UInt32
+    }
+
     private var rangeResponseCache: [RangeResponseCacheKey: NativeScanReport] = [:]
     private var rangeCLIBytesCache: [RangeResponseCacheKey: Data] = [:]
     private var rangeResponseOrder: [RangeResponseCacheKey] = []
     private var yearResponseCache: [YearResponseCacheKey: [String: DayTimeUsage]] = [:]
     private var yearResponseOrder: [YearResponseCacheKey] = []
+    private var memConvSnapshotCreds: (euid: uid_t, egid: gid_t)?
     private var memConvSnapshots: [String: (sigLo: UInt64, sigHi: UInt64, count: Int, snap: ConversationsDirSnapshot)] = [:]
     private var memBrainListings: [String: BrainDirListing] = [:]
+    private var memReadableCreds: (euid: uid_t, egid: gid_t)?
+    private var memReadableInodes: [DevInodeKey: ReadableStatStamp] = [:]
 
     init(homeDir: String = NSHomeDirectory()) {
         self.homeDir = Self.stripTrailingSlash(homeDir)
     }
 
+    deinit {
+        if let ptr = attrBulkScratchPtr {
+            ptr.deallocate()
+        }
+    }
+
     /// Releases transient in-memory scan/pricing/workspace caches when the app sits idle in the background.
-    /// Disk caches (`scan-cache-v3.bin`, `workspace-cache-v3.bin`, `litellm_pricing.json`) remain intact for ~1.5ms reload.
+    /// Disk caches (`scan-cache-v4.bin`, `workspace-cache-v3.bin`, `litellm_pricing.json`) remain intact for ~1.5ms reload.
     func trimIdleMemory() {
         stateLock.withLock {
             memScanCacheKey = nil
@@ -331,13 +483,22 @@ final class NativeUsageScanner: @unchecked Sendable {
             rangeResponseOrder.removeAll(keepingCapacity: false)
             yearResponseCache.removeAll(keepingCapacity: false)
             yearResponseOrder.removeAll(keepingCapacity: false)
+            memConvSnapshotCreds = nil
             memConvSnapshots.removeAll(keepingCapacity: false)
             memBrainListings.removeAll(keepingCapacity: false)
+            memReadableCreds = nil
+            memReadableInodes.removeAll(keepingCapacity: false)
         }
         pricingLock.withLock {
             memPricingKey = nil
             memPricingFileKey = nil
             memPricingCatalog = nil
+        }
+        attrBulkBufLock.withLock {
+            if let ptr = attrBulkScratchPtr {
+                ptr.deallocate()
+                attrBulkScratchPtr = nil
+            }
         }
         _ = sqlite3_release_memory(Int32.max)
         malloc_zone_pressure_relief(nil, 0)
@@ -371,6 +532,35 @@ final class NativeUsageScanner: @unchecked Sendable {
         )?.report
     }
 
+    func scanRangeOutcome(
+        _ rangeSpec: String,
+        dataDirs: [String]? = nil,
+        cacheDir: String? = nil,
+        projectFilter: String? = nil,
+        includeSessions: Bool = false,
+        useCache: Bool = true,
+        offline: Bool = false,
+        gapMinutes: Int = NativeScannerLogic.defaultGapMinutes,
+        now: Date = Date(),
+        timeZone: TimeZone? = nil
+    ) -> (report: NativeScanReport?, diagnostics: SourceScanDiagnostics) {
+        guard let core = scanRangeCore(
+            rangeSpec,
+            dataDirs: dataDirs,
+            cacheDir: cacheDir,
+            projectFilter: projectFilter,
+            includeSessions: includeSessions,
+            useCache: useCache,
+            offline: offline,
+            gapMinutes: gapMinutes,
+            now: now,
+            timeZone: timeZone
+        ) else {
+            return (nil, .failedAll(missingDateRanges: [rangeSpec]))
+        }
+        return core.diagnostics.isFailed ? (nil, core.diagnostics) : (core.report, core.diagnostics)
+    }
+
     private func scanRangeCore(
         _ rangeSpec: String,
         dataDirs: [String]? = nil,
@@ -382,7 +572,7 @@ final class NativeUsageScanner: @unchecked Sendable {
         gapMinutes: Int = NativeScannerLogic.defaultGapMinutes,
         now: Date = Date(),
         timeZone: TimeZone? = nil
-    ) -> (report: NativeScanReport, respKey: RangeResponseCacheKey, eligibleForRespCache: Bool)? {
+    ) -> (report: NativeScanReport, diagnostics: SourceScanDiagnostics, respKey: RangeResponseCacheKey, eligibleForRespCache: Bool)? {
         guard gapMinutes >= 1 else { return nil }
         let tz = resolveTimeZone(timeZone)
         guard let range = NativeScannerLogic.resolveRangeSpec(rangeSpec, now: now, timeZone: tz) else { return nil }
@@ -390,16 +580,51 @@ final class NativeUsageScanner: @unchecked Sendable {
         let resolvedCacheDir = resolveCacheDir(cacheDir)
         let scanCachePath = Self.joinPath(resolvedCacheDir, Self.scanCacheFileName)
         let tzStamp = NativeScannerLogic.timeZoneStamp(for: tz)
+
+        let needColdCacheLoad = useCache && stateLock.withLock {
+            memScanCacheKey?.cachePath != scanCachePath
+                || memScanCacheKey?.gapMinutes != gapMinutes
+                || memScanCacheKey?.tzStamp != tzStamp
+                || memScanCacheIndex == nil
+        }
+
+        var asyncCacheIndex: ScanCacheIndex? = nil
+        let cacheGroup: DispatchGroup? = needColdCacheLoad ? DispatchGroup() : nil
+        if let cg = cacheGroup {
+            cg.enter()
+            DispatchQueue.global(qos: .userInitiated).async {
+                asyncCacheIndex = self.loadScanCacheIndex(cachePath: scanCachePath, gapMinutes: gapMinutes, tzStamp: tzStamp)
+                cg.leave()
+            }
+        }
+
         let (pricing, pricingStamp) = loadPricing(cacheDir: resolvedCacheDir, offline: offline, now: now)
-        let surfaces = resolveSurfaceRoots(dataDirs: dataDirs)
+        let (surfaces, rootFailedDirs) = resolveSurfaceRoots(dataDirs: dataDirs)
         let (wsMap, wsSig) = loadWorkspaceMapWithSig(dataDirs: dataDirs, cacheDir: useCache ? resolvedCacheDir : nil)
+
+        var prefetchedConvOutcomes: [String: (snapshot: ConversationsDirSnapshot, failedDirectoryCount: Int)]? = nil
+        if cacheGroup != nil {
+            var map: [String: (snapshot: ConversationsDirSnapshot, failedDirectoryCount: Int)] = [:]
+            for s in surfaces {
+                if let croot = s.conversationsDir, map[croot] == nil {
+                    map[croot] = loadConversationsDirSnapshot(croot)
+                }
+            }
+            prefetchedConvOutcomes = map
+        }
 
         let normProject = CoreKit.nonEmpty(projectFilter)
         let projLower = normProject?.lowercased() ?? ""
 
-        let cacheIndex: ScanCacheIndex? = useCache
-            ? loadScanCacheIndex(cachePath: scanCachePath, gapMinutes: gapMinutes, tzStamp: tzStamp)
-            : nil
+        let cacheIndex: ScanCacheIndex?
+        if let cg = cacheGroup {
+            cg.wait()
+            cacheIndex = asyncCacheIndex
+        } else {
+            cacheIndex = useCache
+                ? loadScanCacheIndex(cachePath: scanCachePath, gapMinutes: gapMinutes, tzStamp: tzStamp)
+                : nil
+        }
 
         let discovery = discoverFiles(
             surfaces: surfaces,
@@ -410,7 +635,8 @@ final class NativeUsageScanner: @unchecked Sendable {
             projectFilterLower: projLower,
             useCache: useCache,
             cacheIndex: cacheIndex,
-            hasCustomDataDirs: dataDirs != nil
+            hasCustomDataDirs: dataDirs != nil,
+            prefetchedConvOutcomes: prefetchedConvOutcomes
         )
 
         let staleKeys = discovery.staleKeys
@@ -430,15 +656,23 @@ final class NativeUsageScanner: @unchecked Sendable {
             fsSig: discovery.fsSig
         )
 
-        if useCache && allCacheHits && staleKeys.isEmpty {
-            if let hit = stateLock.withLock({ rangeResponseCache[respKey] }) {
-                return (hit, respKey, true)
+        let totalFailedDirs = rootFailedDirs &+ discovery.failedDirectoryCount
+        if useCache && allCacheHits && staleKeys.isEmpty && totalFailedDirs == 0 && discovery.failedFileCount == 0 {
+            if let hit = stateLock.withLock({ rangeResponseCache[respKey] }), hit.diagnostics.filesFailed == 0 {
+                let diag = Self.buildScanDiagnostics(
+                    discoveredItems: discovery.items.count,
+                    failedResolveFiles: 0,
+                    failedDiscoveryFiles: 0,
+                    failedDirs: 0
+                )
+                return (hit, diag, respKey, true)
             }
         }
 
         var cacheFiles = cacheIndex?.files ?? [:]
         let resolved = resolveEntries(
             discovery.items,
+            workspaceMap: wsMap,
             cacheIndex: cacheIndex,
             useCache: useCache,
             cacheFiles: &cacheFiles,
@@ -447,6 +681,15 @@ final class NativeUsageScanner: @unchecked Sendable {
             gapMinutes: gapMinutes,
             tzStamp: tzStamp,
             timeZone: tz
+        )
+
+        let totalFailedFiles = discovery.failedFileCount &+ resolved.filesFailed
+        let diagnostics = Self.buildScanDiagnostics(
+            discoveredItems: discovery.items.count,
+            failedResolveFiles: resolved.filesFailed,
+            failedDiscoveryFiles: discovery.failedFileCount,
+            failedDirs: totalFailedDirs,
+            missingDateRanges: (totalFailedFiles > 0 || totalFailedDirs > 0) ? [rangeSpec] : []
         )
 
         let report = NativeScannerLogic.aggregate(
@@ -461,19 +704,19 @@ final class NativeUsageScanner: @unchecked Sendable {
             cacheHits: resolved.cacheHits,
             cacheMisses: resolved.cacheMisses,
             cachePruned: resolved.cachePruned,
-            filesFailed: resolved.filesFailed,
+            filesFailed: totalFailedFiles,
             cacheActive: useCache,
             timeZone: tz
         )
 
-        let eligible = useCache && allCacheHits && resolved.cachePruned == 0
+        let eligible = useCache && allCacheHits && resolved.cachePruned == 0 && diagnostics.isComplete
         if eligible {
             storeRangeResponse(report, for: respKey)
         }
-        return (report, respKey, eligible)
+        return (report, diagnostics, respKey, eligible)
     }
 
-    func scanYearTimeIntervals(
+    func scanYearTimeOutcome(
         year: Int,
         dataDirs: [String]? = nil,
         cacheDir: String? = nil,
@@ -481,7 +724,7 @@ final class NativeUsageScanner: @unchecked Sendable {
         useCache: Bool = true,
         gapMinutes: Int = NativeScannerLogic.defaultGapMinutes,
         timeZone: TimeZone? = nil
-    ) -> (year: Int, gapMinutes: Int, days: [String: DayTimeUsage])? {
+    ) -> (year: Int, gapMinutes: Int, days: [String: DayTimeUsage], diagnostics: SourceScanDiagnostics)? {
         guard gapMinutes >= 1, (1970...9998).contains(year) else { return nil }
         let tz = resolveTimeZone(timeZone)
         let spec = String(format: "%04d-01-01:%04d-12-31", year, year)
@@ -490,7 +733,7 @@ final class NativeUsageScanner: @unchecked Sendable {
         let resolvedCacheDir = resolveCacheDir(cacheDir)
         let scanCachePath = Self.joinPath(resolvedCacheDir, Self.scanCacheFileName)
         let tzStamp = NativeScannerLogic.timeZoneStamp(for: tz)
-        let surfaces = resolveSurfaceRoots(dataDirs: dataDirs)
+        let (surfaces, rootFailedDirs) = resolveSurfaceRoots(dataDirs: dataDirs)
 
         let normProject = CoreKit.nonEmpty(projectFilter)
         let projLower = normProject?.lowercased() ?? ""
@@ -528,15 +771,23 @@ final class NativeUsageScanner: @unchecked Sendable {
             fsSig: discovery.fsSig
         )
 
-        if useCache && allCacheHits && staleKeys.isEmpty {
+        let totalFailedDirs = rootFailedDirs &+ discovery.failedDirectoryCount
+        if useCache && allCacheHits && staleKeys.isEmpty && totalFailedDirs == 0 && discovery.failedFileCount == 0 {
             if let hit = stateLock.withLock({ yearResponseCache[respKey] }) {
-                return (year: year, gapMinutes: gapMinutes, days: hit)
+                let diag = Self.buildScanDiagnostics(
+                    discoveredItems: discovery.items.count,
+                    failedResolveFiles: 0,
+                    failedDiscoveryFiles: 0,
+                    failedDirs: 0
+                )
+                return (year: year, gapMinutes: gapMinutes, days: hit, diagnostics: diag)
             }
         }
 
         var cacheFiles = cacheIndex?.files ?? [:]
         let resolved = resolveEntries(
             discovery.items,
+            workspaceMap: wsMap,
             cacheIndex: cacheIndex,
             useCache: useCache,
             cacheFiles: &cacheFiles,
@@ -547,6 +798,18 @@ final class NativeUsageScanner: @unchecked Sendable {
             timeZone: tz
         )
 
+        let totalFailedFiles = discovery.failedFileCount &+ resolved.filesFailed
+        let diagnostics = Self.buildScanDiagnostics(
+            discoveredItems: discovery.items.count,
+            failedResolveFiles: resolved.filesFailed,
+            failedDiscoveryFiles: discovery.failedFileCount,
+            failedDirs: totalFailedDirs,
+            missingDateRanges: (totalFailedFiles > 0 || totalFailedDirs > 0) ? ["\(year)"] : []
+        )
+        if diagnostics.isFailed {
+            return (year: year, gapMinutes: gapMinutes, days: [:], diagnostics: diagnostics)
+        }
+
         let days = NativeScannerLogic.aggregateYearTimeIntervals(
             entries: resolved.entries,
             year: year,
@@ -554,10 +817,31 @@ final class NativeUsageScanner: @unchecked Sendable {
             timeZone: tz
         )
 
-        if useCache && allCacheHits && resolved.cachePruned == 0 {
+        if useCache && allCacheHits && resolved.cachePruned == 0 && diagnostics.isComplete {
             storeYearResponse(days, for: respKey)
         }
-        return (year: year, gapMinutes: gapMinutes, days: days)
+        return (year: year, gapMinutes: gapMinutes, days: days, diagnostics: diagnostics)
+    }
+
+    func scanYearTimeIntervals(
+        year: Int,
+        dataDirs: [String]? = nil,
+        cacheDir: String? = nil,
+        projectFilter: String? = nil,
+        useCache: Bool = true,
+        gapMinutes: Int = NativeScannerLogic.defaultGapMinutes,
+        timeZone: TimeZone? = nil
+    ) -> (year: Int, gapMinutes: Int, days: [String: DayTimeUsage])? {
+        guard let out = scanYearTimeOutcome(
+            year: year,
+            dataDirs: dataDirs,
+            cacheDir: cacheDir,
+            projectFilter: projectFilter,
+            useCache: useCache,
+            gapMinutes: gapMinutes,
+            timeZone: timeZone
+        ), !out.diagnostics.isFailed else { return nil }
+        return (year: out.year, gapMinutes: out.gapMinutes, days: out.days)
     }
 
     func scanYearTime(
@@ -830,15 +1114,28 @@ final class NativeUsageScanner: @unchecked Sendable {
 
     // MARK: - Surface Discovery (100% Parity with reference_scanner.py)
 
-    private func resolveSurfaceRoots(dataDirs: [String]?) -> [SurfaceRoot] {
+    private func resolveSurfaceRoots(dataDirs: [String]?) -> (roots: [SurfaceRoot], failedDirectoryCount: Int) {
         var roots: [SurfaceRoot] = []
         var seen = Set<String>()
+        var failedDirCount = 0
+
+        func checkDir(_ path: String) -> Bool {
+            switch Self.posixStatOutcome(path) {
+            case .entry(let info):
+                return info.isDirectory
+            case .absent:
+                return false
+            case .error:
+                failedDirCount &+= 1
+                return false
+            }
+        }
 
         func add(_ label: String, _ brainDir: String, _ convDir: String?) {
-            guard Self.isDirectory(brainDir) else { return }
+            guard checkDir(brainDir) else { return }
             let real = Self.realPath(of: brainDir)
             if seen.insert(real).inserted {
-                let validConv = convDir.flatMap { Self.isDirectory($0) ? Self.stripTrailingSlash($0) : nil }
+                let validConv = convDir.flatMap { checkDir($0) ? Self.stripTrailingSlash($0) : nil }
                 roots.append(SurfaceRoot(name: label, brainDir: Self.stripTrailingSlash(brainDir), conversationsDir: validConv))
             }
         }
@@ -861,28 +1158,40 @@ final class NativeUsageScanner: @unchecked Sendable {
                 let root = AGYLocator.surfaceRoot(home: homeDir, surface: surface)
                 add(surface.rawValue, Self.joinPath(root, "brain"), Self.joinPath(root, "conversations"))
             }
-            return roots
+            return (roots, failedDirCount)
         }
 
         for rawDir in eff {
             let d = Self.stripTrailingSlash(expandPath(rawDir))
-            guard Self.isDirectory(d) else { continue }
+            guard checkDir(d) else { continue }
             var matched = false
             for surface in AGYSurface.allCases {
                 let sn = surface.rawValue
                 let sub = Self.joinPath(d, sn)
                 let subBrain = Self.joinPath(sub, "brain")
                 let subConv = Self.joinPath(sub, "conversations")
-                if Self.isDirectory(subBrain) || Self.isDirectory(subConv) {
+                let hasSubBrain = checkDir(subBrain)
+                let hasSubConv = checkDir(subConv)
+                if hasSubBrain || hasSubConv {
                     matched = true
-                    add(sn, subBrain, subConv)
+                    if hasSubBrain {
+                        let real = Self.realPath(of: subBrain)
+                        if seen.insert(real).inserted {
+                            roots.append(SurfaceRoot(name: sn, brainDir: Self.stripTrailingSlash(subBrain), conversationsDir: hasSubConv ? Self.stripTrailingSlash(subConv) : nil))
+                        }
+                    }
                 }
             }
             if !matched {
                 let dBrain = Self.joinPath(d, "brain")
                 let name = Self.pathName(d)
-                if Self.isDirectory(dBrain) {
-                    add(name.isEmpty ? "custom" : name, dBrain, Self.joinPath(d, "conversations"))
+                if checkDir(dBrain) {
+                    let real = Self.realPath(of: dBrain)
+                    if seen.insert(real).inserted {
+                        let convPath = Self.joinPath(d, "conversations")
+                        let validConv = checkDir(convPath) ? Self.stripTrailingSlash(convPath) : nil
+                        roots.append(SurfaceRoot(name: name.isEmpty ? "custom" : name, brainDir: Self.stripTrailingSlash(dBrain), conversationsDir: validConv))
+                    }
                 } else {
                     let parent = Self.pathParent(d)
                     let parentName = Self.pathName(parent)
@@ -890,11 +1199,15 @@ final class NativeUsageScanner: @unchecked Sendable {
                         ? parentName
                         : (name.isEmpty ? "custom" : name)
                     let conv = (name == "brain") ? Self.joinPath(parent, "conversations") : nil
-                    add(label, d, conv)
+                    let real = Self.realPath(of: d)
+                    if seen.insert(real).inserted {
+                        let validConv = conv.flatMap { checkDir($0) ? Self.stripTrailingSlash($0) : nil }
+                        roots.append(SurfaceRoot(name: label, brainDir: Self.stripTrailingSlash(d), conversationsDir: validConv))
+                    }
                 }
             }
         }
-        return roots
+        return (roots, failedDirCount)
     }
 
     // MARK: - Workspace Map (conversation_summaries.db + conversation_metadata.json, Memoized)
@@ -1130,6 +1443,33 @@ final class NativeUsageScanner: @unchecked Sendable {
     }
 
     @inline(__always)
+    private static func fastHash64(_ bytes: UnsafeBufferPointer<UInt8>) -> UInt64 {
+        let count = bytes.count
+        guard let base = bytes.baseAddress, count > 0 else { return 0x9E37_79B9_7F4A_7C15 }
+        let raw = UnsafeRawPointer(base)
+        var h: UInt64 = 0x9E37_79B9_7F4A_7C15 ^ UInt64(bitPattern: Int64(count))
+        var i = 0
+        while i &+ 8 <= count {
+            let w = raw.advanced(by: i).loadUnaligned(as: UInt64.self)
+            h = (h ^ w) &* 0xBF58_476D_1CE4_E5B9
+            h ^= h >> 31
+            i &+= 8
+        }
+        if i < count {
+            var tail: UInt64 = 0
+            var sh: UInt64 = 0
+            while i < count {
+                tail |= UInt64(base[i]) << sh
+                sh &+= 8
+                i &+= 1
+            }
+            h = (h ^ tail) &* 0x94D0_49BB_1331_11EB
+            h ^= h >> 31
+        }
+        return h
+    }
+
+    @inline(__always)
     private static func fnv1a64Path3(
         _ a: UnsafeBufferPointer<UInt8>,
         _ b: UnsafePointer<UInt8>,
@@ -1155,15 +1495,44 @@ final class NativeUsageScanner: @unchecked Sendable {
         let matchedSlotIdx: Int?
     }
 
-    private struct ConversationsDirSnapshot {
-        var dbMap: [String: (mtimeNs: Int64, size: Int64)] = [:]
-        var walMap: [String: (mtimeNs: Int64, size: Int64)] = [:]
-        var pbStems: [String] = []
-        var pbStemHashes: Set<UInt64> = []
+    private struct ConvFileEntry {
+        let stem: String
+        let stemOffset: Int
+        let stemLen: Int
+        let mtimeNs: Int64
+        let size: Int64
+        /// 0 = unreadable (`R_OK` denied), 1 = readable (`R_OK` granted), 2 = unknown (must probe via `readableSnapshot` + `access`).
+        let readableState: UInt8
     }
 
-    private func loadConversationsDirSnapshot(_ croot: String) -> ConversationsDirSnapshot {
+    private struct ConversationsDirSnapshot {
+        var stemsBuf: [UInt8] = []
+        var dbMap: [String: ConvFileEntry] = [:]
+        var dbByHash: [UInt64: ConvFileEntry] = [:]
+        var dbHashCollisions: Set<UInt64> = []
+        var walMap: [String: ConvFileEntry] = [:]
+        var walByHash: [UInt64: ConvFileEntry] = [:]
+        var walHashCollisions: Set<UInt64> = []
+        var pbStems: [String] = []
+        var pbSet: Set<String> = []
+        var pbByHash: [UInt64: (offset: Int, len: Int)] = [:]
+        var pbHashCollisions: Set<UInt64> = []
+        var pbStemHashes: Set<UInt64> = []
+        var dbStatFailedStems: Set<String> = []
+        var walStatFailedStems: Set<String> = []
+    }
+
+    private func loadConversationsDirSnapshot(_ croot: String) -> (snapshot: ConversationsDirSnapshot, failedDirectoryCount: Int) {
+        let curEuid = Darwin.geteuid()
+        let curEgid = Darwin.getegid()
         let fd = Darwin.open(croot, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+        if fd < 0 {
+            let err = errno
+            if err == ENOENT || err == ENOTDIR {
+                return (ConversationsDirSnapshot(), 0)
+            }
+            return (ConversationsDirSnapshot(), 1)
+        }
         if fd >= 0 {
             defer { Darwin.close(fd) }
             var al = attrlist()
@@ -1172,6 +1541,7 @@ final class NativeUsageScanner: @unchecked Sendable {
                 | attrgroup_t(ATTR_CMN_NAME)
                 | attrgroup_t(ATTR_CMN_OBJTYPE)
                 | attrgroup_t(ATTR_CMN_MODTIME)
+                | attrgroup_t(ATTR_CMN_USERACCESS)
             al.fileattr = attrgroup_t(ATTR_FILE_DATALENGTH)
 
             struct RawEntry {
@@ -1181,15 +1551,32 @@ final class NativeUsageScanner: @unchecked Sendable {
                 let mtimeNs: Int64
                 let fsize: Int64
                 let stemHash: UInt64
+                let readableState: UInt8
             }
+
+            let warmCached: (sigLo: UInt64, sigHi: UInt64, count: Int, snap: ConversationsDirSnapshot)? = stateLock.withLock {
+                if let creds = memConvSnapshotCreds, creds.euid == curEuid, creds.egid == curEgid {
+                    return memConvSnapshots[croot]
+                }
+                memConvSnapshotCreds = (curEuid, curEgid)
+                memConvSnapshots.removeAll(keepingCapacity: true)
+                return nil
+            }
+            let hasWarmSnapshot = warmCached != nil
 
             var bulkFailed = false
             var sigLo: UInt64 = 0
             var sigHi: UInt64 = 0
             var fastCount = 0
-            let hasWarmSnapshot = stateLock.withLock { memConvSnapshots[croot] != nil }
+            var warmMatches = hasWarmSnapshot
+            var seenDBCount = 0
+            var seenWALCount = 0
+            var seenPBCount = 0
+            var sawStatFailedOrSymlink = false
             var rawEntries: [RawEntry] = []
             var stemsBuf: [UInt8] = []
+            var dbStatFailedStems = Set<String>()
+            var walStatFailedStems = Set<String>()
             if !hasWarmSnapshot {
                 rawEntries.reserveCapacity(512)
                 stemsBuf.reserveCapacity(16_384)
@@ -1200,9 +1587,19 @@ final class NativeUsageScanner: @unchecked Sendable {
                 sigLo = 0
                 sigHi = 0
                 fastCount = 0
-                withUnsafeTemporaryAllocation(of: UInt8.self, capacity: 131_072) { buf in
-                    let base = UnsafeMutableRawPointer(buf.baseAddress!)
-                    let bufLen = buf.count
+                warmMatches = !collectEntries && (warmCached != nil)
+                seenDBCount = 0
+                seenWALCount = 0
+                seenPBCount = 0
+                sawStatFailedOrSymlink = false
+                if collectEntries {
+                    rawEntries.removeAll(keepingCapacity: true)
+                    stemsBuf.removeAll(keepingCapacity: true)
+                    dbStatFailedStems.removeAll(keepingCapacity: false)
+                    walStatFailedStems.removeAll(keepingCapacity: false)
+                }
+                let warmSnap = warmCached?.snap
+                let runWithBuf: (UnsafeMutableRawPointer, Int) -> Void = { base, bufLen in
                     while true {
                         let count = Darwin.getattrlistbulk(fdUse, &al, base, bufLen, 0)
                         if count < 0 { bulkFailed = true; break }
@@ -1215,11 +1612,21 @@ final class NativeUsageScanner: @unchecked Sendable {
                             var cur = ptr.advanced(by: 4 + MemoryLayout<attribute_set_t>.size)
 
                             var namePtr: UnsafePointer<UInt8>? = nil
+                            var nameCPtr: UnsafePointer<CChar>? = nil
                             var nameLen = 0
                             if (ret.commonattr & attrgroup_t(ATTR_CMN_NAME)) != 0 {
                                 let ref = cur.loadUnaligned(as: attrreference_t.self)
                                 let cPtr = cur.advanced(by: Int(ref.attr_dataoffset)).assumingMemoryBound(to: CChar.self)
-                                nameLen = Int(strlen(cPtr))
+                                var rawAttrLen = Int(ref.attr_length)
+                                if rawAttrLen > 0 {
+                                    while rawAttrLen > 0 && cPtr[rawAttrLen &- 1] == 0 {
+                                        rawAttrLen &-= 1
+                                    }
+                                    nameLen = rawAttrLen
+                                } else {
+                                    nameLen = Int(strlen(cPtr))
+                                }
+                                nameCPtr = cPtr
                                 namePtr = UnsafeRawPointer(cPtr).assumingMemoryBound(to: UInt8.self)
                                 cur = cur.advanced(by: MemoryLayout<attrreference_t>.size)
                             }
@@ -1234,6 +1641,13 @@ final class NativeUsageScanner: @unchecked Sendable {
                                 mtimeNs = Int64(ts.tv_sec) &* 1_000_000_000 &+ Int64(ts.tv_nsec)
                                 cur = cur.advanced(by: MemoryLayout<timespec>.size)
                             }
+                            var hasUserAccess = false
+                            var userAccess: UInt32 = 0
+                            if (ret.commonattr & attrgroup_t(ATTR_CMN_USERACCESS)) != 0 {
+                                userAccess = cur.loadUnaligned(as: UInt32.self)
+                                hasUserAccess = true
+                                cur = cur.advanced(by: MemoryLayout<UInt32>.size)
+                            }
                             var fsize: Int64 = 0
                             if (ret.fileattr & attrgroup_t(ATTR_FILE_DATALENGTH)) != 0 {
                                 fsize = cur.loadUnaligned(as: off_t.self)
@@ -1242,32 +1656,164 @@ final class NativeUsageScanner: @unchecked Sendable {
                             if let nb = namePtr, nameLen > 3 {
                                 var kind: UInt8 = 0
                                 var sLen = 0
+                                var entryMtimeNs = mtimeNs
+                                var entrySize = fsize
+                                var readableState: UInt8 = hasUserAccess ? (((userAccess & UInt32(R_OK)) != 0) ? 1 : 0) : 2
+
                                 if nb[nameLen &- 3] == 0x2E && nb[nameLen &- 2] == 0x64 && nb[nameLen &- 1] == 0x62 {
                                     if objType == fsobj_type_t(VREG.rawValue) {
                                         kind = 1
                                         sLen = nameLen &- 3
+                                    } else if objType == fsobj_type_t(VLNK.rawValue), let cp = nameCPtr {
+                                        sawStatFailedOrSymlink = true
+                                        warmMatches = false
+                                        var lnkSt = Darwin.stat()
+                                        if Darwin.fstatat(fdUse, cp, &lnkSt, 0) == 0 {
+                                            if (lnkSt.st_mode & S_IFMT) == S_IFREG {
+                                                kind = 1
+                                                sLen = nameLen &- 3
+                                                entryMtimeNs = Int64(lnkSt.st_mtimespec.tv_sec) &* 1_000_000_000 &+ Int64(lnkSt.st_mtimespec.tv_nsec)
+                                                entrySize = Int64(lnkSt.st_size)
+                                                readableState = (Darwin.faccessat(fdUse, cp, R_OK, 0) == 0) ? 1 : 0
+                                            }
+                                        } else {
+                                            let err = errno
+                                            if err != ENOENT && err != ENOTDIR && err != ELOOP && collectEntries {
+                                                let stem = String(decoding: UnsafeBufferPointer(start: nb, count: nameLen &- 3), as: UTF8.self)
+                                                dbStatFailedStems.insert(stem)
+                                            }
+                                        }
                                     }
                                 } else if nameLen > 7,
                                           nb[nameLen &- 7] == 0x2E && nb[nameLen &- 6] == 0x64 && nb[nameLen &- 5] == 0x62
                                               && nb[nameLen &- 4] == 0x2D && nb[nameLen &- 3] == 0x77 && nb[nameLen &- 2] == 0x61 && nb[nameLen &- 1] == 0x6C {
-                                    kind = 2
-                                    sLen = nameLen &- 7
+                                    if objType == fsobj_type_t(VLNK.rawValue), let cp = nameCPtr {
+                                        sawStatFailedOrSymlink = true
+                                        warmMatches = false
+                                        var lnkSt = Darwin.stat()
+                                        if Darwin.fstatat(fdUse, cp, &lnkSt, 0) == 0 {
+                                            kind = 2
+                                            sLen = nameLen &- 7
+                                            entryMtimeNs = Int64(lnkSt.st_mtimespec.tv_sec) &* 1_000_000_000 &+ Int64(lnkSt.st_mtimespec.tv_nsec)
+                                            entrySize = Int64(lnkSt.st_size)
+                                            readableState = (Darwin.faccessat(fdUse, cp, R_OK, 0) == 0) ? 1 : 0
+                                        } else {
+                                            let err = errno
+                                            if err != ENOENT && err != ENOTDIR && err != ELOOP && collectEntries {
+                                                let stem = String(decoding: UnsafeBufferPointer(start: nb, count: nameLen &- 7), as: UTF8.self)
+                                                walStatFailedStems.insert(stem)
+                                            }
+                                        }
+                                    } else {
+                                        kind = 2
+                                        sLen = nameLen &- 7
+                                    }
                                 } else if nb[nameLen &- 3] == 0x2E && nb[nameLen &- 2] == 0x70 && nb[nameLen &- 1] == 0x62 {
                                     kind = 3
                                     sLen = nameLen &- 3
+                                    readableState = 1
                                 }
+
                                 if kind != 0 {
                                     let sBuf = UnsafeBufferPointer(start: nb, count: sLen)
-                                    let sh = Self.fnv1a64(sBuf)
-                                    let h1 = sh ^ (UInt64(kind) &* 0x9E37_79B9_7F4A_7C15) ^ UInt64(bitPattern: mtimeNs)
-                                    let h2 = (sh &* 0xBF58_476D_1CE4_E5B9) ^ UInt64(bitPattern: fsize)
+                                    let sh = (kind == 3) ? Self.fnv1a64(sBuf) : Self.fastHash64(sBuf)
+                                    let sh2 = (kind == 3) ? Self.fastHash64(sBuf) : Self.fnv1a64(sBuf)
+                                    let h1 = sh ^ (UInt64(kind) &* 0x9E37_79B9_7F4A_7C15) ^ UInt64(bitPattern: entryMtimeNs) ^ (UInt64(readableState) &* 0x517C_C1B7_2722_0A95)
+                                    let h2 = (sh2 &* 0xBF58_476D_1CE4_E5B9) ^ UInt64(bitPattern: entrySize) ^ (UInt64(sLen) &* 0x94D0_49BB_1331_11EB)
                                     sigLo = sigLo &+ h1
                                     sigHi ^= h2
                                     fastCount &+= 1
+
+                                    // Exact byte-level stem + metadata verification against cached snapshot (P1-1 + P1-3).
+                                    if !collectEntries && warmMatches, let ws = warmSnap {
+                                        if kind == 1 {
+                                            seenDBCount &+= 1
+                                            if !ws.dbHashCollisions.contains(sh) {
+                                                if let e = ws.dbByHash[sh],
+                                                   e.stemLen == sLen,
+                                                   e.mtimeNs == entryMtimeNs,
+                                                   e.size == entrySize,
+                                                   e.readableState == readableState,
+                                                   ws.stemsBuf.withUnsafeBufferPointer({ sb in
+                                                       guard let sbBase = sb.baseAddress else { return false }
+                                                       return memcmp(sbBase.advanced(by: e.stemOffset), nb, sLen) == 0
+                                                   }) {
+                                                    // Exact match
+                                                } else {
+                                                    warmMatches = false
+                                                }
+                                            } else {
+                                                let stemStr = String(decoding: sBuf, as: UTF8.self)
+                                                if let e = ws.dbMap[stemStr],
+                                                   e.mtimeNs == entryMtimeNs,
+                                                   e.size == entrySize,
+                                                   e.readableState == readableState {
+                                                    // Exact match
+                                                } else {
+                                                    warmMatches = false
+                                                }
+                                            }
+                                        } else if kind == 2 {
+                                            seenWALCount &+= 1
+                                            if !ws.walHashCollisions.contains(sh) {
+                                                if let e = ws.walByHash[sh],
+                                                   e.stemLen == sLen,
+                                                   e.mtimeNs == entryMtimeNs,
+                                                   e.size == entrySize,
+                                                   e.readableState == readableState,
+                                                   ws.stemsBuf.withUnsafeBufferPointer({ sb in
+                                                       guard let sbBase = sb.baseAddress else { return false }
+                                                       return memcmp(sbBase.advanced(by: e.stemOffset), nb, sLen) == 0
+                                                   }) {
+                                                    // Exact match
+                                                } else {
+                                                    warmMatches = false
+                                                }
+                                            } else {
+                                                let stemStr = String(decoding: sBuf, as: UTF8.self)
+                                                if let e = ws.walMap[stemStr],
+                                                   e.mtimeNs == entryMtimeNs,
+                                                   e.size == entrySize,
+                                                   e.readableState == readableState {
+                                                    // Exact match
+                                                } else {
+                                                    warmMatches = false
+                                                }
+                                            }
+                                        } else {
+                                            seenPBCount &+= 1
+                                            if !ws.pbHashCollisions.contains(sh) {
+                                                if let e = ws.pbByHash[sh],
+                                                   e.len == sLen,
+                                                   ws.stemsBuf.withUnsafeBufferPointer({ sb in
+                                                       guard let sbBase = sb.baseAddress else { return false }
+                                                       return memcmp(sbBase.advanced(by: e.offset), nb, sLen) == 0
+                                                   }) {
+                                                    // Exact match
+                                                } else {
+                                                    warmMatches = false
+                                                }
+                                            } else {
+                                                let stemStr = String(decoding: sBuf, as: UTF8.self)
+                                                if !ws.pbSet.contains(stemStr) {
+                                                    warmMatches = false
+                                                }
+                                            }
+                                        }
+                                    }
+
                                     if collectEntries {
                                         let off = stemsBuf.count
                                         stemsBuf.append(contentsOf: sBuf)
-                                        rawEntries.append(RawEntry(kind: kind, stemOffset: off, stemLen: sLen, mtimeNs: mtimeNs, fsize: fsize, stemHash: sh))
+                                        rawEntries.append(RawEntry(
+                                            kind: kind,
+                                            stemOffset: off,
+                                            stemLen: sLen,
+                                            mtimeNs: entryMtimeNs,
+                                            fsize: entrySize,
+                                            stemHash: sh,
+                                            readableState: readableState
+                                        ))
                                     }
                                 }
                             }
@@ -1275,17 +1821,36 @@ final class NativeUsageScanner: @unchecked Sendable {
                         }
                     }
                 }
+                if attrBulkBufLock.try() {
+                    defer { attrBulkBufLock.unlock() }
+                    let ptr: UnsafeMutableRawPointer
+                    if let existing = attrBulkScratchPtr {
+                        ptr = existing
+                    } else {
+                        ptr = UnsafeMutableRawPointer.allocate(byteCount: Self.attrBulkScratchBytes, alignment: 16)
+                        attrBulkScratchPtr = ptr
+                    }
+                    runWithBuf(ptr, Self.attrBulkScratchBytes)
+                } else {
+                    withUnsafeTemporaryAllocation(of: UInt8.self, capacity: Self.attrBulkScratchBytes) { buf in
+                        runWithBuf(UnsafeMutableRawPointer(buf.baseAddress!), buf.count)
+                    }
+                }
             }
 
             scanAttrList(collectEntries: !hasWarmSnapshot, into: fd)
 
             if !bulkFailed {
-                if let cached = stateLock.withLock({ () -> ConversationsDirSnapshot? in
-                    guard let hit = memConvSnapshots[croot],
-                          hit.sigLo == sigLo, hit.sigHi == sigHi, hit.count == fastCount else { return nil }
-                    return hit.snap
-                }) {
-                    return cached
+                if warmMatches,
+                   !sawStatFailedOrSymlink,
+                   let hit = warmCached,
+                   hit.sigLo == sigLo,
+                   hit.sigHi == sigHi,
+                   hit.count == fastCount,
+                   seenDBCount == hit.snap.dbMap.count,
+                   seenWALCount == hit.snap.walMap.count,
+                   seenPBCount == hit.snap.pbStems.count {
+                    return (hit.snap, 0)
                 }
 
                 if hasWarmSnapshot {
@@ -1305,47 +1870,178 @@ final class NativeUsageScanner: @unchecked Sendable {
                 let totalCount = rawEntries.count
 
                 var snap = ConversationsDirSnapshot()
+                snap.stemsBuf = stemsBuf
                 snap.dbMap.reserveCapacity(totalCount)
-                stemsBuf.withUnsafeBufferPointer { sb in
+                snap.dbByHash.reserveCapacity(totalCount)
+                snap.dbStatFailedStems = dbStatFailedStems
+                snap.walStatFailedStems = walStatFailedStems
+                snap.stemsBuf.withUnsafeBufferPointer { sb in
                     for re in rawEntries {
                         let stem = String(decoding: UnsafeBufferPointer(start: sb.baseAddress!.advanced(by: re.stemOffset), count: re.stemLen), as: UTF8.self)
                         if re.kind == 1 {
-                            snap.dbMap[stem] = (re.mtimeNs, re.fsize)
+                            let entry = ConvFileEntry(
+                                stem: stem,
+                                stemOffset: re.stemOffset,
+                                stemLen: re.stemLen,
+                                mtimeNs: re.mtimeNs,
+                                size: re.fsize,
+                                readableState: re.readableState
+                            )
+                            snap.dbMap[stem] = entry
+                            if snap.dbByHash.updateValue(entry, forKey: re.stemHash) != nil {
+                                snap.dbHashCollisions.insert(re.stemHash)
+                            }
                         } else if re.kind == 2 {
-                            snap.walMap[stem] = (re.mtimeNs, re.fsize)
+                            let entry = ConvFileEntry(
+                                stem: stem,
+                                stemOffset: re.stemOffset,
+                                stemLen: re.stemLen,
+                                mtimeNs: re.mtimeNs,
+                                size: re.fsize,
+                                readableState: re.readableState
+                            )
+                            snap.walMap[stem] = entry
+                            if snap.walByHash.updateValue(entry, forKey: re.stemHash) != nil {
+                                snap.walHashCollisions.insert(re.stemHash)
+                            }
                         } else {
                             snap.pbStems.append(stem)
+                            snap.pbSet.insert(stem)
+                            if snap.pbByHash.updateValue((re.stemOffset, re.stemLen), forKey: re.stemHash) != nil {
+                                snap.pbHashCollisions.insert(re.stemHash)
+                            }
                             snap.pbStemHashes.insert(re.stemHash)
                         }
                     }
                 }
-                stateLock.withLock {
-                    if memConvSnapshots.count >= 8 { memConvSnapshots.removeAll(keepingCapacity: true) }
-                    memConvSnapshots[croot] = (sigLo, sigHi, totalCount, snap)
+                if !sawStatFailedOrSymlink && dbStatFailedStems.isEmpty && walStatFailedStems.isEmpty {
+                    stateLock.withLock {
+                        if let creds = memConvSnapshotCreds, creds.euid == curEuid, creds.egid == curEgid {
+                            if memConvSnapshots.count >= 8 { memConvSnapshots.removeAll(keepingCapacity: true) }
+                            memConvSnapshots[croot] = (sigLo, sigHi, totalCount, snap)
+                        }
+                    }
+                } else {
+                    stateLock.withLock {
+                        _ = memConvSnapshots.removeValue(forKey: croot)
+                    }
                 }
-                return snap
+                return (snap, 0)
             }
         }
 
         // Fallback for non-standard filesystems without getattrlistbulk
         var snap = ConversationsDirSnapshot()
         let cprefix = Self.withTrailingSlash(croot)
-        Self.forEachDirEntry(at: croot) { name, _ in
+        let readableSnap: [DevInodeKey: ReadableStatStamp] = stateLock.withLock {
+            if let creds = memReadableCreds, creds.euid == curEuid, creds.egid == curEgid {
+                return memReadableInodes
+            }
+            memReadableCreds = (curEuid, curEgid)
+            memReadableInodes.removeAll(keepingCapacity: true)
+            return [:]
+        }
+        var verifiedReadable: [(DevInodeKey, ReadableStatStamp)] = []
+        var evictedReadable: [DevInodeKey] = []
+
+        func probeFallbackReadable(path: String, st: FileStatInfo) -> UInt8 {
+            let key = DevInodeKey(dev: st.dev, inode: st.inode)
+            let stamp = st.readableStamp
+            if readableSnap[key] == stamp { return 1 }
+            if Darwin.access(path, R_OK) == 0 {
+                verifiedReadable.append((key, stamp))
+                return 1
+            }
+            evictedReadable.append(key)
+            return 0
+        }
+
+        let dirOK = Self.forEachDirEntry(at: croot) { name, _ in
             if name.hasSuffix(".db") {
-                if let st = Self.posixStat(cprefix + name), st.isRegularFile {
-                    snap.dbMap[String(name.dropLast(3))] = (st.mtimeNs, st.size)
+                let stem = String(name.dropLast(3))
+                let fullPath = cprefix + name
+                switch Self.posixStatOutcome(fullPath) {
+                case .entry(let st):
+                    if st.isRegularFile {
+                        let readable = probeFallbackReadable(path: fullPath, st: st)
+                        let off = snap.stemsBuf.count
+                        let h: UInt64 = AppDate.withReadOnlyUTF8(stem) { buf in
+                            snap.stemsBuf.append(contentsOf: buf)
+                            return Self.fastHash64(buf)
+                        }
+                        let entry = ConvFileEntry(
+                            stem: stem,
+                            stemOffset: off,
+                            stemLen: snap.stemsBuf.count &- off,
+                            mtimeNs: st.mtimeNs,
+                            size: st.size,
+                            readableState: readable
+                        )
+                        snap.dbMap[stem] = entry
+                        if snap.dbByHash.updateValue(entry, forKey: h) != nil {
+                            snap.dbHashCollisions.insert(h)
+                        }
+                    }
+                case .absent:
+                    break
+                case .error:
+                    snap.dbStatFailedStems.insert(stem)
                 }
             } else if name.hasSuffix(".db-wal") {
-                if let st = Self.posixStat(cprefix + name) {
-                    snap.walMap[String(name.dropLast(7))] = (st.mtimeNs, st.size)
+                let stem = String(name.dropLast(7))
+                let fullPath = cprefix + name
+                switch Self.posixStatOutcome(fullPath) {
+                case .entry(let st):
+                    let readable = probeFallbackReadable(path: fullPath, st: st)
+                    let off = snap.stemsBuf.count
+                    let h: UInt64 = AppDate.withReadOnlyUTF8(stem) { buf in
+                        snap.stemsBuf.append(contentsOf: buf)
+                        return Self.fastHash64(buf)
+                    }
+                    let entry = ConvFileEntry(
+                        stem: stem,
+                        stemOffset: off,
+                        stemLen: snap.stemsBuf.count &- off,
+                        mtimeNs: st.mtimeNs,
+                        size: st.size,
+                        readableState: readable
+                    )
+                    snap.walMap[stem] = entry
+                    if snap.walByHash.updateValue(entry, forKey: h) != nil {
+                        snap.walHashCollisions.insert(h)
+                    }
+                case .absent:
+                    break
+                case .error:
+                    snap.walStatFailedStems.insert(stem)
                 }
             } else if name.hasSuffix(".pb") {
                 let stem = String(name.dropLast(3))
+                let off = snap.stemsBuf.count
+                let h: UInt64 = AppDate.withReadOnlyUTF8(stem) { buf in
+                    snap.stemsBuf.append(contentsOf: buf)
+                    return Self.fnv1a64(buf)
+                }
                 snap.pbStems.append(stem)
-                snap.pbStemHashes.insert(AppDate.withReadOnlyUTF8(stem) { Self.fnv1a64($0) })
+                snap.pbSet.insert(stem)
+                if snap.pbByHash.updateValue((off, snap.stemsBuf.count &- off), forKey: h) != nil {
+                    snap.pbHashCollisions.insert(h)
+                }
+                snap.pbStemHashes.insert(h)
             }
         }
-        return snap
+        if !verifiedReadable.isEmpty || !evictedReadable.isEmpty {
+            stateLock.withLock {
+                if let creds = memReadableCreds, creds.euid == curEuid, creds.egid == curEgid {
+                    if memReadableInodes.count >= 8_192 {
+                        memReadableInodes.removeAll(keepingCapacity: true)
+                    }
+                    for (k, s) in verifiedReadable { memReadableInodes[k] = s }
+                    for k in evictedReadable { memReadableInodes.removeValue(forKey: k) }
+                }
+            }
+        }
+        return (snap, dirOK ? 0 : 1)
     }
 
     private func discoverFiles(
@@ -1357,12 +2053,15 @@ final class NativeUsageScanner: @unchecked Sendable {
         projectFilterLower: String,
         useCache: Bool,
         cacheIndex: ScanCacheIndex?,
-        hasCustomDataDirs: Bool
+        hasCustomDataDirs: Bool,
+        prefetchedConvOutcomes: [String: (snapshot: ConversationsDirSnapshot, failedDirectoryCount: Int)]? = nil
     ) -> DiscoveryResult {
         var items: [DiscoveredItem] = []
         var allCacheHits = true
         var fsSig = FSSig()
         var skippedEncryptedPB = 0
+        var failedDirectoryCount = 0
+        var failedFileCount = 0
 
         let slotCount = cacheIndex?.slots.count ?? 0
         var seenSlots = slotCount > 0 ? [Bool](repeating: false, count: slotCount) : []
@@ -1370,13 +2069,53 @@ final class NativeUsageScanner: @unchecked Sendable {
 
         let tailBytes = Self.transcriptTailBytes // includes trailing NUL ("/.system_generated/logs/transcript.jsonl\0")
         let tailLenNoNull = tailBytes.count &- 1
+        let matchingWsCids: Set<String> = hasProjectFilter
+            ? Set(workspaceMap.compactMap { $0.value.lowercased().contains(projectFilterLower) ? $0.key : nil })
+            : []
+        let curEuid = Darwin.geteuid()
+        let curEgid = Darwin.getegid()
+        let readableSnapshot: [DevInodeKey: ReadableStatStamp] = stateLock.withLock {
+            if let creds = memReadableCreds, creds.euid == curEuid, creds.egid == curEgid {
+                return memReadableInodes
+            }
+            memReadableCreds = (curEuid, curEgid)
+            memReadableInodes.removeAll(keepingCapacity: true)
+            return [:]
+        }
+        var convVerifiedReadable: [(DevInodeKey, ReadableStatStamp)] = []
+        var convEvictedReadable: [DevInodeKey] = []
+
+        func checkConvFileReadableFallback(path: String) -> Bool {
+            switch Self.posixStatOutcome(path) {
+            case .absent:
+                return true
+            case .error:
+                return false
+            case .entry(let st):
+                let key = DevInodeKey(dev: st.dev, inode: st.inode)
+                let stamp = st.readableStamp
+                if readableSnapshot[key] == stamp { return true }
+                if Darwin.access(path, R_OK) == 0 {
+                    convVerifiedReadable.append((key, stamp))
+                    return true
+                }
+                convEvictedReadable.append(key)
+                return false
+            }
+        }
 
         for surface in surfaces {
-            let convSnap: ConversationsDirSnapshot = surface.conversationsDir.map(loadConversationsDirSnapshot) ?? ConversationsDirSnapshot()
+            let convOutcome: (snapshot: ConversationsDirSnapshot, failedDirectoryCount: Int) = surface.conversationsDir.map {
+                prefetchedConvOutcomes?[$0] ?? loadConversationsDirSnapshot($0)
+            } ?? (ConversationsDirSnapshot(), 0)
+            let convSnap = convOutcome.snapshot
+            if convOutcome.failedDirectoryCount > 0 {
+                failedDirectoryCount &+= convOutcome.failedDirectoryCount
+                allCacheHits = false
+            }
             let pbStems = convSnap.pbStems
             let pbStemHashes = convSnap.pbStemHashes
             let cprefix: String? = surface.conversationsDir.map(Self.withTrailingSlash)
-
             let needPBSet = !pbStems.isEmpty
 
             let bprefix = Self.withTrailingSlash(surface.brainDir)
@@ -1384,7 +2123,14 @@ final class NativeUsageScanner: @unchecked Sendable {
             let bprefixLen = bprefixUTF8.count
 
             let bfd = Darwin.open(surface.brainDir, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
-            guard bfd >= 0 else { continue }
+            if bfd < 0 {
+                let err = errno
+                if err != ENOENT && err != ENOTDIR {
+                    failedDirectoryCount &+= 1
+                    allCacheHits = false
+                }
+                continue
+            }
             defer { Darwin.close(bfd) }
 
             var bdirStat = Darwin.stat()
@@ -1406,6 +2152,8 @@ final class NativeUsageScanner: @unchecked Sendable {
                 let dupFd = Darwin.dup(bfd)
                 guard dupFd >= 0, let bdir = Darwin.fdopendir(dupFd) else {
                     if dupFd >= 0 { Darwin.close(dupFd) }
+                    failedDirectoryCount &+= 1
+                    allCacheHits = false
                     continue
                 }
                 defer { Darwin.closedir(bdir) }
@@ -1414,7 +2162,13 @@ final class NativeUsageScanner: @unchecked Sendable {
                 var localEntries: [(offset: Int, len: Int, dType: UInt8)] = []
                 localEntries.reserveCapacity(512)
 
-                while let entryPtr = Darwin.readdir(bdir) {
+                var readdirFailed = false
+                while true {
+                    errno = 0
+                    guard let entryPtr = Darwin.readdir(bdir) else {
+                        if errno != 0 { readdirFailed = true }
+                        break
+                    }
                     let dType = entryPtr.pointee.d_type
                     if dType != UInt8(DT_DIR) && dType != UInt8(DT_LNK) && dType != UInt8(DT_UNKNOWN) { continue }
                     let nameLen = Int(entryPtr.pointee.d_namlen)
@@ -1434,7 +2188,10 @@ final class NativeUsageScanner: @unchecked Sendable {
                 }
                 namesBuf = localNames
                 dirEntries = localEntries
-                if hasBDirStat {
+                if readdirFailed {
+                    failedDirectoryCount &+= 1
+                    allCacheHits = false
+                } else if hasBDirStat {
                     let listing = BrainDirListing(inode: bInode, mtimeNs: bMtimeNs, size: bSize, namesBuf: localNames, dirEntries: localEntries)
                     stateLock.withLock {
                         if memBrainListings.count >= 8 { memBrainListings.removeAll(keepingCapacity: true) }
@@ -1454,128 +2211,201 @@ final class NativeUsageScanner: @unchecked Sendable {
             var workerHits = [[BrainStatHit]](repeating: [], count: workerCount)
             var workerSeenSlots = [[Int]](repeating: [], count: workerCount)
             var workerPBMatches = [[(Int, Int)]](repeating: [], count: workerCount)
+            var workerFailedFiles = [Int](repeating: 0, count: workerCount)
+            var workerVerifiedReadable = [[(DevInodeKey, ReadableStatStamp)]](repeating: [], count: workerCount)
+            var workerEvictedReadable = [[DevInodeKey]](repeating: [], count: workerCount)
+            let surfaceNameMatchesFilter = hasProjectFilter && surface.name.lowercased().contains(projectFilterLower)
 
-            namesBuf.withUnsafeBufferPointer { nbuf in
-                dirEntries.withUnsafeBufferPointer { ebuf in
-                    bprefixUTF8.withUnsafeBufferPointer { pbuf in
-                        let scanSlice: (Int, Int, inout [BrainStatHit], inout [Int], inout [(Int, Int)]) -> Void = { lo, hi, hitsOut, seenOut, pbOut in
-                            var relBuf = [CChar](repeating: 0, count: 1024)
-                            for eIdx in lo..<hi {
-                                let de = ebuf[eIdx]
-                                let nl = de.len
-                                let namePtr = nbuf.baseAddress!.advanced(by: de.offset)
-                                for k in 0..<nl {
-                                    relBuf[k] = CChar(bitPattern: namePtr[k])
-                                }
-                                if de.dType != UInt8(DT_DIR) {
-                                    relBuf[nl] = 0
-                                    var dirSt = Darwin.stat()
-                                    guard Darwin.fstatat(bfd, relBuf, &dirSt, 0) == 0,
-                                          (dirSt.st_mode & S_IFMT) == S_IFDIR else { continue }
-                                }
-                                for k in 0..<tailBytes.count {
-                                    relBuf[nl &+ k] = CChar(bitPattern: tailBytes[k])
-                                }
-                                var rawSt = Darwin.stat()
-                                guard Darwin.fstatat(bfd, relBuf, &rawSt, 0) == 0,
-                                      rawSt.st_size > 0,
-                                      (rawSt.st_mode & S_IFMT) == S_IFREG else { continue }
-
-                                if needPBSet {
-                                    let cidHash = Self.fnv1a64(UnsafeBufferPointer(start: namePtr, count: nl))
-                                    if pbStemHashes.contains(cidHash) {
-                                        pbOut.append((de.offset, nl))
+            let flatPathStorage = cacheIndex?.pathBytes ?? []
+            flatPathStorage.withUnsafeBufferPointer { flatPtr in
+                let flatBase = flatPtr.baseAddress
+                namesBuf.withUnsafeBufferPointer { nbuf in
+                    dirEntries.withUnsafeBufferPointer { ebuf in
+                        bprefixUTF8.withUnsafeBufferPointer { pbuf in
+                            tailBytes.withUnsafeBufferPointer { tbuf in
+                                let tailBase = tbuf.baseAddress!
+                                let tailCount = tailBytes.count
+                                let scanSlice: (Int, Int, inout [BrainStatHit], inout [Int], inout [(Int, Int)], inout Int, inout [(DevInodeKey, ReadableStatStamp)], inout [DevInodeKey]) -> Void = { lo, hi, hitsOut, seenOut, pbOut, failedOut, verifiedOut, evictedOut in
+                                    @inline(__always) func cidMatchesProject(_ namePtr: UnsafePointer<UInt8>, _ nl: Int) -> Bool {
+                                        if !hasProjectFilter || surfaceNameMatchesFilter { return true }
+                                        let cidStr = String(decoding: UnsafeBufferPointer(start: namePtr, count: nl), as: UTF8.self)
+                                        return matchingWsCids.contains(cidStr) || cidStr.lowercased().contains(projectFilterLower)
                                     }
-                                }
-
-                                let inode = UInt64(rawSt.st_ino)
-                                let mtimeNs = Int64(rawSt.st_mtimespec.tv_sec) &* 1_000_000_000 &+ Int64(rawSt.st_mtimespec.tv_nsec)
-                                let mtimeSec = Double(rawSt.st_mtimespec.tv_sec) + Double(rawSt.st_mtimespec.tv_nsec) * 1e-9
-                                let size = Int64(rawSt.st_size)
-                                let fullLen = bprefixLen &+ nl &+ tailLenNoNull
-
-                                var matchedSlotIdx: Int? = nil
-                                if let idx = cacheIndex {
-                                    @inline(__always) func slotMatchesPath(_ sIdx: Int) -> Bool {
-                                        let slotUTF8 = idx.slots[sIdx].pathUTF8
-                                        guard slotUTF8.count == fullLen else { return false }
-                                        return slotUTF8.withUnsafeBufferPointer { sb -> Bool in
-                                            guard memcmp(sb.baseAddress!, pbuf.baseAddress!, bprefixLen) == 0 else { return false }
-                                            guard memcmp(sb.baseAddress!.advanced(by: bprefixLen), namePtr, nl) == 0 else { return false }
-                                            return relBuf.withUnsafeBufferPointer { rb in
-                                                memcmp(sb.baseAddress!.advanced(by: bprefixLen &+ nl), rb.baseAddress!.advanced(by: nl), tailLenNoNull) == 0
+                                    withUnsafeTemporaryAllocation(of: CChar.self, capacity: 1024) { relBuf in
+                                        let relBase = relBuf.baseAddress!
+                                        for eIdx in lo..<hi {
+                                            let de = ebuf[eIdx]
+                                            let nl = de.len
+                                            let namePtr = nbuf.baseAddress!.advanced(by: de.offset)
+                                            _ = Darwin.memcpy(relBase, namePtr, nl)
+                                            if de.dType != UInt8(DT_DIR) {
+                                                relBase[nl] = 0
+                                                var dirSt = Darwin.stat()
+                                                guard Darwin.fstatat(bfd, relBase, &dirSt, 0) == 0 else {
+                                                    let err = errno
+                                                    if err != ENOENT && err != ENOTDIR, cidMatchesProject(namePtr, nl) {
+                                                        failedOut &+= 1
+                                                    }
+                                                    continue
+                                                }
+                                                guard (dirSt.st_mode & S_IFMT) == S_IFDIR else { continue }
                                             }
-                                        }
-                                    }
-                                    if let firstIdx = idx.byInode[inode] {
-                                        if slotMatchesPath(firstIdx) {
-                                            matchedSlotIdx = firstIdx
-                                            seenOut.append(firstIdx)
-                                        } else if let ov = idx.byInodeOverflow[inode] {
-                                            for sIdx in ov where sIdx != firstIdx && slotMatchesPath(sIdx) {
-                                                matchedSlotIdx = sIdx
-                                                seenOut.append(sIdx)
-                                                break
+                                            _ = Darwin.memcpy(relBase.advanced(by: nl), tailBase, tailCount)
+                                            var rawSt = Darwin.stat()
+                                            guard Darwin.fstatat(bfd, relBase, &rawSt, 0) == 0 else {
+                                                let err = errno
+                                                if err != ENOENT && err != ENOTDIR, cidMatchesProject(namePtr, nl) {
+                                                    failedOut &+= 1
+                                                }
+                                                continue
                                             }
-                                        }
-                                    }
-                                    if matchedSlotIdx == nil && !idx.byPathHash.isEmpty {
-                                        let pHash = Self.fnv1a64Path3(pbuf, namePtr, nl, tailBytes, tailLenNoNull)
-                                        if let firstIdx = idx.byPathHash[pHash] {
-                                            if slotMatchesPath(firstIdx) {
-                                                matchedSlotIdx = firstIdx
-                                                seenOut.append(firstIdx)
-                                            } else if let ov = idx.byPathHashOverflow[pHash] {
-                                                for sIdx in ov where sIdx != firstIdx && slotMatchesPath(sIdx) {
-                                                    matchedSlotIdx = sIdx
-                                                    seenOut.append(sIdx)
-                                                    break
+                                            guard rawSt.st_size > 0,
+                                                  (rawSt.st_mode & S_IFMT) == S_IFREG else { continue }
+
+                                            if needPBSet {
+                                                let cidHash = Self.fnv1a64(UnsafeBufferPointer(start: namePtr, count: nl))
+                                                if pbStemHashes.contains(cidHash) {
+                                                    pbOut.append((de.offset, nl))
                                                 }
                                             }
+
+                                            let inode = UInt64(rawSt.st_ino)
+                                            let mtimeNs = Int64(rawSt.st_mtimespec.tv_sec) &* 1_000_000_000 &+ Int64(rawSt.st_mtimespec.tv_nsec)
+                                            let mtimeSec = Double(rawSt.st_mtimespec.tv_sec) + Double(rawSt.st_mtimespec.tv_nsec) * 1e-9
+                                            let size = Int64(rawSt.st_size)
+                                            let fullLen = bprefixLen &+ nl &+ tailLenNoNull
+
+                                            var matchedSlotIdx: Int? = nil
+                                            if let idx = cacheIndex, let fBase = flatBase {
+                                                @inline(__always) func slotMatchesPath(_ sIdx: Int) -> Bool {
+                                                    let slot = idx.slots[sIdx]
+                                                    guard slot.pathLen == fullLen else { return false }
+                                                    let sb = fBase.advanced(by: slot.pathOffset)
+                                                    guard memcmp(sb, pbuf.baseAddress!, bprefixLen) == 0 else { return false }
+                                                    guard memcmp(sb.advanced(by: bprefixLen), namePtr, nl) == 0 else { return false }
+                                                    return memcmp(sb.advanced(by: bprefixLen &+ nl), tailBase, tailLenNoNull) == 0
+                                                }
+                                                if let firstIdx = idx.byInode[inode] {
+                                                    if slotMatchesPath(firstIdx) {
+                                                        matchedSlotIdx = firstIdx
+                                                        seenOut.append(firstIdx)
+                                                    } else if let ov = idx.byInodeOverflow[inode] {
+                                                        for sIdx in ov where sIdx != firstIdx && slotMatchesPath(sIdx) {
+                                                            matchedSlotIdx = sIdx
+                                                            seenOut.append(sIdx)
+                                                            break
+                                                        }
+                                                    }
+                                                }
+                                                if matchedSlotIdx == nil && !idx.byPathHash.isEmpty {
+                                                    let pHash = Self.fnv1a64Path3(pbuf, namePtr, nl, tailBytes, tailLenNoNull)
+                                                    if let firstIdx = idx.byPathHash[pHash] {
+                                                        if slotMatchesPath(firstIdx) {
+                                                            matchedSlotIdx = firstIdx
+                                                            seenOut.append(firstIdx)
+                                                        } else if let ov = idx.byPathHashOverflow[pHash] {
+                                                            for sIdx in ov where sIdx != firstIdx && slotMatchesPath(sIdx) {
+                                                                matchedSlotIdx = sIdx
+                                                                seenOut.append(sIdx)
+                                                                break
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+
+                                            // P1-2: Determine project ownership BEFORE faccessat / error counting
+                                            // (after PB pairing & path survival above) so an unreadable transcript
+                                            // excluded by projectFilter never fails or marks partial the filtered query.
+                                            if hasProjectFilter && !surfaceNameMatchesFilter {
+                                                let cidStr = String(decoding: UnsafeBufferPointer(start: namePtr, count: nl), as: UTF8.self)
+                                                let matches = matchingWsCids.contains(cidStr)
+                                                    || cidStr.lowercased().contains(projectFilterLower)
+                                                if !matches {
+                                                    if matchedSlotIdx == nil, let idx = cacheIndex,
+                                                       let pIdx = idx.lookupByPath(bprefix + cidStr + Self.transcriptTail) {
+                                                        seenOut.append(pIdx)
+                                                    }
+                                                    continue
+                                                }
+                                            }
+
+                                            if mtimeSec < startEpoch {
+                                                continue
+                                            }
+
+                                            // M5: Verify actual file read permission for in-range transcripts BEFORE allowing
+                                            // scan-cache-v4 / response cache hit; memoized in-process per exact (dev, ctimeNs, mode, uid, gid, flags).
+                                            let devIno = DevInodeKey(dev: rawSt.st_dev, inode: inode)
+                                            let ctimeNs = Int64(rawSt.st_ctimespec.tv_sec) &* 1_000_000_000 &+ Int64(rawSt.st_ctimespec.tv_nsec)
+                                            let readStamp = ReadableStatStamp(
+                                                dev: rawSt.st_dev,
+                                                ctimeNs: ctimeNs,
+                                                mode: rawSt.st_mode & 0o7777,
+                                                uid: rawSt.st_uid,
+                                                gid: rawSt.st_gid,
+                                                flags: rawSt.st_flags
+                                            )
+                                            if readableSnapshot[devIno] != readStamp {
+                                                guard Darwin.faccessat(bfd, relBase, R_OK, 0) == 0 else {
+                                                    failedOut &+= 1
+                                                    evictedOut.append(devIno)
+                                                    continue
+                                                }
+                                                verifiedOut.append((devIno, readStamp))
+                                            }
+
+                                            let birthSec: Double? = (rawSt.st_birthtimespec.tv_sec == 0 && rawSt.st_birthtimespec.tv_nsec == 0)
+                                                ? nil
+                                                : Double(rawSt.st_birthtimespec.tv_sec) + Double(rawSt.st_birthtimespec.tv_nsec) * 1e-9
+
+                                            hitsOut.append(BrainStatHit(
+                                                nameOffset: de.offset,
+                                                nameLen: nl,
+                                                inode: inode,
+                                                mtimeNs: mtimeNs,
+                                                mtimeSec: mtimeSec,
+                                                birthSec: birthSec,
+                                                size: size,
+                                                matchedSlotIdx: matchedSlotIdx
+                                            ))
                                         }
                                     }
                                 }
 
-                                if !hasProjectFilter && mtimeSec < startEpoch {
-                                    continue
-                                }
-
-                                let birthSec: Double? = (rawSt.st_birthtimespec.tv_sec == 0 && rawSt.st_birthtimespec.tv_nsec == 0)
-                                    ? nil
-                                    : Double(rawSt.st_birthtimespec.tv_sec) + Double(rawSt.st_birthtimespec.tv_nsec) * 1e-9
-
-                                hitsOut.append(BrainStatHit(
-                                    nameOffset: de.offset,
-                                    nameLen: nl,
-                                    inode: inode,
-                                    mtimeNs: mtimeNs,
-                                    mtimeSec: mtimeSec,
-                                    birthSec: birthSec,
-                                    size: size,
-                                    matchedSlotIdx: matchedSlotIdx
-                                ))
-                            }
-                        }
-
-                        if workerCount == 1 {
-                            scanSlice(0, entryCount, &workerHits[0], &workerSeenSlots[0], &workerPBMatches[0])
-                        } else {
-                            let chunk = (entryCount &+ workerCount &- 1) / workerCount
-                            workerHits.withUnsafeMutableBufferPointer { whPtr in
-                                workerSeenSlots.withUnsafeMutableBufferPointer { wsPtr in
-                                    workerPBMatches.withUnsafeMutableBufferPointer { wpPtr in
-                                        DispatchQueue.concurrentPerform(iterations: workerCount) { w in
-                                            let lo = w &* chunk
-                                            let hi = min(entryCount, lo &+ chunk)
-                                            guard lo < hi else { return }
-                                            var localHits: [BrainStatHit] = []
-                                            var localSeen: [Int] = []
-                                            var localPB: [(Int, Int)] = []
-                                            localSeen.reserveCapacity(hi &- lo)
-                                            scanSlice(lo, hi, &localHits, &localSeen, &localPB)
-                                            whPtr[w] = localHits
-                                            wsPtr[w] = localSeen
-                                            wpPtr[w] = localPB
+                                if workerCount == 1 {
+                                    scanSlice(0, entryCount, &workerHits[0], &workerSeenSlots[0], &workerPBMatches[0], &workerFailedFiles[0], &workerVerifiedReadable[0], &workerEvictedReadable[0])
+                                } else {
+                                    let chunk = (entryCount &+ workerCount &- 1) / workerCount
+                                    workerHits.withUnsafeMutableBufferPointer { whPtr in
+                                        workerSeenSlots.withUnsafeMutableBufferPointer { wsPtr in
+                                            workerPBMatches.withUnsafeMutableBufferPointer { wpPtr in
+                                                workerFailedFiles.withUnsafeMutableBufferPointer { wfPtr in
+                                                    workerVerifiedReadable.withUnsafeMutableBufferPointer { wvPtr in
+                                                        workerEvictedReadable.withUnsafeMutableBufferPointer { wePtr in
+                                                            DispatchQueue.concurrentPerform(iterations: workerCount) { w in
+                                                                let lo = w &* chunk
+                                                                let hi = min(entryCount, lo &+ chunk)
+                                                                guard lo < hi else { return }
+                                                                var localHits: [BrainStatHit] = []
+                                                                var localSeen: [Int] = []
+                                                                var localPB: [(Int, Int)] = []
+                                                                var localFailed = 0
+                                                                var localVerified: [(DevInodeKey, ReadableStatStamp)] = []
+                                                                var localEvicted: [DevInodeKey] = []
+                                                                localSeen.reserveCapacity(hi &- lo)
+                                                                scanSlice(lo, hi, &localHits, &localSeen, &localPB, &localFailed, &localVerified, &localEvicted)
+                                                                whPtr[w] = localHits
+                                                                wsPtr[w] = localSeen
+                                                                wpPtr[w] = localPB
+                                                                wfPtr[w] = localFailed
+                                                                wvPtr[w] = localVerified
+                                                                wePtr[w] = localEvicted
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
                                         }
                                     }
                                 }
@@ -1583,6 +2413,28 @@ final class NativeUsageScanner: @unchecked Sendable {
                         }
                     }
                 }
+            }
+
+            let hasReadableUpdates = workerVerifiedReadable.contains { !$0.isEmpty } || workerEvictedReadable.contains { !$0.isEmpty }
+            if hasReadableUpdates {
+                stateLock.withLock {
+                    if let creds = memReadableCreds, creds.euid == curEuid, creds.egid == curEgid {
+                        if memReadableInodes.count >= 8_192 {
+                            memReadableInodes.removeAll(keepingCapacity: true)
+                        }
+                        for chunk in workerVerifiedReadable {
+                            for (ino, st) in chunk { memReadableInodes[ino] = st }
+                        }
+                        for chunk in workerEvictedReadable {
+                            for ino in chunk { memReadableInodes.removeValue(forKey: ino) }
+                        }
+                    }
+                }
+            }
+
+            for fCount in workerFailedFiles where fCount > 0 {
+                failedFileCount &+= fCount
+                allCacheHits = false
             }
 
             for seenChunk in workerSeenSlots {
@@ -1603,6 +2455,13 @@ final class NativeUsageScanner: @unchecked Sendable {
                 }
             }
 
+            let hasWALs = !convSnap.walMap.isEmpty
+            let hasDBs = !convSnap.dbMap.isEmpty
+            let hasDBCollisions = !convSnap.dbHashCollisions.isEmpty
+            let hasWALCollisions = !convSnap.walHashCollisions.isEmpty
+            var surfaceHitCount = 0
+            for hitChunk in workerHits { surfaceHitCount &+= hitChunk.count }
+            if surfaceHitCount > 0 { items.reserveCapacity(items.count &+ surfaceHitCount) }
             for hitChunk in workerHits {
                 for hit in hitChunk {
                     let cid: String
@@ -1618,21 +2477,70 @@ final class NativeUsageScanner: @unchecked Sendable {
                             String(decoding: UnsafeBufferPointer(start: nb.baseAddress!.advanced(by: hit.nameOffset), count: hit.nameLen), as: UTF8.self)
                         }
                         pstr = bprefix + cid + Self.transcriptTail
+                        if let idx = cacheIndex, let pIdx = idx.lookupByPath(pstr) {
+                            seenSlots[pIdx] = true
+                        }
                     }
 
-                    let proj = workspaceMap[cid] ?? surface.name
-                    if hasProjectFilter {
-                        let matches = proj.lowercased().contains(projectFilterLower)
-                            || surface.name.lowercased().contains(projectFilterLower)
-                            || cid.lowercased().contains(projectFilterLower)
-                        if !matches { continue }
-                    }
-                    if hit.mtimeSec < startEpoch { continue }
+                    let proj: String = hasProjectFilter ? (workspaceMap[cid] ?? surface.name) : ""
 
-                    let dbInfo = convSnap.dbMap[cid]
+                    // P1-1: ALWAYS verify exact stem equality on hash lookup (never treat 64-bit hash hit as name equality).
+                    let dbInfo: ConvFileEntry?
+                    let cHash = slotRef?.convIdHash
+                    if hasDBs {
+                        if let ch = cHash, (!hasDBCollisions || !convSnap.dbHashCollisions.contains(ch)) {
+                            if let cand = convSnap.dbByHash[ch], cand.stem == cid {
+                                dbInfo = cand
+                            } else {
+                                dbInfo = nil
+                            }
+                        } else {
+                            dbInfo = convSnap.dbMap[cid]
+                        }
+                    } else {
+                        dbInfo = nil
+                    }
+                    let walInfo: ConvFileEntry?
+                    if hasWALs {
+                        if let ch = cHash, (!hasWALCollisions || !convSnap.walHashCollisions.contains(ch)) {
+                            if let cand = convSnap.walByHash[ch], cand.stem == cid {
+                                walInfo = cand
+                            } else {
+                                walInfo = nil
+                            }
+                        } else {
+                            walInfo = convSnap.walMap[cid]
+                        }
+                    } else {
+                        walInfo = nil
+                    }
+
+                    // P1-3: Distinguish absent optional DB (ENOENT) from existing DB/WAL that failed stat or lacks R_OK.
+                    let dbStatFailed = convSnap.dbStatFailedStems.contains(cid)
+                    let walStatFailed = convSnap.walStatFailedStems.contains(cid)
+                    var dbAccessFailed = dbStatFailed || walStatFailed
+                    if !dbAccessFailed, let dbi = dbInfo {
+                        if dbi.readableState == 0 {
+                            dbAccessFailed = true
+                        } else if dbi.readableState == 2, let cp = cprefix {
+                            if !checkConvFileReadableFallback(path: cp + cid + ".db") {
+                                dbAccessFailed = true
+                            }
+                        }
+                    }
+                    if !dbAccessFailed, dbInfo != nil, let wi = walInfo {
+                        if wi.readableState == 0 {
+                            dbAccessFailed = true
+                        } else if wi.readableState == 2, let cp = cprefix {
+                            if !checkConvFileReadableFallback(path: cp + cid + ".db-wal") {
+                                dbAccessFailed = true
+                            }
+                        }
+                    }
+
                     let dbSig: NativeDBSignature
                     if let dbi = dbInfo {
-                        if let wi = convSnap.walMap[cid] {
+                        if let wi = walInfo {
                             dbSig = NativeDBSignature(dbMtimeNs: dbi.mtimeNs, dbSize: dbi.size, walMtimeNs: wi.mtimeNs, walSize: wi.size)
                         } else {
                             dbSig = NativeDBSignature(dbMtimeNs: dbi.mtimeNs, dbSize: dbi.size, walMtimeNs: 0, walSize: 0)
@@ -1642,7 +2550,7 @@ final class NativeUsageScanner: @unchecked Sendable {
                     }
 
                     var hitSlotIdx: Int? = nil
-                    if useCache, let sIdx = hit.matchedSlotIdx, let s = slotRef {
+                    if useCache, !dbAccessFailed, let sIdx = hit.matchedSlotIdx, let s = slotRef {
                         let cached = s.entry
                         let inodeOK = (cached.inode == hit.inode || cached.inode == 0)
                         if inodeOK && cached.mtimeNs == hit.mtimeNs && cached.size == hit.size && cached.dbSig == dbSig {
@@ -1653,7 +2561,7 @@ final class NativeUsageScanner: @unchecked Sendable {
                     if (hit.birthSec == nil || hit.birthSec! > endEpoch),
                        let validSlotIdx = hitSlotIdx,
                        let idx = cacheIndex,
-                       let firstEp = idx.slots[validSlotIdx].firstTsUTCEpoch,
+                       let firstEp = idx.firstTsUTCEpoch(forSlot: validSlotIdx),
                        firstEp >= endUTCEpoch {
                         continue
                     }
@@ -1662,7 +2570,7 @@ final class NativeUsageScanner: @unchecked Sendable {
                         allCacheHits = false
                     }
 
-                    let dbPath: String? = (dbInfo != nil && hitSlotIdx == nil) ? cprefix.map { $0 + cid + ".db" } : nil
+                    let dbPath: String? = ((dbInfo != nil || dbStatFailed) && hitSlotIdx == nil) ? cprefix.map { $0 + cid + ".db" } : nil
                     let pathHash: UInt64 = slotRef?.pathHash ?? AppDate.withReadOnlyUTF8(pstr) { Self.fnv1a64($0) }
                     fsSig.addFile(pathHash: pathHash, inode: hit.inode, mtimeNs: hit.mtimeNs, size: hit.size, dbSig: dbSig)
 
@@ -1677,7 +2585,19 @@ final class NativeUsageScanner: @unchecked Sendable {
                         size: hit.size,
                         dbSig: dbSig
                     )
-                    items.append(DiscoveredItem(file: discovered, cacheHitSlotIdx: hitSlotIdx))
+                    items.append(DiscoveredItem(file: discovered, cacheHitSlotIdx: hitSlotIdx, dbAccessFailed: dbAccessFailed))
+                }
+            }
+        }
+
+        if !convVerifiedReadable.isEmpty || !convEvictedReadable.isEmpty {
+            stateLock.withLock {
+                if let creds = memReadableCreds, creds.euid == curEuid, creds.egid == curEgid {
+                    if memReadableInodes.count >= 8_192 {
+                        memReadableInodes.removeAll(keepingCapacity: true)
+                    }
+                    for (k, s) in convVerifiedReadable { memReadableInodes[k] = s }
+                    for k in convEvictedReadable { memReadableInodes.removeValue(forKey: k) }
                 }
             }
         }
@@ -1708,7 +2628,9 @@ final class NativeUsageScanner: @unchecked Sendable {
             allCacheHits: allCacheHits,
             staleKeys: staleKeys,
             skippedEncryptedPB: skippedEncryptedPB,
-            fsSig: fsSig
+            fsSig: fsSig,
+            failedDirectoryCount: failedDirectoryCount,
+            failedFileCount: failedFileCount
         )
     }
 
@@ -1724,6 +2646,7 @@ final class NativeUsageScanner: @unchecked Sendable {
 
     private func resolveEntries(
         _ items: [DiscoveredItem],
+        workspaceMap: [String: String]? = nil,
         cacheIndex: ScanCacheIndex?,
         useCache: Bool,
         cacheFiles: inout [String: NativeParsedFileEntry],
@@ -1748,9 +2671,9 @@ final class NativeUsageScanner: @unchecked Sendable {
         }
 
         if missCount == 1 {
-            let file = items[missItemIndices[0]].file
+            let item = items[missItemIndices[0]]
             slotBuf[0] = autoreleasepool {
-                self.parseSingleFile(file, gapMinutes: gapMinutes, timeZone: timeZone)
+                self.parseSingleFile(item.file, dbAccessFailed: item.dbAccessFailed, gapMinutes: gapMinutes, timeZone: timeZone)
             }
         } else if missCount > 1 {
             let workerCount = min(missCount, max(2, min(8, ProcessInfo.processInfo.activeProcessorCount)))
@@ -1765,9 +2688,9 @@ final class NativeUsageScanner: @unchecked Sendable {
                         return cur
                     }
                     if pos < 0 { break }
-                    let file = items[missItemIndices[pos]].file
+                    let item = items[missItemIndices[pos]]
                     slotBuf[pos] = autoreleasepool {
-                        self.parseSingleFile(file, gapMinutes: gapMinutes, timeZone: timeZone)
+                        self.parseSingleFile(item.file, dbAccessFailed: item.dbAccessFailed, gapMinutes: gapMinutes, timeZone: timeZone)
                     }
                 }
             }
@@ -1793,17 +2716,34 @@ final class NativeUsageScanner: @unchecked Sendable {
         }
 
         for item in items {
+            let resolvedFile: NativeDiscoveredFile
+            if item.file.project.isEmpty, let wsMap = workspaceMap {
+                let f = item.file
+                resolvedFile = NativeDiscoveredFile(
+                    path: f.path,
+                    convId: f.convId,
+                    surface: f.surface,
+                    project: wsMap[f.convId] ?? f.surface,
+                    dbPath: f.dbPath,
+                    inode: f.inode,
+                    mtimeNs: f.mtimeNs,
+                    size: f.size,
+                    dbSig: f.dbSig
+                )
+            } else {
+                resolvedFile = item.file
+            }
             if let sIdx = item.cacheHitSlotIdx, let idx = cacheIndex {
                 cacheHits += 1
-                entries.append((item.file, idx.slots[sIdx].entry))
+                entries.append((resolvedFile, idx.slots[sIdx].entry))
             } else {
                 let parsed = slotBuf[missPos] ?? (
                     NativeParsedFileEntry(
-                        convId: item.file.convId,
-                        inode: item.file.inode,
-                        mtimeNs: item.file.mtimeNs,
-                        size: item.file.size,
-                        dbSig: item.file.dbSig
+                        convId: resolvedFile.convId,
+                        inode: resolvedFile.inode,
+                        mtimeNs: resolvedFile.mtimeNs,
+                        size: resolvedFile.size,
+                        dbSig: resolvedFile.dbSig
                     ),
                     false
                 )
@@ -1812,10 +2752,10 @@ final class NativeUsageScanner: @unchecked Sendable {
                 if !parsed.ok {
                     filesFailed += 1
                 } else if useCache {
-                    cacheFiles[item.file.path] = parsed.entry
+                    cacheFiles[resolvedFile.path] = parsed.entry
                     cacheDirty = true
                 }
-                entries.append((item.file, parsed.entry))
+                entries.append((resolvedFile, parsed.entry))
             }
         }
 
@@ -1839,10 +2779,16 @@ final class NativeUsageScanner: @unchecked Sendable {
 
     private func parseSingleFile(
         _ file: NativeDiscoveredFile,
+        dbAccessFailed: Bool = false,
         gapMinutes: Int,
         timeZone: TimeZone
     ) -> (entry: NativeParsedFileEntry, ok: Bool) {
-        let (sqliteCacheWrites, sqliteModels) = readSQLiteStepMetadata(at: file.dbPath)
+        let sqliteMeta: (cacheWrites: [Int: Int], models: [Int: String], ok: Bool) = dbAccessFailed
+            ? ([:], [:], false)
+            : readSQLiteStepMetadata(at: file.dbPath)
+        let sqliteCacheWrites = sqliteMeta.cacheWrites
+        let sqliteModels = sqliteMeta.models
+        let sqliteOK = sqliteMeta.ok
 
         let fd = Darwin.open(file.path, O_RDONLY | O_CLOEXEC)
         guard fd >= 0 else {
@@ -1882,7 +2828,7 @@ final class NativeUsageScanner: @unchecked Sendable {
                     size: file.size,
                     dbSig: file.dbSig
                 ),
-                true
+                sqliteOK
             )
         }
 
@@ -1906,7 +2852,7 @@ final class NativeUsageScanner: @unchecked Sendable {
                 gapMinutes: gapMinutes,
                 timeZone: timeZone
             )
-            return (entry, true)
+            return (entry, sqliteOK)
         }
 
         // Fallback if mmap returns MAP_FAILED
@@ -1934,12 +2880,43 @@ final class NativeUsageScanner: @unchecked Sendable {
             gapMinutes: gapMinutes,
             timeZone: timeZone
         )
-        return (entry, true)
+        return (entry, sqliteOK)
     }
 
-    private func readSQLiteStepMetadata(at dbPath: String?) -> (cacheWrites: [Int: Int], models: [Int: String]) {
-        guard let dbPath = dbPath, Self.hasSQLiteHeader(at: dbPath) else { return ([:], [:]) }
-        return ScannerSQLite.withReadOnly(at: dbPath) { db -> ([Int: Int], [Int: String])? in
+    private func readSQLiteStepMetadata(at dbPath: String?) -> (cacheWrites: [Int: Int], models: [Int: String], ok: Bool) {
+        guard let dbPath = dbPath else { return ([:], [:], true) }
+        switch Self.checkSQLiteHeader(at: dbPath) {
+        case .absent, .notSQLite:
+            return ([:], [:], true)
+        case .readFailed:
+            return ([:], [:], false)
+        case .sqlite:
+            break
+        }
+        // If a -wal sidecar exists, verify it is readable so SQLite's immutable=1 fallback never silently drops WAL rows.
+        let walPath = dbPath + "-wal"
+        switch Self.posixStatOutcome(walPath) {
+        case .absent:
+            break
+        case .error:
+            return ([:], [:], false)
+        case .entry:
+            if Darwin.access(walPath, R_OK) != 0 {
+                let err = errno
+                if err != ENOENT && err != ENOTDIR {
+                    return ([:], [:], false)
+                }
+            }
+        }
+        guard let result = ScannerSQLite.withReadOnlyOutcome(at: dbPath, { db -> ScannerSQLite.ReadOnlyAttempt<([Int: Int], [Int: String])> in
+            guard let cols = ScannerSQLite.tableColumns(in: db, table: "gen_metadata") else {
+                return .retryNextURI
+            }
+            // Valid readable SQLite DB without a gen_metadata table (or without idx/data columns): not an error.
+            guard cols.contains("idx"), cols.contains("data") else {
+                return .ok(([:], [:]))
+            }
+
             var cwMap: [Int: Int] = [:]
             var modelMap: [Int: String] = [:]
             var largeRowIds: [(rowId: Int64, idx: Int, byteCount: Int)] = []
@@ -1987,20 +2964,42 @@ final class NativeUsageScanner: @unchecked Sendable {
                 for item in largeRowIds {
                     var blobHandle: OpaquePointer?
                     let decoded: (stepIndices: [Int], cacheWrite: Int, model: String)?
+                    var blobReadFailed = false
                     if sqlite3_blob_open(db, "main", "gen_metadata", "data", item.rowId, 0, &blobHandle) == SQLITE_OK,
                        let bh = blobHandle {
                         let actualBytes = Int(sqlite3_blob_bytes(bh))
-                        let streamRes = NativeScannerLogic.decodeGenMetadataStream(totalBytes: actualBytes) { off, cnt, outBuf in
-                            guard cnt > 0, let base = outBuf.baseAddress else { return cnt == 0 }
-                            return sqlite3_blob_read(bh, base, Int32(cnt), Int32(off)) == SQLITE_OK
+                        var streamBlobReadFailed = false
+                        var windowIndex = 0
+                        if actualBytes < 0 {
+                            streamBlobReadFailed = true
+                            decoded = nil
+                        } else {
+                            let blobReadHook = self.sqliteBlobReadHook
+                            let streamRes = NativeScannerLogic.decodeGenMetadataStream(totalBytes: actualBytes) { off, cnt, outBuf in
+                                guard cnt > 0, let base = outBuf.baseAddress else { return cnt == 0 }
+                                let currentWindow = windowIndex
+                                windowIndex &+= 1
+                                let readRC: Int32
+                                if let hook = blobReadHook {
+                                    readRC = hook(bh, base, Int32(cnt), Int32(off), currentWindow)
+                                } else {
+                                    readRC = sqlite3_blob_read(bh, base, Int32(cnt), Int32(off))
+                                }
+                                if readRC != SQLITE_OK {
+                                    streamBlobReadFailed = true
+                                    return false
+                                }
+                                return true
+                            }
+                            decoded = streamBlobReadFailed ? nil : streamRes
                         }
                         sqlite3_blob_close(bh)
-                        decoded = streamRes
+                        if streamBlobReadFailed { blobReadFailed = true }
                     } else {
                         if let bh = blobHandle { sqlite3_blob_close(bh) }
-                        decoded = largeBlobFallbackLock.withLock {
+                        let fbRes: (decoded: (stepIndices: [Int], cacheWrite: Int, model: String)?, rc: Int32) = largeBlobFallbackLock.withLock {
                             var fb: (stepIndices: [Int], cacheWrite: Int, model: String)?
-                            _ = ScannerSQLite.stepEach(db, sql: "SELECT data FROM gen_metadata WHERE rowid = \(item.rowId) LIMIT 1") { s in
+                            let stepRC = ScannerSQLite.stepEach(db, sql: "SELECT data FROM gen_metadata WHERE rowid = \(item.rowId) LIMIT 1") { s in
                                 let n = Int(sqlite3_column_bytes(s, 0))
                                 guard n > 0 else { return }
                                 let t = sqlite3_column_type(s, 0)
@@ -2014,9 +3013,14 @@ final class NativeUsageScanner: @unchecked Sendable {
                                 }
                             }
                             _ = sqlite3_db_release_memory(db)
-                            return fb
+                            return (fb, stepRC)
                         }
+                        decoded = fbRes.decoded
+                        if fbRes.rc != SQLITE_DONE { blobReadFailed = true }
                     }
+                    // P1-B: Once DB opened & queried successfully via `?mode=ro`, NEVER fall back to
+                    // `?mode=ro&immutable=1` (which ignores WAL and could report 0 rows as success!).
+                    if blobReadFailed { return .abortIOError }
 
                     if let d = decoded {
                         let validF2 = d.stepIndices.filter { $0 >= 0 }
@@ -2055,10 +3059,13 @@ final class NativeUsageScanner: @unchecked Sendable {
                         if !decoded.model.isEmpty && fbModel[s] == nil { fbModel[s] = decoded.model }
                     }
                 }
-                return fbRC == SQLITE_DONE ? (fbCW, fbModel) : nil
+                return fbRC == SQLITE_DONE ? .ok((fbCW, fbModel)) : .abortIOError
             }
-            return (cwMap, modelMap)
-        } ?? ([:], [:])
+            return .ok((cwMap, modelMap))
+        }) else {
+            return ([:], [:], false)
+        }
+        return (result.0, result.1, true)
     }
 
     private func loadScanCacheIndex(cachePath: String, gapMinutes: Int, tzStamp: String) -> ScanCacheIndex? {
@@ -2104,6 +3111,11 @@ final class NativeUsageScanner: @unchecked Sendable {
         try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
         do {
             try data.write(to: url, options: .atomic)
+            if url.lastPathComponent == Self.scanCacheFileName {
+                let legacyV3Path = url.deletingLastPathComponent()
+                    .appendingPathComponent(Self.legacyV3ScanCacheFileName).path
+                _ = Darwin.unlink(legacyV3Path)
+            }
             if let st = Self.posixStat(cachePath) {
                 let key = ScanCacheMemKey(
                     cachePath: cachePath,
@@ -2376,42 +3388,86 @@ final class NativeUsageScanner: @unchecked Sendable {
 
     // MARK: - Low-Level POSIX Primitives
 
-    private static func posixStat(_ path: String) -> FileStatInfo? {
+    private enum StatOutcome {
+        case entry(FileStatInfo)
+        case absent
+        case error(Int32)
+    }
+
+    private static func posixStatOutcome(_ path: String) -> StatOutcome {
         var st = Darwin.stat()
-        guard scannerPosixStat(path, &st) == 0 else { return nil }
-        let mtimeNs = Int64(st.st_mtimespec.tv_sec) &* 1_000_000_000 &+ Int64(st.st_mtimespec.tv_nsec)
-        let mtimeSec = Double(st.st_mtimespec.tv_sec) + Double(st.st_mtimespec.tv_nsec) * 1e-9
-        let birthSec: Double? = (st.st_birthtimespec.tv_sec == 0 && st.st_birthtimespec.tv_nsec == 0)
-            ? nil
-            : Double(st.st_birthtimespec.tv_sec) + Double(st.st_birthtimespec.tv_nsec) * 1e-9
-        return FileStatInfo(
-            inode: UInt64(st.st_ino),
-            mtimeNs: mtimeNs,
-            mtimeSec: mtimeSec,
-            birthSec: birthSec,
-            size: Int64(st.st_size),
-            mode: st.st_mode
-        )
+        if scannerPosixStat(path, &st) == 0 {
+            let mtimeNs = Int64(st.st_mtimespec.tv_sec) &* 1_000_000_000 &+ Int64(st.st_mtimespec.tv_nsec)
+            let mtimeSec = Double(st.st_mtimespec.tv_sec) + Double(st.st_mtimespec.tv_nsec) * 1e-9
+            let ctimeNs = Int64(st.st_ctimespec.tv_sec) &* 1_000_000_000 &+ Int64(st.st_ctimespec.tv_nsec)
+            let birthSec: Double? = (st.st_birthtimespec.tv_sec == 0 && st.st_birthtimespec.tv_nsec == 0)
+                ? nil
+                : Double(st.st_birthtimespec.tv_sec) + Double(st.st_birthtimespec.tv_nsec) * 1e-9
+            return .entry(FileStatInfo(
+                dev: st.st_dev,
+                inode: UInt64(st.st_ino),
+                mtimeNs: mtimeNs,
+                mtimeSec: mtimeSec,
+                ctimeNs: ctimeNs,
+                birthSec: birthSec,
+                size: Int64(st.st_size),
+                mode: st.st_mode,
+                uid: st.st_uid,
+                gid: st.st_gid,
+                flags: st.st_flags
+            ))
+        }
+        let err = errno
+        if err == ENOENT || err == ENOTDIR { return .absent }
+        return .error(err)
+    }
+
+    private static func posixStat(_ path: String) -> FileStatInfo? {
+        if case .entry(let info) = posixStatOutcome(path) { return info }
+        return nil
     }
 
     private static func isDirectory(_ path: String) -> Bool {
         posixStat(path)?.isDirectory == true
     }
 
-    private static func hasSQLiteHeader(at path: String) -> Bool {
+    private enum SQLiteHeaderCheck {
+        case sqlite
+        case notSQLite
+        case absent
+        case readFailed
+    }
+
+    private static func checkSQLiteHeader(at path: String) -> SQLiteHeaderCheck {
         let fd = Darwin.open(path, O_RDONLY | O_CLOEXEC)
-        guard fd >= 0 else { return false }
+        if fd < 0 {
+            let err = errno
+            return (err == ENOENT || err == ENOTDIR) ? .absent : .readFailed
+        }
         defer { Darwin.close(fd) }
         var buf = [UInt8](repeating: 0, count: 16)
         let n = Darwin.read(fd, &buf, 16)
-        return n == 16 && buf == sqliteHeader
+        if n < 0 {
+            return .readFailed
+        }
+        return (n == 16 && buf == sqliteHeader) ? .sqlite : .notSQLite
+    }
+
+    private static func hasSQLiteHeader(at path: String) -> Bool {
+        checkSQLiteHeader(at: path) == .sqlite
     }
 
     @discardableResult
     private static func forEachDirEntry(at dirPath: String, _ body: (String, UInt8) -> Void) -> Bool {
         guard let dir = Darwin.opendir(dirPath) else { return false }
         defer { Darwin.closedir(dir) }
-        while let entryPtr = Darwin.readdir(dir) {
+        var readErr = false
+        while true {
+            errno = 0
+            guard let entryPtr = Darwin.readdir(dir) else {
+                if errno != 0 { readErr = true }
+                break
+            }
             let dType = entryPtr.pointee.d_type
             let nameLen = Int(entryPtr.pointee.d_namlen)
             guard nameLen > 0 else { continue }
@@ -2426,7 +3482,7 @@ final class NativeUsageScanner: @unchecked Sendable {
                 body(name, dType)
             }
         }
-        return true
+        return !readErr
     }
 
     private static func touchFileMtime(at path: String, epoch: Double) {

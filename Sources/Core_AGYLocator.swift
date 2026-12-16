@@ -66,6 +66,19 @@ public enum AGYLocator {
     }
     public static func presenceDir(home: String) -> String { join(surfaceRoot(home: home, surface: .cli), "presence") }
     public static func presenceLockPath(home: String, conversationId: String) -> String { join(presenceDir(home: home), "\(conversationId).lock") }
+    public static func resolvedDelegationsEnvDir(environment: [String: String]) -> String? {
+        CoreKit.nonEmpty(environment["AGY_DELEGATIONS_DIR"])
+            ?? CoreKit.nonEmpty(environment["AGY2CODEX_DIR"])
+            ?? CoreKit.nonEmpty(environment["DELEGATE_CODEX_DIR"])
+    }
+    public static func delegationsDir(home: String, envDelegationsDir: String? = nil) -> String {
+        CoreKit.nonEmpty(envDelegationsDir).map { ($0 as NSString).expandingTildeInPath }
+            ?? join(surfaceRoot(home: home, surface: .cli), "delegations")
+    }
+    public static func delegationManifestPath(home: String, jobId: String, envDelegationsDir: String? = nil) -> String? {
+        guard isSafeConversationId(jobId) else { return nil }
+        return join(delegationsDir(home: home, envDelegationsDir: envDelegationsDir), "\(jobId).json")
+    }
     public static func conversationSummariesDBPath(home: String) -> String { join(surfaceRoot(home: home, surface: .cli), "conversation_summaries.db") }
 
     public static func conversationSummariesDBPaths(home: String, envDataDir: String? = nil) -> [(surface: AGYSurface, path: String)] {
