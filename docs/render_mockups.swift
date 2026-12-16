@@ -551,6 +551,21 @@ func makeStore(
         time: td
     ))
     s.yearLoadPhase = .loaded(year)
+    func agyAttr(_ p: PeriodUsage) -> UsageSourceBreakdown {
+        UsageSourceBreakdown(
+            requestedSources: [.antigravity],
+            entries: [SourceUsageShare(source: .antigravity, costUSD: p.cost, totalTokens: p.totalTokens, isAvailable: true, isPartial: false)],
+            totalCostUSD: p.cost,
+            totalTokens: p.totalTokens,
+            workspaceKnownSourcesByName: Dictionary(uniqueKeysWithValues: p.workspaces.map { ($0.name, Set([AgentSource.antigravity])) }),
+            workspaceSharesAreApproximate: false,
+            localWorkspaceCostByName: Dictionary(uniqueKeysWithValues: p.workspaces.map { ($0.name, $0.cost) })
+        )
+    }
+    s.setPreviewMultiSource(
+        state: DataSourceSelectionState(enabledSources: [.antigravity], usageFilter: .all, selectedPlanSource: .antigravity),
+        currentAttributions: [.today: agyAttr(tPeriod), .week: agyAttr(wPeriod), .month: agyAttr(mPeriod)]
+    )
     s.workspaceGitOutcomes = [
         "AGYMonitor": WorkspaceGitOutcome(workspaceName: "AGYMonitor", status: .gitRepo, commitCount: 18, insertions: 2420, deletions: 680),
         "hyperframes": WorkspaceGitOutcome(workspaceName: "hyperframes", status: .gitRepo, commitCount: 0, insertions: 0, deletions: 0, hasUncommittedChanges: true),

@@ -108,6 +108,20 @@ Every `@perf-engine` formal counterexample from `swarm/formal-prover` and live p
 
 ---
 
+## v3.4.0 Native Engine v4 & 120Hz GPU Telemetry Measurements
+
+Measured on the same Apple M5 Pro (macOS, idle host) against the real local `~/.gemini` corpus (`2026-12-02:2026-12-15`, `cache_miss_files == 0`) with zero bundled Python and `scan-cache-v4.bin` (`formatVersion = 4`, exact `stem` + `memcmp` verification):
+
+| Metric | v3.4.0 Measured | Budget / Target | Notes |
+|---|---:|---:|---|
+| **Warm Native CLI Scan** (7-run median) | **14.68 ms** (`min 14.21 ms`) | `< 20 ms` | Full process spawn + native Swift scanner (`test_06`) |
+| **Warm In-Process Scan** (9-run median) | **1.726 ms** (`min 1.624 ms`) | `< 2 ms` | Native Swift `mmap` + SWAR + `scan-cache-v4.bin` |
+| **120Hz Magnetic Ridge Hover** | **0 SwiftUI `body` evals** | `<= 24 µs/frame` | Precomputed `dayAnchorPoints`, pure `CALayer` position moves |
+| **Sandboxed `stream.jsonl` Tail** (1.50 MB file) | **15.1 ms** (async, `<= 24 KiB` tail) | Non-blocking | On-demand only while delegation drawer is expanded |
+| **Specimen Export Parity** (`1200×1500` & `1600×900`) | **Bit-exact SHA-256** | `Preview == Copy == Save` | Verified across `ALL` (Monolith) & `CDX` (Amber) |
+
+---
+
 ## Reproducing Benchmarks & Verification
 
 ```bash
