@@ -49,7 +49,7 @@ func formatQuotaBurnETABadge(
 func quotaBurnAlertColor(projection: QuotaBurnProjection, remaining: Int, windowSec: TimeInterval?, theme: AGYTheme) -> Color {
     if remaining < 15 { return theme.signalRed }
     if let windowSec {
-        let urgentSec: TimeInterval = windowSec >= QuotaPaceLogic.sevenDayWindowSeconds ? (6 * 3600) : (30 * 60)
+        let urgentSec: TimeInterval = QuotaPaceLogic.isWeeklyWindowDuration(windowSec) ? (6 * 3600) : (30 * 60)
         if projection.secondsToExhaustion.map({ $0 <= urgentSec }) == true {
             return theme.signalRed
         }
@@ -118,8 +118,7 @@ struct SubscriptionView: View {
         let sources = store.dataSources.orderedEnabledSources
         return VStack(spacing: 0) {
             ForEach(sources, id: \.self) { source in
-                if source != sources.first { HairlineRule(showCrosshairs: true) }
-                sourceSection(source, now: now)
+                sourceSection(source, isFirst: source == sources.first, now: now)
             }
             HairlineRule(showCrosshairs: false)
             SpecimenColophon(
@@ -134,12 +133,16 @@ struct SubscriptionView: View {
     }
 
     @ViewBuilder
-    private func sourceSection(_ source: AgentSource, now: Date) -> some View {
+    private func sourceSection(_ source: AgentSource, isFirst: Bool, now: Date) -> some View {
         let phase = store.effectiveQuotaPhase(for: source)
         let summary = store.planSourceSummary(for: source, now: now)
         if compact {
             sourceHeader(summary, quota: phase.snapshot, now: now)
-            HairlineRule(showCrosshairs: false)
+                .background(theme.surfaceRaised.opacity(theme.isDark ? 0.36 : 0.54))
+                .overlay(alignment: .top) {
+                    if !isFirst { HairlineRule(showCrosshairs: false) }
+                }
+                .overlay(alignment: .bottom) { HairlineRule(showCrosshairs: false) }
         }
         switch phase {
         case .ready(let quota, _, _, let notice, let refreshing):
@@ -360,96 +363,85 @@ struct SubscriptionView: View {
     ) -> some View {
         let active = summary.activeWindows
         let driver = store.activeTopologyDriver(for: .codex)
-        let extras = codexExtras(log, expired: summary.expiredWindows)
-
+        let groups = PlanSummaryBuilder.partitionCodexInstrumentWindows(active)
+        let expired = summary.expiredWindows
+        let hasExtras = log?.credits != nil || !expired.isEmpty || log?.limitReasons.isEmpty == false
         if active.isEmpty {
-            VStack(alignment: .leading, spacing: 0) {
-                if summary.expiredWindows.isEmpty {
-                    monoText(loc("codexUnobserved"), 9, color: theme.inkSecondary)
-                        .padding(.horizontal, 14)
-                }
-                extras
+            if expired.isEmpty {
+                monoText(loc("codexUnobserved"), 9, color: theme.inkSecondary)
+                    .padding(.horizontal, 14)
+                    .frame(maxWidth: .infinity, minHeight: hasExtras ? 26 : 48, alignment: .leading)
             }
-            .frame(maxWidth: .infinity, minHeight: 48, alignment: .leading)
         } else if store.visualMode == .instrument {
-            let dial = active.first { $0.isEligibleFor5hDial }
-            let items = active.filter { $0.id != dial?.id }.map { win in
-                PlanVernierItem(title: codexWindowTitle(win), usedPercent: win.usedPercent,
-                                resetAt: win.resetAt, windowDurationSeconds: win.durationSeconds,
-                                useSecondaryAccent: !win.isMain, projection: win.burnProjection)
-            }
-            let split = !items.isEmpty || hasCodexExtras(log, expired: summary.expiredWindows)
-            HStack(spacing: 0) {
-                if let dial, let duration = dial.durationSeconds {
-                    OrbitalQuotaDial(
-                        indexTag: "05.1", title: loc("planWindow5h"), codes: "CODEX",
-                        usedPercent: dial.usedPercent, resetAt: dial.resetAt,
-                        windowDurationSeconds: duration, dialSeed: 41,
-                        projection: dial.burnProjection, now: now, topologyDriver: driver, size: .column
-                    )
-                    .frame(width: split ? 162 : nil)
-                    if split { Rectangle().fill(theme.hairline).frame(width: 1) }
-                }
-                if split {
-                    VStack(spacing: 0) {
-                        if !items.isEmpty {
-                            PlanWeeklyVernierStrip(items: items, now: now, topologyDriver: driver, compact: true, stacked: true)
-                        }
-                        extras
+            if !groups.primaryDials.isEmpty {
+                DividedRow(items: groups.primaryDials, dividerOpacity: 0.85) { _, dial in
+                    if let duration = dial.durationSeconds {
+                        OrbitalQuotaDial(
+                            indexTag: nil, title: dial.isEligibleFor5hDial ? "CODEX · 5H" : "CODEX · 7D", codes: nil,
+                            usedPercent: dial.usedPercent, resetAt: dial.resetAt,
+                            windowDurationSeconds: duration, dialSeed: dial.isEligibleFor5hDial ? 41 : 43,
+                            projection: dial.burnProjection, now: now, topologyDriver: driver, size: .compact
+                        )
+                        .frame(maxWidth: .infinity)
                     }
-                    .frame(maxWidth: .infinity)
                 }
             }
-            .fixedSize(horizontal: false, vertical: true)
+            if !groups.secondaryVerniers.isEmpty {
+                if !groups.primaryDials.isEmpty { HairlineRule(showCrosshairs: false) }
+                let items = groups.secondaryVerniers.map { win in
+                    PlanVernierItem(title: codexWindowTitle(win), usedPercent: win.usedPercent,
+                                    resetAt: win.resetAt, windowDurationSeconds: win.durationSeconds,
+                                    useSecondaryAccent: !win.isMain, projection: win.burnProjection)
+                }
+                PlanWeeklyVernierStrip(items: items, now: now, topologyDriver: driver, compact: true, stacked: false)
+            }
         } else {
-            ForEach(active) { win in
+            ForEach(groups.primaryDials + groups.secondaryVerniers) { win in
                 quotaTrackRow(label: codexWindowTitle(win), usedPercent: win.usedPercent, resetAt: win.resetAt,
                               windowSec: win.durationSeconds, useSecondary: !win.isMain, now: now,
                               projection: win.burnProjection, topologyDriver: driver)
                     .padding(.horizontal, 14).padding(.vertical, 5)
             }
-            extras
+        }
+        if hasExtras {
+            if !active.isEmpty || expired.isEmpty { HairlineRule(showCrosshairs: false) }
+            codexExtras(log, expired: expired)
         }
     }
 
-    private func hasCodexExtras(_ log: CodexQuotaUsage?, expired: [PlanWindowSummary]) -> Bool {
-        log?.credits != nil || !expired.isEmpty || log?.limitReasons.isEmpty == false
-    }
-
-    @ViewBuilder
     private func codexExtras(_ log: CodexQuotaUsage?, expired: [PlanWindowSummary]) -> some View {
-        if hasCodexExtras(log, expired: expired) {
-            VStack(alignment: .leading, spacing: 4) {
-                if let credits = log?.credits {
-                    HStack(spacing: 6) {
-                        monoText(loc("codexCreditsTitle"), 9, color: theme.inkSecondary)
-                        Spacer(minLength: 4)
-                        switch credits {
-                        case .unlimited:
-                            DiamondTagBadge(text: loc("codexUnlimited"), color: theme.accent, tracking: 0)
-                        case .metered(let amount):
-                            monoText(amount.map { NSDecimalNumber(decimal: $0).stringValue } ?? "—", 11,
-                                     color: theme.inkPrimary, tabular: true).lineLimit(1).minimumScaleFactor(0.8)
-                        }
+        VStack(alignment: .leading, spacing: 0) {
+            if let credits = log?.credits {
+                HStack(spacing: 6) {
+                    monoText(loc("codexCreditsTitle"), 9, color: theme.inkSecondary)
+                    Spacer(minLength: 4)
+                    switch credits {
+                    case .unlimited:
+                        DiamondTagBadge(text: loc("codexUnlimited"), color: theme.accent, tracking: 0)
+                    case .metered(let amount):
+                        monoText(amount.map { NSDecimalNumber(decimal: $0).stringValue } ?? "—", 11,
+                                 color: theme.inkPrimary, tabular: true).lineLimit(1).minimumScaleFactor(0.8)
                     }
                 }
-                if !expired.isEmpty {
-                    let tags = expired.map(codexWindowTitle).joined(separator: ", ")
-                    HStack(spacing: 6) {
-                        monoText(loc("codexStale"), 8.5, color: theme.signalAmber).fixedSize()
-                        let tagView = monoText(tags, 8, color: theme.inkMuted).lineLimit(1)
-                        if isStaticRender { tagView } else { tagView.help(tags) }
-                    }
-                }
-                if let reasons = log?.limitReasons, !reasons.isEmpty {
-                    let text = reasons.map(codexReasonLabel).joined(separator: " · ")
-                    let reasonView = monoText(text, 8.5, color: theme.signalAmber).lineLimit(2)
-                    if isStaticRender { reasonView } else { reasonView.help(text) }
-                }
+                .frame(height: 26)
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(.horizontal, 14).padding(.vertical, 6)
+            if !expired.isEmpty {
+                let tags = expired.map(codexWindowTitle).joined(separator: ", ")
+                HStack(spacing: 6) {
+                    monoText(loc("codexStale"), 8.5, color: theme.signalAmber).fixedSize()
+                    let tagView = monoText(tags, 8, color: theme.inkMuted).lineLimit(1)
+                    if isStaticRender { tagView } else { tagView.help(tags) }
+                }
+                .frame(height: 26)
+            }
+            if let reasons = log?.limitReasons, !reasons.isEmpty {
+                let text = reasons.map(codexReasonLabel).joined(separator: " · ")
+                let reasonView = monoText(text, 8.5, color: theme.signalAmber).lineLimit(2).frame(height: 26)
+                if isStaticRender { reasonView } else { reasonView.help(text) }
+            }
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.horizontal, 14)
     }
 
     // MARK: - Claude Code Plan Detail Deck
@@ -485,8 +477,8 @@ struct SubscriptionView: View {
                 HStack(spacing: 0) {
                     if let w5h = cc5hWin {
                         OrbitalQuotaDial(
-                            indexTag: "05.1",
-                            title: loc("planWindow5h"),
+                            indexTag: nil,
+                            title: "CLAUDE · 5H",
                             codes: "FBL · OPS · SNT · HKU",
                             usedPercent: w5h.usedPercent,
                             resetAt: w5h.resetAt,
@@ -502,8 +494,8 @@ struct SubscriptionView: View {
                     if cc5hWin != nil && sonnetWin != nil { Rectangle().fill(theme.hairline.opacity(0.85)).frame(width: 1) }
                     if let s7d = sonnetWin {
                         OrbitalQuotaDial(
-                            indexTag: "05.2",
-                            title: loc("planClaudeSonnetTitle"),
+                            indexTag: nil,
+                            title: "SONNET · 7D",
                             codes: "SNT",
                             usedPercent: s7d.usedPercent,
                             resetAt: s7d.resetAt,
@@ -580,7 +572,6 @@ struct SubscriptionView: View {
         let barColor: Color = (ratio ?? 0) >= 0.90 ? theme.signalRed : ((ratio ?? 0) >= 0.70 ? theme.signalAmber : theme.accent)
         return VStack(alignment: .leading, spacing: 5) {
             HStack(spacing: 5) {
-                monoText("05.3", 8, weight: .semibold, color: theme.accent.opacity(0.92))
                 monoText(loc("claudeExtraUsageTitle"), 8, weight: .medium, color: theme.inkSecondary, tracking: 0.8)
                 Spacer(minLength: 4)
                 if let u = used, let l = limit, l > 0 {
@@ -648,7 +639,7 @@ struct SubscriptionView: View {
     ) -> some View {
         let remaining = max(0, 100 - usedPercent), status = quotaStatusColor(remaining: remaining, useSecondaryAccent: useSecondary, theme: theme)
         let pace = windowSec.flatMap { QuotaPaceLogic.compute(usedPercent: usedPercent, resetAt: resetAt, windowDurationSeconds: $0, now: now) }
-        let isWeekly = (windowSec ?? 0) >= QuotaPaceLogic.sevenDayWindowSeconds
+        let isWeekly = QuotaPaceLogic.isWeeklyWindowDuration(windowSec ?? 0)
         let etaBadge = projection.flatMap {
             formatQuotaBurnETABadge(projection: $0, driver: topologyDriver, includeDays: isWeekly, includeTopology: false)
         }
@@ -696,7 +687,7 @@ struct SubscriptionView: View {
         now: Date = Date(), topologyDriver: ActiveTopologyDriver = .idle, useSecondary: Bool
     ) -> some View {
         VStack(alignment: .leading, spacing: compact ? 3 : 10) {
-            familyHeader(tag: tag, title: title, codes: codes, useSecondary: useSecondary)
+            familyHeader(tag: compact ? nil : tag, title: title, codes: codes, useSecondary: useSecondary)
             if let f = fiveHour {
                 quotaTrackRow(
                     label: loc("planWindow5h"),
@@ -727,38 +718,57 @@ struct SubscriptionView: View {
     }
 
     @ViewBuilder
-    private func aiCreditsSection(prompt: Int?, flow: Int?, flex: Int?, titleOverride: String? = nil) -> some View {
+    private func aiCreditsSection(prompt: Int?, flow: Int?, flex: Int?) -> some View {
         let items: [(label: String, value: Int)] = [(loc("subPromptCredits"), prompt), (loc("subFlowCredits"), flow), (loc("subFlexCredits"), flex)]
-            .compactMap { l, v in v.map { (l, $0) } }
-        if !items.isEmpty {
-            let maxPool = items.map(\.value).max() ?? 0, largestIdx = maxPool > 0 ? items.firstIndex(where: { $0.value == maxPool }) : nil
+            .compactMap { l, v in v.map { (l.uppercased(), $0) } }
+        let title = loc("subCreditsTitle").uppercased()
+        if compact {
+            let exact = items.map { "\($0.label) \(formatNumber($0.value))" }.joined(separator: " · ")
+            HStack(spacing: 6) {
+                monoText(title, 8.5, color: theme.inkMuted).fixedSize()
+                ViewThatFits(in: .horizontal) {
+                    creditPairs(items, abbreviated: false)
+                    creditPairs(items, abbreviated: true)
+                }
+                .frame(maxWidth: .infinity, alignment: .trailing)
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel(exact)
+                .modifier(PlanStaticSafeHoverModifier(isStaticRender: isStaticRender, helpText: exact))
+            }
+            .padding(.horizontal, 14)
+            .frame(height: 28)
+        } else {
             VStack(alignment: .leading, spacing: 0) {
-                PlateHeaderRow(index: "05.3", title: (titleOverride ?? loc("subCreditsTitle")).uppercased()) {
+                PlateHeaderRow(index: "05.3", title: title) {
                     monoText("POOL LEDGER", 7.5, color: theme.inkMuted, tracking: 0.7)
                 }
-                .padding(.horizontal, 14).padding(.vertical, compact ? 3 : 7)
+                .padding(.horizontal, 14).padding(.vertical, 7)
                 Rectangle().fill(theme.hairline).frame(height: 1)
-                DividedRow(items: items, dividerOpacity: 0.85) { idx, pool in
-                    let ratio = maxPool > 0 ? max(0, min(1, CGFloat(pool.value) / CGFloat(maxPool))) : 0
-                    let fillCol = (idx == largestIdx) ? theme.accent : (theme.isMultiColorSpectrum ? theme.accentQuaternary.opacity(0.72) : theme.accentSecondary.opacity(0.65))
-                    VStack(alignment: .leading, spacing: compact ? 2 : 5) {
-                        let layout = compact ? AnyLayout(HStackLayout(alignment: .firstTextBaseline, spacing: 4))
-                                             : AnyLayout(VStackLayout(alignment: .leading, spacing: 5))
-                        layout {
-                            monoText(pool.label.uppercased(), 7.5, color: theme.inkMuted, tracking: compact ? 0.2 : 0.8).lineLimit(1)
-                            monoText(formatNumber(pool.value), compact ? 14 : 21, weight: .ultraLight, color: theme.inkPrimary, tabular: true)
-                                .lineLimit(1).minimumScaleFactor(0.75).layoutPriority(1)
-                        }
-                        Canvas { ctx, sz in
-                            ctx.fillRect(CGRect(origin: .zero, size: sz), color: theme.hairline.opacity(theme.isDark ? 0.80 : 0.85))
-                            if ratio > 0 { ctx.fillRect(CGRect(x: 0, y: 0, width: min(sz.width, max(2, sz.width * ratio)), height: sz.height), color: fillCol) }
-                        }
-                        .frame(height: 1.5).padding(.top, 1)
+                DividedRow(items: items, dividerOpacity: 0.85) { _, pool in
+                    VStack(alignment: .leading, spacing: 5) {
+                        monoText(pool.label, 7.5, color: theme.inkMuted, tracking: 0.8).lineLimit(1)
+                        monoText(formatNumber(pool.value), 21, weight: .ultraLight, color: theme.inkPrimary, tabular: true)
+                            .lineLimit(1).minimumScaleFactor(0.75)
                     }
-                    .frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, compact ? 10 : 14).padding(.vertical, compact ? 4 : 9)
+                    .frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 14).padding(.vertical, 9)
                 }
             }
         }
+    }
+
+    private func creditPairs(_ items: [(label: String, value: Int)], abbreviated: Bool) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 4) {
+            ForEach(items, id: \.label) { pool in
+                if pool.label != items.first?.label { monoText("·", 9, color: theme.inkMuted) }
+                monoText(pool.label, 8, color: theme.inkSecondary, tracking: 0.2)
+                let amount = abbreviated
+                    ? pool.value.formatted(.number.notation(.compactName).precision(.significantDigits(1...3))
+                        .grouping(.never).locale(Locale(identifier: "en_US")))
+                    : formatNumber(pool.value)
+                monoText(amount, abbreviated ? 10 : 11, weight: .medium, color: theme.inkPrimary, tabular: true)
+            }
+        }
+        .fixedSize()
     }
 
     private func noticeRow(text: String, showRetry: Bool, isRefreshing: Bool, source: AgentSource = .antigravity) -> some View {

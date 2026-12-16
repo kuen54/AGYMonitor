@@ -1051,7 +1051,89 @@ struct MultiSourceStateTests {
         #expect(triple != bucket([.codex, .claudeCode], codex: failed, claude: .loading))
     }
 
-    @Test("Flat Codex counts stacked bars, caps row counts and invalidates height at exact 5H expiry")
+    @Test("Codex Pro weekly dial shares the dual dial height, expires exactly at reset and leaves Classic tracks intact")
+    func codexPrimaryDialLayouts() {
+        let now = Date(timeIntervalSince1970: 1_800_500_000)
+        let reset = now.addingTimeInterval(3600)
+        func window(_ minutes: Int, pool: String = "codex", slot: Int = 0) -> CodexQuotaUsage.Window {
+            .init(limitId: pool, slot: slot, displayName: pool, isMain: pool == "codex",
+                  usedPercent: 27, windowMinutes: minutes, resetAt: reset, sampledAt: now, observation: .observed)
+        }
+        func summary(_ windows: [CodexQuotaUsage.Window], at date: Date) -> PlanSourceSummary {
+            let snapshot = PlanQuotaSnapshot(codex: CodexQuotaUsage(windows: windows, sampledAt: now,
+                planTier: "pro", authPlanTier: nil, accountEmail: nil, credits: nil, limitReasons: []))
+            return PlanSummaryBuilder.buildSourceSummary(source: .codex,
+                phase: .ready(snapshot: snapshot, source: .live, updatedAt: now, notice: .none),
+                burnProjector: QuotaBurnProjector(), now: date)
+        }
+        func layout(_ summary: PlanSourceSummary, _ mode: TelemetryVisualMode = .instrument) -> PlanDetailLayoutBucket {
+            PlanSummaryBuilder.detailLayoutBucket(for: summary, snapshot: nil, visualMode: mode)
+        }
+
+        let weekly = window(10080)
+        let short = window(300, slot: 1)
+        let single = summary([weekly], at: now)
+        let one = PlanSummaryBuilder.partitionCodexInstrumentWindows(single.activeWindows)
+        #expect(one.primaryDials.map(\.durationTag) == ["7D"])
+        #expect(one.secondaryVerniers.isEmpty)
+        #expect(single.slot1?.isEligibleFor5hDial == false)
+        #expect(single.menuBarText == "7D 73%")
+        #expect(layout(single) == PlanDetailLayoutBucket(detailPhase: 0, dialRows: 1, vernierRows: 0, extrasMask: 0))
+
+        let dual = summary([weekly, short], at: now)
+        let both = PlanSummaryBuilder.partitionCodexInstrumentWindows(Array(dual.activeWindows.reversed()))
+        #expect(both.primaryDials.map(\.durationTag) == ["5H", "7D"])
+        #expect(both.secondaryVerniers.isEmpty)
+        #expect(dual.menuBarText == "5H 73%")
+        #expect(layout(dual) == layout(single))
+        #expect(layout(summary([short], at: now)) == layout(single))
+
+        let scoped = [window(300, pool: "premium"), window(10080, pool: "other")]
+        let scopedOnly = summary(scoped, at: now)
+        #expect(PlanSummaryBuilder.partitionCodexInstrumentWindows(scopedOnly.activeWindows).primaryDials.isEmpty)
+        #expect(layout(scopedOnly) == PlanDetailLayoutBucket(detailPhase: 0, dialRows: 0, vernierRows: 1, extrasMask: 0))
+        let mixed = summary(scoped + [weekly, short], at: now)
+        let groups = PlanSummaryBuilder.partitionCodexInstrumentWindows(mixed.activeWindows)
+        #expect((groups.primaryDials + groups.secondaryVerniers).map(\.poolId) == ["codex", "codex", "premium", "other"])
+        #expect(layout(mixed, .classic) == PlanDetailLayoutBucket(detailPhase: 0, dialRows: 0, vernierRows: 4, extrasMask: 0))
+        #expect(layout(single, .classic).vernierRows == 1)
+
+        let expired = summary([weekly], at: reset)
+        #expect(expired.activeWindows.isEmpty)
+        #expect(expired.expiredWindows.map(\.durationTag) == ["7D"])
+        #expect(layout(expired) == PlanDetailLayoutBucket(detailPhase: 1, dialRows: 0, vernierRows: 0, extrasMask: 8))
+
+        let custom = summary([weekly, short, window(10080, slot: 2), window(1440), window(10082)], at: now)
+        let extra = PlanSummaryBuilder.partitionCodexInstrumentWindows(custom.activeWindows)
+        #expect(extra.primaryDials.count == 2)
+        #expect(extra.secondaryVerniers.map(\.durationTag) == ["1D", "7D", "10082M"])
+        #expect(layout(custom).vernierRows == 2)
+        for minutes in [10079, 10081] {
+            #expect(layout(summary([window(minutes)], at: now)) == layout(single))
+        }
+    }
+
+    @Test("Codex 10079m uses weekly formatting and the six-hour burn threshold")
+    func codexWeeklyLowerBoundary() {
+        let duration: TimeInterval = 10079 * 60
+        #expect(QuotaPaceLogic.isWeeklyWindowDuration(duration))
+        #expect(!QuotaPaceLogic.isWeeklyWindowDuration(duration - 1))
+        #expect(!QuotaPaceLogic.isWeeklyWindowDuration(.infinity))
+        #expect(!QuotaPaceLogic.isWeeklyWindowDuration(.nan))
+
+        let now = Date(timeIntervalSince1970: 1_800_500_000)
+        let window = PlanWindowSummary(
+            id: "codex", source: .codex, poolKind: .codexMain, poolId: "codex",
+            slot: 0, trackKey: "codex", label: "Codex", durationSeconds: duration,
+            durationTag: "10079M", isMain: true, observation: .observed, usedPercent: 70,
+            remainingPercent: 30, resetAt: now.addingTimeInterval(duration), sampledAt: now,
+            pace: nil, burnProjection: QuotaBurnProjection(
+                burnPctPerHour: 5, projectedExhaustionAt: now.addingTimeInterval(21600),
+                secondsToExhaustion: 21600, willExhaustBeforeReset: true))
+        #expect(window.isUrgentExhaustion)
+    }
+
+    @Test("Flat Codex pairs scoped bars, caps row counts and invalidates height at exact 5H expiry")
     func flatCodexRows() {
         let now = Date(timeIntervalSince1970: 1_800_500_000)
         let reset = now.addingTimeInterval(300)
@@ -1069,8 +1151,8 @@ struct MultiSourceStateTests {
                 burnProjector: QuotaBurnProjector(), now: date)
             return PlanSummaryBuilder.detailLayoutBucket(for: summary, snapshot: snapshot, visualMode: mode)
         }
-        #expect(layout(2, at: now) == PlanDetailLayoutBucket(detailPhase: 0, dialRows: 1, vernierRows: 2, extrasMask: 1))
-        #expect(layout(2, at: reset) == PlanDetailLayoutBucket(detailPhase: 0, dialRows: 0, vernierRows: 2, extrasMask: 9))
+        #expect(layout(2, at: now) == PlanDetailLayoutBucket(detailPhase: 0, dialRows: 1, vernierRows: 1, extrasMask: 1))
+        #expect(layout(2, at: reset) == PlanDetailLayoutBucket(detailPhase: 0, dialRows: 0, vernierRows: 1, extrasMask: 9))
         #expect(layout(0, at: reset).detailPhase != 0)
         #expect(layout(20, at: now).vernierRows == 3)
         #expect(layout(20, at: now, mode: .classic).vernierRows == 4)

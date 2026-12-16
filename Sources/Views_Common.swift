@@ -1488,23 +1488,6 @@ struct TelemetryTabBar: View {
     }
 }
 
-struct TelemetrySegmentedStrip<Value: Hashable>: View {
-    let items: [Value]
-    @Binding var selection: Value
-    let label: (Value) -> String
-    @Environment(\.agyTheme) private var theme
-    var body: some View {
-        VStack(spacing: 0) {
-            HairlineSelectionStrip(items: items, selection: $selection, height: 24, platePrefix: "sub",
-                                   ruleColor: { _ in theme.accent }, accessibilityTitle: label) { _, item, sel, hov in
-                monoText(label(item).uppercased(), 9.5, weight: sel ? .semibold : .regular,
-                         color: sel ? theme.inkPrimary : (hov ? theme.inkPrimary.opacity(0.85) : theme.inkSecondary), tracking: 0.8)
-            }
-            HairlineRule(showCrosshairs: true)
-        }
-    }
-}
-
 struct TokenTypeBar: View {
     let usage: PeriodUsage
     @Environment(\.localizer) private var loc

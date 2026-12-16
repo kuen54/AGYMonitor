@@ -41,7 +41,7 @@ struct PlanWeeklyVernierStrip: View {
                     let idx = pair.offset
                     let entry = pair.item
                     let remaining = entry.remainingPercent
-                    let isWeekly = (entry.windowDurationSeconds ?? 0) >= QuotaPaceLogic.sevenDayWindowSeconds
+                    let isWeekly = QuotaPaceLogic.isWeeklyWindowDuration(entry.windowDurationSeconds ?? 0)
                     let pace = entry.windowDurationSeconds.flatMap { dur in
                         QuotaPaceLogic.compute(
                             usedPercent: entry.usedPercent,
@@ -62,7 +62,7 @@ struct PlanWeeklyVernierStrip: View {
 
                     VStack(alignment: .leading, spacing: compact ? 2 : 5) {
                         HStack(alignment: .firstTextBaseline, spacing: 4) {
-                            monoText(entry.title, 8, color: theme.inkSecondary, tracking: 0.7).lineLimit(1)
+                            monoText(entry.title, 8, color: theme.inkSecondary, tracking: 0.7).lineLimit(1).truncationMode(.middle)
                             Spacer(minLength: 2)
                             if let r = entry.resetAt {
                                 monoText(String(format: loc("planResetShortFmt"), formatQuotaResetDuration(r, now: now).uppercased()), 7.5, color: theme.inkMuted, tabular: true)
@@ -255,8 +255,8 @@ struct OrbitalPlanDeck: View {
                 HStack(spacing: 0) {
                     if let g5 = gemini5h {
                         OrbitalQuotaDial(
-                            indexTag: "05.1",
-                            title: stripLeadingIndexPrefix(loc("planGeminiFamily")),
+                            indexTag: compact ? nil : "05.1",
+                            title: compact ? "GEMINI · 5H" : stripLeadingIndexPrefix(loc("planGeminiFamily")),
                             codes: "CRB · ARG · NEO",
                             usedPercent: g5.usedPercent,
                             resetAt: g5.resetAt,
@@ -272,8 +272,8 @@ struct OrbitalPlanDeck: View {
                     if hasGemini5h && hasPartner5h { Rectangle().fill(theme.hairline.opacity(0.85)).frame(width: 1) }
                     if let p5 = partner5h {
                         OrbitalQuotaDial(
-                            indexTag: "05.2",
-                            title: stripLeadingIndexPrefix(loc("planClaudeFamily")),
+                            indexTag: compact ? nil : "05.2",
+                            title: compact ? "\(loc("planAGYPartnerShort")) · 5H" : stripLeadingIndexPrefix(loc("planClaudeFamily")),
                             codes: "CLD · OTH",
                             usedPercent: p5.usedPercent,
                             resetAt: p5.resetAt,
@@ -323,19 +323,18 @@ struct OrbitalPlanDeck: View {
 
 struct OrbitalQuotaDial: View {
     enum Size {
-        case standard, compact, column
+        case standard, compact
 
         var canvasHeight: CGFloat {
             switch self {
             case .standard: return 132
             case .compact: return 104
-            case .column: return 86
             }
         }
     }
 
-
-    let indexTag: String, title: String, codes: String, usedPercent: Int, resetAt: Date?, windowDurationSeconds: TimeInterval, dialSeed: Int
+    let indexTag: String?
+    let title: String, codes: String?, usedPercent: Int, resetAt: Date?, windowDurationSeconds: TimeInterval, dialSeed: Int
     var useSecondaryAccent: Bool = false
     var projection: QuotaBurnProjection? = nil
     var now: Date = Date()
@@ -356,7 +355,7 @@ struct OrbitalQuotaDial: View {
               windowDurationSeconds <= PlanSummaryBuilder.maxFormattableDurationSeconds else {
             return "—"
         }
-        if windowDurationSeconds >= QuotaPaceLogic.sevenDayWindowSeconds {
+        if QuotaPaceLogic.isWeeklyWindowDuration(windowDurationSeconds) {
             return loc("planWindow7d")
         }
         if windowDurationSeconds == QuotaPaceLogic.fiveHourWindowSeconds {
@@ -372,7 +371,7 @@ struct OrbitalQuotaDial: View {
         let remaining = max(0, 100 - usedPercent), remFrac = max(0.0, min(1.0, Double(remaining) / 100.0))
         let dialAccent = quotaFamilyAccent(useSecondaryAccent: useSecondaryAccent, theme: theme)
         let status = quotaStatusColor(remaining: remaining, useSecondaryAccent: useSecondaryAccent, theme: theme)
-        let isWeekly = windowDurationSeconds >= QuotaPaceLogic.sevenDayWindowSeconds
+        let isWeekly = QuotaPaceLogic.isWeeklyWindowDuration(windowDurationSeconds)
         let pace = QuotaPaceLogic.compute(usedPercent: usedPercent, resetAt: resetAt, windowDurationSeconds: windowDurationSeconds, now: now)
         let etaBadge = projection.flatMap {
             formatQuotaBurnETABadge(projection: $0, driver: topologyDriver, includeDays: isWeekly, includeTopology: false)
@@ -388,11 +387,13 @@ struct OrbitalQuotaDial: View {
         let scale = size.canvasHeight / 132
         VStack(spacing: compact ? 2 : 4) {
             let labels = HStack(spacing: 5) {
-                monoText(indexTag, 8, weight: .semibold, color: dialAccent.opacity(0.9))
+                if let indexTag { monoText(indexTag, 8, weight: .semibold, color: dialAccent.opacity(0.9)) }
                 monoText(title, 8.5, weight: .medium, color: theme.inkPrimary, tracking: compact ? 0.2 : 0.6).lineLimit(1)
             }
-            let modelCodes = monoText(codes, 7.5, color: theme.inkMuted, tracking: 0.4).lineLimit(1)
-            if compact {
+            let modelCodes = codes.map { monoText($0, 7.5, color: theme.inkMuted, tracking: 0.4).lineLimit(1) }
+            if codes == nil {
+                labels
+            } else if compact {
                 HStack(spacing: 4) {
                     labels
                     Spacer(minLength: 0)

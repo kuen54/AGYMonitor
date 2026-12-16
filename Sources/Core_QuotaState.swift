@@ -1357,6 +1357,13 @@ public enum PlanWindowAlertLevel: String, Equatable, Sendable {
     case normal, warning, critical
 }
 
+extension QuotaPaceLogic {
+    /// Weekly formatting and urgency include longer windows and the Codex 7D lower tolerance.
+    public static func isWeeklyWindowDuration(_ seconds: TimeInterval) -> Bool {
+        seconds.isFinite && seconds >= sevenDayWindowSeconds - 60
+    }
+}
+
 public struct PlanWindowSummary: Identifiable, Equatable, Sendable {
     public let id: String
     public let source: AgentSource
@@ -1455,7 +1462,7 @@ public struct PlanWindowSummary: Identifiable, Equatable, Sendable {
         self.secondsToExhaustion = secs
         if let s = secs, let rem = clampedRem {
             if let dur = self.durationSeconds {
-                let isWeekly = dur >= QuotaPaceLogic.sevenDayWindowSeconds
+                let isWeekly = QuotaPaceLogic.isWeeklyWindowDuration(dur)
                 let urgentSec: TimeInterval = isWeekly ? (6 * 3600) : (30 * 60)
                 self.isUrgentExhaustion = (rem < 15) || (s <= urgentSec)
             } else {
@@ -2096,6 +2103,32 @@ public enum PlanSummaryBuilder {
         orderedSources.compactMap { phases[$0]?.retryAt }.min()
     }
 
+    /// Plan presentation only. Keep the summary's slot order for the menu bar.
+    /// Duplicate durations remain visible as verniers after the first matching dial.
+    public static func partitionCodexInstrumentWindows(
+        _ active: [PlanWindowSummary]
+    ) -> (primaryDials: [PlanWindowSummary], secondaryVerniers: [PlanWindowSummary]) {
+        var fiveHour: PlanWindowSummary?
+        var weekly: PlanWindowSummary?
+        var secondary: [PlanWindowSummary] = []
+        for window in active {
+            guard window.source == .codex, window.observation == .observed,
+                  window.isMain, window.poolKind == .codexMain, window.poolId == "codex",
+                  let duration = window.durationSeconds else {
+                secondary.append(window)
+                continue
+            }
+            if fiveHour == nil && window.isEligibleFor5hDial {
+                fiveHour = window
+            } else if weekly == nil && abs(duration - QuotaPaceLogic.sevenDayWindowSeconds) <= 60 {
+                weekly = window
+            } else {
+                secondary.append(window)
+            }
+        }
+        return ([fiveHour, weekly].compactMap { $0 }, secondary)
+    }
+
     public static func detailLayoutBucket(
         for summary: PlanSourceSummary,
         snapshot: PlanQuotaSnapshot?,
@@ -2128,10 +2161,9 @@ public enum PlanSummaryBuilder {
                 let custom = summary.activeWindows.filter { $0.poolKind == .agyCustomScoped || $0.poolKind == .agySonnet }.count
                 vernierRows = min(3, (weekly > 0 ? (weekly + 1) / 2 : 0) + custom)
             case .codex:
-                let hasDial = summary.activeWindows.contains { $0.isEligibleFor5hDial }
-                dialRows = hasDial ? 1 : 0
-                let rest = summary.activeWindows.count - (hasDial ? 1 : 0)
-                vernierRows = min(3, rest) // Codex stacks one bar per row, including beside the dial.
+                let groups = partitionCodexInstrumentWindows(summary.activeWindows)
+                dialRows = groups.primaryDials.isEmpty ? 0 : 1
+                vernierRows = min(3, (groups.secondaryVerniers.count + 1) / 2)
             case .claudeCode:
                 let hasDial = summary.activeWindows.contains { $0.poolKind == .claudeAccount5h || $0.poolKind == .claudeSonnet7d }
                 dialRows = hasDial ? 1 : 0

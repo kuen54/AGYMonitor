@@ -18,6 +18,95 @@ private struct TimeInteractionScope: Hashable {
     let deviceScopeRevision: UInt64
 }
 
+private struct TimeToolbar: View {
+    @Binding var range: TimeRange
+    let filters: [UsageSourceFilter]
+    let selection: UsageSourceFilter
+    let selectSource: (UsageSourceFilter) -> Void
+
+    @Environment(\.localizer) private var loc
+    @Environment(\.agyTheme) private var theme
+    @Environment(\.telemetryStaticRender) private var isStaticRender
+    @Environment(\.craftHapticsEnabled) private var hapticsEnabled
+    @State private var hovered: String?
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 0) {
+                ForEach(TimeRange.allCases, id: \.self) { item in
+                    rangeTab(item)
+                        .frame(width: filters.isEmpty ? nil : 66)
+                }
+                if !filters.isEmpty {
+                    Spacer(minLength: 0)
+                    HStack(spacing: 4) {
+                        ForEach(filters, id: \.self) { filter in sourcePill(filter) }
+                    }
+                }
+            }
+            .padding(.horizontal, filters.isEmpty ? 0 : 12)
+            .frame(height: 27)
+            HairlineRule(showCrosshairs: true)
+        }
+        .onDisappear { if !isStaticRender { hovered = nil } }
+    }
+
+    private func rangeTab(_ item: TimeRange) -> some View {
+        let selected = range == item
+        let token = "time-range-\(item.rawValue)"
+        let label = item.label(loc)
+        return monoText(label.uppercased(), 9.5, weight: selected ? .semibold : .regular,
+                        color: selected ? theme.inkPrimary : theme.inkSecondary, tracking: 0.8)
+            .fixedSize()
+            .frame(maxWidth: .infinity).frame(height: 27)
+            .background(alignment: .bottom) {
+                if selected {
+                    Rectangle().fill(theme.accent).frame(height: 1.5)
+                } else if !isStaticRender && hovered == token {
+                    theme.surfaceRaised.opacity(0.42)
+                }
+            }
+            .modifier(action(token, label: label, selected: selected) {
+                // The panel's timeRange observer already plays the tab detent.
+                range = item
+            })
+    }
+
+    private func sourcePill(_ filter: UsageSourceFilter) -> some View {
+        let selected = selection == filter
+        let token = "time-source-\(filter.rawValue)"
+        let name = filter.agentSource?.displayName ?? filter.pillLabel
+        let pill = Capsule()
+        return monoText(filter.agentSource?.badgeCode ?? filter.pillLabel, 8.5,
+                        weight: selected ? .semibold : .regular,
+                        color: selected ? theme.inkPrimary : theme.inkSecondary, tracking: 0.5)
+            .fixedSize()
+            .frame(width: 38, height: 19)
+            .background {
+                if selected {
+                    pill.fill(theme.accent.opacity(theme.isDark ? 0.16 : 0.10))
+                    pill.strokeBorder(theme.hairline, lineWidth: 0.65)
+                } else if !isStaticRender && hovered == token {
+                    pill.fill(theme.surfaceRaised.opacity(0.42))
+                }
+            }
+            .frame(height: 27)
+            .modifier(action(token, label: name, selected: selected) {
+                CraftEngine.shared.perform(.tabDetent, enabled: hapticsEnabled)
+                selectSource(filter)
+            })
+    }
+
+    private func action(_ token: String, label: String, selected: Bool, activate: @escaping () -> Void) -> TelemetryStaticSafeActionModifier {
+        TelemetryStaticSafeActionModifier(
+            isStaticRender: isStaticRender, cursorToken: token, enabled: true,
+            helpText: label, a11yLabel: label, isSelected: selected,
+            onHoverChanged: { inside in hovered = inside ? token : (hovered == token ? nil : hovered) },
+            onActivate: { if !selected { activate() } }
+        )
+    }
+}
+
 struct TimeTabView: View {
     @ObservedObject var store: UsageStore
     @Environment(\.localizer) private var loc
@@ -25,12 +114,11 @@ struct TimeTabView: View {
     @Environment(\.telemetryStaticRender) private var isStaticRender
     @Environment(\.telemetryReduceMotion) private var reduceMotion
     @State private var rangeTransition: TabTransitionState<TimeRange>
-    @State private var stripHeight: CGFloat = 25
+    @State private var stripHeight: CGFloat = 28
 
     init(store: UsageStore) {
         self.store = store
         _rangeTransition = State(initialValue: TabTransitionState(initial: store.timeRange))
-        _stripHeight = State(initialValue: store.dataSources.hasMultipleSources ? 51 : 25)
     }
 
     var body: some View {
@@ -39,19 +127,10 @@ struct TimeTabView: View {
         let anim: Animation? = isStaticRender ? nil : (reduceMotion ? TelemetryMotion.reduced : (theme.isNotch ? TelemetryMotion.tabContent : TelemetryMotion.popoverTabContent))
 
         VStack(spacing: 0) {
-            VStack(spacing: 0) {
-                if store.dataSources.hasMultipleSources {
-                    UsageSourceFilterStrip(
-                        filters: store.dataSources.visibleUsageFilters,
-                        selection: store.dataSources.usageFilter,
-                        onSelect: { store.selectUsageSourceFilter($0) }
-                    )
-                    .equatable()
-                }
-                TelemetrySegmentedStrip(items: TimeRange.allCases, selection: $store.timeRange, label: { $0.label(loc) })
-            }
-            .background(GeometryReader { Color.clear.preference(key: TimeStripHeightKey.self, value: $0.size.height) })
-            .onPreferenceChange(TimeStripHeightKey.self) { if $0 > 1, abs($0 - stripHeight) > 0.5 { stripHeight = $0 } }
+            TimeToolbar(range: $store.timeRange, filters: store.dataSources.visibleUsageFilters,
+                        selection: store.dataSources.usageFilter, selectSource: store.selectUsageSourceFilter)
+                .background(GeometryReader { Color.clear.preference(key: TimeStripHeightKey.self, value: $0.size.height) })
+                .onPreferenceChange(TimeStripHeightKey.self) { if $0 > 1, abs($0 - stripHeight) > 0.5 { stripHeight = $0 } }
 
             ZStack(alignment: .top) {
                 rangeContent(for: activeRange).id(activeRange)

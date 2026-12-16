@@ -460,7 +460,7 @@ struct UsageSourceSplitSummary: Equatable {
     let metric: DisplayTab
     let usage: PeriodUsage
     let breakdown: UsageSourceBreakdown
-    let showBar: Bool
+    let canShowPercentages: Bool
     let conserved: Bool
 
     init(metric: DisplayTab, usage: PeriodUsage, breakdown: UsageSourceBreakdown) {
@@ -470,7 +470,7 @@ struct UsageSourceSplitSummary: Equatable {
         conserved = breakdown.isConserved(against: usage)
         let denom = metric == .cost ? breakdown.totalCostUSD : Double(breakdown.totalTokens)
         // A filtered, single-source projection has no denominator for cross-source shares.
-        showBar = breakdown.isComplete && conserved && denom > 0
+        canShowPercentages = breakdown.isComplete && conserved && denom > 0
             && breakdown.requestedSources.count >= 2
             && breakdown.requestedSources.allSatisfy { source in
                 guard let entry = breakdown.entry(for: source) else { return false }
@@ -486,7 +486,7 @@ struct UsageSourceSplitSummary: Equatable {
     }
 
     func percentage(_ source: AgentSource) -> String? {
-        guard showBar, breakdown.requestedSources.contains(source) else { return nil }
+        guard canShowPercentages, breakdown.requestedSources.contains(source) else { return nil }
         let fraction = metric == .cost ? breakdown.costFraction(for: source) : breakdown.tokenFraction(for: source)
         guard let fraction else { return nil }
         let pct = fraction * 100
@@ -512,8 +512,6 @@ struct UsageSourceFilterStrip: View, Equatable {
     static func == (lhs: UsageSourceFilterStrip, rhs: UsageSourceFilterStrip) -> Bool {
         lhs.filters == rhs.filters && lhs.selection == rhs.selection && lhs.splitSummary == rhs.splitSummary
     }
-
-    private var showRibbon: Bool { selection == .all && splitSummary?.showBar == true }
 
     var body: some View {
         let anim: Animation? = isStaticRender ? nil : (reduceMotion ? TelemetryMotion.reduced : TelemetryMotion.popoverTabIndicator)
@@ -550,26 +548,6 @@ struct UsageSourceFilterStrip: View, Equatable {
         }
         .animation(anim, value: selection)
         .background(alignment: .bottom) { HairlineRule(showCrosshairs: false) }
-        .overlay(alignment: .bottom) {
-            if showRibbon, let summary = splitSummary {
-                let entries = filters.compactMap { $0.agentSource }.compactMap { summary.breakdown.entry(for: $0) }
-                let values = entries.map { summary.metric == .cost ? $0.costUSD : Double($0.totalTokens) }
-                Canvas { ctx, size in
-                    let segments = InstrumentMath.allocateSplitBarSegments(
-                        values: values, totalWidth: Double(size.width), gap: 1.5, minSegmentWidth: 2.0
-                    )
-                    for segment in segments {
-                        ctx.fillRect(
-                            CGRect(x: segment.x, y: 0, width: segment.width, height: size.height),
-                            color: theme.sourceAccent(for: entries[segment.index].source)
-                        )
-                    }
-                }
-                .frame(height: 2)
-                .allowsHitTesting(false)
-                .accessibilityHidden(true)
-            }
-        }
         .onDisappear { if !isStaticRender { hovered = nil } }
     }
 
@@ -582,8 +560,6 @@ struct UsageSourceFilterStrip: View, Equatable {
                     size: 10.5,
                     color: selected ? theme.inkPrimary : theme.inkSecondary
                 )
-            } else if selected {
-                Rectangle().fill(theme.accent).frame(width: 3.5, height: 3.5)
             }
             monoText(
                 filter.agentSource?.badgeCode ?? filter.pillLabel,
@@ -607,14 +583,12 @@ struct UsageSourceFilterStrip: View, Equatable {
             if selected {
                 if isStaticRender {
                     Rectangle().fill(theme.surfaceRaised.opacity(theme.isDark ? 0.42 : 0.65))
-                    if !showRibbon { Rectangle().fill(theme.accent).frame(height: 1.5) }
+                    Rectangle().fill(theme.accent).frame(height: 1.5)
                 } else {
                     Rectangle().fill(theme.surfaceRaised.opacity(theme.isDark ? 0.42 : 0.65))
                         .matchedGeometryEffect(id: "usageSrcPlate", in: filterNS)
-                    if !showRibbon {
-                        Rectangle().fill(theme.accent).frame(height: 1.5)
-                            .matchedGeometryEffect(id: "usageSrcRule", in: filterNS)
-                    }
+                    Rectangle().fill(theme.accent).frame(height: 1.5)
+                        .matchedGeometryEffect(id: "usageSrcRule", in: filterNS)
                 }
             } else if isHovered {
                 Rectangle().fill(theme.surfaceRaised.opacity(0.36))
