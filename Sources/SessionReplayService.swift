@@ -12,68 +12,196 @@ final class SessionReplayService {
     private static let wfToks = [Data("\"run_workflow\"".utf8), Data("default_api:run_workflow".utf8)]
     private static let subToks = [Data("\"invoke_subagent\"".utf8), Data("\"define_subagent\"".utf8)]
 
+    private final class SourceAuthBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var sources: Set<AgentSource> = [.antigravity]
+        private var epoch: UInt64 = 0
+        func update(_ normalized: Set<AgentSource>, authEpoch: UInt64?) -> Bool {
+            lock.withLock {
+                let nextEpoch = authEpoch ?? (epoch &+ 1)
+                let didChange = sources != normalized || (authEpoch != nil && epoch != nextEpoch)
+                guard didChange else { return false }
+                sources = normalized
+                epoch = nextEpoch
+                return true
+            }
+        }
+        func currentSources() -> Set<AgentSource> { lock.withLock { sources } }
+        func currentState() -> (sources: Set<AgentSource>, epoch: UInt64) { lock.withLock { (sources, epoch) } }
+        func currentEpoch() -> UInt64 { lock.withLock { epoch } }
+        func isCurrent(epoch expectedEpoch: UInt64, requiring source: AgentSource? = nil) -> Bool {
+            lock.withLock {
+                guard epoch == expectedEpoch else { return false }
+                if let source, !sources.contains(source) { return false }
+                return true
+            }
+        }
+        func runIfAuthorized<T>(epoch expectedEpoch: UInt64, requiring source: AgentSource? = nil, _ op: () -> T) -> T? {
+            lock.withLock {
+                guard epoch == expectedEpoch else { return nil }
+                if let source, !sources.contains(source) { return nil }
+                return op()
+            }
+        }
+        func makeExternalAuthGuard(
+            epoch expectedEpoch: UInt64,
+            requiring source: AgentSource,
+            extraCheck: (@Sendable () -> Bool)? = nil
+        ) -> ExternalAuthGuard {
+            ExternalAuthGuard(
+                isCurrent: { [self] in
+                    self.isCurrent(epoch: expectedEpoch, requiring: source) && (extraCheck?() ?? true)
+                },
+                runCritical: { [self] op in
+                    self.runIfAuthorized(epoch: expectedEpoch, requiring: source) {
+                        guard extraCheck?() ?? true else { return nil }
+                        return op()
+                    } ?? nil
+                }
+            )
+        }
+    }
+
     private let homeDir: String, envDataDir: String?
+    private let external: ExternalUsageScanner
     private let queue = DispatchQueue(label: "com.kuen54.AGYMonitor.replay", qos: .userInitiated)
-    private let sourcesLock = NSLock()
-    private var _enabledSources: Set<AgentSource> = [.antigravity]
+    private let authBox = SourceAuthBox()
+    /// Optional diagnostic/test hook invoked right after AGY indexing/manifest reads and before external discovery (nil in production).
+    var onAfterAGYPhaseBeforeExternal: (() -> Void)?
     private var timelineCache = BoundedLRUState<String, ReplayTimeline>(maxEntries: timelineCacheCapacity)
     private var usageCache = BoundedLRUState<String, CachedConversationUsage>(maxEntries: usageCacheCapacity)
     private var unindexedChildrenCache = BoundedLRUState<String, (mtime: Double, childIds: [String])>(maxEntries: usageCacheCapacity)
     private var drillDownResultCache = BoundedLRUState<String, CachedDrillDownResult>(maxEntries: 32)
     private var cachedRecordsStamp = "", cachedRecords: [String: ConversationRecord] = [:]
+    private var delegationManifestCache: [String: (size: Int64, mtime: Double, record: DelegationManifestRecord?)] = [:]
 
-    init(homeDir: String = NSHomeDirectory(), envDataDir: String? = ProcessInfo.processInfo.environment["ANTIGRAVITY_DATA_DIR"]) {
+    init(
+        homeDir: String = NSHomeDirectory(),
+        envDataDir: String? = ProcessInfo.processInfo.environment["ANTIGRAVITY_DATA_DIR"],
+        externalScanner: ExternalUsageScanner? = nil
+    ) {
         self.homeDir = homeDir
+        self.external = externalScanner ?? (homeDir == NSHomeDirectory() ? .shared : ExternalUsageScanner(homeDir: homeDir))
         self.envDataDir = envDataDir
     }
 
-    func setEnabledSources(_ sources: Set<AgentSource>) {
+    func setEnabledSources(_ sources: Set<AgentSource>, authEpoch: UInt64? = nil) {
         var normalized = sources
         normalized.insert(.antigravity)
-        let changed = sourcesLock.withLock { () -> Bool in
-            guard _enabledSources != normalized else { return false }
-            _enabledSources = normalized
-            return true
-        }
-        if changed {
+        if authBox.update(normalized, authEpoch: authEpoch) {
             queue.async { [weak self] in
                 self?.drillDownResultCache.removeAll()
+                self?.timelineCache.removeAll()
             }
         }
     }
 
     private func currentEnabledSources() -> Set<AgentSource> {
-        sourcesLock.withLock { _enabledSources }
+        authBox.currentSources()
+    }
+
+    private func currentEnabledSourcesAndEpoch() -> (sources: Set<AgentSource>, epoch: UInt64) {
+        authBox.currentState()
+    }
+
+    private func currentSourceAuthEpoch() -> UInt64 {
+        authBox.currentEpoch()
     }
 
     private static func isExternalMissionId(_ id: String) -> Bool {
-        (id.hasPrefix("cdx:") && id.count > 4) || (id.hasPrefix("cc:") && id.count > 3)
+        guard let decoded = ReplayLogic.decodeReplayMissionKey(id) else { return false }
+        return decoded.source != .antigravity
     }
 
     private static func isSafeMissionId(_ id: String) -> Bool {
-        guard AGYLocator.isSafeConversationId(id) else { return false }
-        if id.hasPrefix("cdx:") { return AGYLocator.isSafeConversationId(String(id.dropFirst(4))) }
-        if id.hasPrefix("cc:") { return AGYLocator.isSafeConversationId(String(id.dropFirst(3))) }
-        return true
+        guard let decoded = ReplayLogic.decodeReplayMissionKey(id) else { return false }
+        return AGYLocator.isSafeConversationId(decoded.rawId)
+    }
+
+    /// Background-queue playability probe verifying ACTUAL playable steps (not just file/header presence)
+    /// under the current source authorization epoch (R2 P1-4: never runs on the UI render thread!).
+    func checkStandaloneReplayPlayableAsync(
+        source: AgentSource,
+        rawThreadId: String,
+        isCurrent: (@Sendable () -> Bool)? = nil,
+        completion: @escaping (Bool) -> Void
+    ) {
+        guard source != .antigravity,
+              AGYLocator.isSafeConversationId(rawThreadId),
+              !SessionLogic.isSyntheticTemporarySessionId(rawThreadId) else {
+            DispatchQueue.main.async { completion(false) }
+            return
+        }
+        let (enabledAtStart, epochAtStart) = currentEnabledSourcesAndEpoch()
+        guard enabledAtStart.contains(source) else {
+            DispatchQueue.main.async { completion(false) }
+            return
+        }
+        let box = authBox
+        let srcGuard = box.makeExternalAuthGuard(epoch: epochAtStart, requiring: source, extraCheck: isCurrent)
+        let alive = srcGuard.isCurrent
+        queue.async { [weak self] in
+            guard let self, alive() else {
+                DispatchQueue.main.async { completion(false) }
+                return
+            }
+            let playable: Bool
+            switch source {
+            case .codex:
+                let files = self.external.codexReplayFiles(threadIds: [rawThreadId], authGuard: srcGuard)
+                if files.isEmpty || !alive() {
+                    playable = false
+                } else {
+                    let steps = self.external.loadCodexSteps(files, authGuard: srcGuard)
+                    playable = alive() && steps.values.contains { !$0.isEmpty }
+                }
+            case .claudeCode:
+                let mid = ReplayLogic.replaySessionKey(source: .claudeCode, sessionId: rawThreadId)
+                playable = alive() && (self.external.loadTimeline(missionId: mid, authGuard: srcGuard) != nil)
+            case .antigravity:
+                playable = false
+            }
+            DispatchQueue.main.async { completion(alive() ? playable : false) }
+        }
     }
 
     func listRecentMissionsAsync(
-        liveSessionIds: Set<String> = [],
+        liveSessionKeys: Set<SessionKey> = [],
         limit: Int = defaultMissionLimit,
         ensuringMissionId: String? = nil,
+        isCurrent: (@Sendable () -> Bool)? = nil,
         completion: @escaping ([ReplayMissionSummary]) -> Void
     ) {
         let cap = max(1, limit)
+        let (enabledAtStart, epochAtStart) = currentEnabledSourcesAndEpoch()
+        let encodedLiveIds = Set(liveSessionKeys.map(\.replayMissionId).filter { !$0.isEmpty })
+        let box = authBox
+        let alive: @Sendable () -> Bool = { box.isCurrent(epoch: epochAtStart) && (isCurrent?() ?? true) }
+        let guardForSource: @Sendable (AgentSource) -> ExternalAuthGuard = { src in
+            box.makeExternalAuthGuard(epoch: epochAtStart, requiring: src, extraCheck: isCurrent)
+        }
         queue.async { [weak self] in
-            let list = self?.scanRecentMissions(liveSessionIds: liveSessionIds, limit: cap, ensuringMissionId: ensuringMissionId) ?? []
-            DispatchQueue.main.async { completion(list) }
+            guard let self, alive() else {
+                DispatchQueue.main.async { completion([]) }
+                return
+            }
+            let list = self.scanRecentMissions(
+                liveSessionKeys: liveSessionKeys,
+                encodedLiveIds: encodedLiveIds,
+                enabledSources: enabledAtStart,
+                limit: cap,
+                ensuringMissionId: ensuringMissionId,
+                isCurrent: alive,
+                guardForSource: guardForSource
+            )
+            DispatchQueue.main.async { completion(alive() ? list : []) }
         }
     }
 
     func queryTopSessionsAsync(
         filter: SessionDrillDownFilter,
         sources: Set<AgentSource>? = nil,
-        liveSessionIds: Set<String> = [],
+        liveSessionKeys: Set<SessionKey> = [],
         limit: Int = 5,
         isCurrent: (@Sendable () -> Bool)? = nil,
         completion: @escaping ([SessionSummaryDigest]) -> Void
@@ -83,33 +211,68 @@ final class SessionReplayService {
             DispatchQueue.main.async { completion([]) }
             return
         }
-        let targetSources = sources ?? currentEnabledSources()
+        let (enabledAtStart, epochAtStart) = currentEnabledSourcesAndEpoch()
+        let targetSources = (sources ?? enabledAtStart).intersection(enabledAtStart)
+        let encodedLiveIds = Set(liveSessionKeys.map(\.replayMissionId).filter { !$0.isEmpty })
+        let box = authBox
+        let alive: @Sendable () -> Bool = { box.isCurrent(epoch: epochAtStart) && (isCurrent?() ?? true) }
+        let guardForSource: @Sendable (AgentSource) -> ExternalAuthGuard = { src in
+            box.makeExternalAuthGuard(epoch: epochAtStart, requiring: src, extraCheck: isCurrent)
+        }
         queue.async { [weak self] in
-            let alive = isCurrent?() ?? true
-            let result = alive ? (self?.queryTopSessions(filter: filter, sources: targetSources, liveSessionIds: liveSessionIds, limit: cap, isCurrent: isCurrent) ?? []) : []
-            DispatchQueue.main.async { completion((isCurrent?() ?? true) ? result : []) }
+            guard let self else {
+                DispatchQueue.main.async { completion([]) }
+                return
+            }
+            let result = alive() ? self.queryTopSessions(
+                filter: filter,
+                sources: targetSources,
+                liveSessionKeys: liveSessionKeys,
+                encodedLiveIds: encodedLiveIds,
+                enabledSources: enabledAtStart,
+                limit: cap,
+                isCurrent: alive,
+                guardForSource: guardForSource
+            ) : []
+            DispatchQueue.main.async { completion(alive() ? result : []) }
         }
     }
 
     func loadTimelineAsync(missionId: String, isCurrent: (@Sendable () -> Bool)? = nil, completion: @escaping (ReplayTimeline?) -> Void) {
-        guard Self.isSafeMissionId(missionId), isCurrent?() ?? true else {
+        guard Self.isSafeMissionId(missionId),
+              let decoded = ReplayLogic.decodeReplayMissionKey(missionId),
+              isCurrent?() ?? true else {
             DispatchQueue.main.async { completion(nil) }
             return
         }
+        let (enabledAtStart, epochAtStart) = currentEnabledSourcesAndEpoch()
+        let box = authBox
+        let alive: @Sendable () -> Bool = { box.isCurrent(epoch: epochAtStart) && (isCurrent?() ?? true) }
+        let guardForSource: @Sendable (AgentSource) -> ExternalAuthGuard = { src in
+            box.makeExternalAuthGuard(epoch: epochAtStart, requiring: src, extraCheck: isCurrent)
+        }
         queue.async { [weak self] in
-            guard let self = self, isCurrent?() ?? true else {
+            guard let self, alive() else {
                 DispatchQueue.main.async { completion(nil) }
                 return
             }
             let tl: ReplayTimeline?
-            if let (extSrc, _) = ExternalParsersLogic.parseNamespacedMissionId(missionId) {
-                tl = self.currentEnabledSources().contains(extSrc)
-                    ? ExternalUsageScanner.shared.loadTimeline(missionId: missionId)
+            if decoded.source != .antigravity {
+                let extSource = decoded.source
+                let srcGuard = guardForSource(extSource)
+                tl = (enabledAtStart.contains(extSource) && srcGuard.isCurrent())
+                    ? self.external.loadTimeline(missionId: missionId, authGuard: srcGuard)
                     : nil
             } else {
-                tl = self.buildAndCacheTimeline(missionId: missionId, isCurrent: isCurrent)
+                tl = self.buildAndCacheTimeline(
+                    missionId: missionId,
+                    rawConversationId: decoded.rawId,
+                    enabledSources: enabledAtStart,
+                    isCurrent: alive,
+                    guardForSource: guardForSource
+                )
             }
-            DispatchQueue.main.async { completion((isCurrent?() ?? true) ? tl : nil) }
+            DispatchQueue.main.async { completion(alive() ? tl : nil) }
         }
     }
 
@@ -164,7 +327,7 @@ final class SessionReplayService {
 
     private struct CachedDrillDownResult {
         let recordsStamp: String
-        let liveSessionIds: Set<String>
+        let liveSessionKeys: Set<SessionKey>
         let watchedFiles: [(path: String, mtime: Double, size: Int64)]
         let results: [SessionSummaryDigest]
     }
@@ -322,10 +485,11 @@ final class SessionReplayService {
         records: [String: ConversationRecord],
         childrenByParent: [String: [ConversationRecord]],
         battleGroups: [String: [ConversationRecord]],
-        liveSessionIds: Set<String>,
+        delegationManifests: [(record: DelegationManifestRecord, stat: AppFS.Stat)],
+        liveSessionKeys: Set<SessionKey>,
         claimed: inout Set<String>?
     ) -> ReplayMissionSummary? {
-        let isLive = liveSessionIds.contains(r.id)
+        let isLive = liveSessionKeys.contains(SessionKey(source: .antigravity, rawId: r.id))
         if let c = claimed, c.contains(r.id) && !isLive { return nil }
         let brain = locateBrainDir(for: r.id, preferredSurface: r.appDataDir)
         let txPath = brain.map { AGYLocator.transcriptPath(brainDir: $0, conversationId: r.id) }
@@ -336,32 +500,57 @@ final class SessionReplayService {
         if claimed != nil {
             for ch in children { claimed?.insert(ch.conversationId) }
         }
+        let knownTrackIds = Set([r.id] + children.map(\.conversationId))
+        let linkedDelegations = matchingDelegations(for: r.id, knownTrackIds: knownTrackIds, all: delegationManifests)
 
         let dbPeek: (stepCount: Int, firstTs: Double?, lastTs: Double?)? = (!hasTx && dbLoc != nil) ? Self.peekConversationDB(at: dbLoc!.path) : nil
         let hasPlayableDB = (dbPeek?.stepCount ?? 0) > 0
-        if !hasTx && !hasPlayableDB && children.isEmpty && !isLive { return nil }
+        if !hasTx && !hasPlayableDB && children.isEmpty && linkedDelegations.isEmpty && !isLive { return nil }
 
         let needHints = r.battleId.isEmpty && swarm == nil && !children.contains { $0.kind == .battleBranch || $0.kind == .swarmWorker || $0.kind == .workflowStage }
         let peek = (hasTx && txPath != nil) ? Self.peekTranscript(at: txPath!, needHints: needHints) : Peek()
-        let lastActive = max(r.lastModifiedSec, peek.lastTs ?? 0, txStat?.mtime ?? 0, dbPeek?.lastTs ?? 0, dbLoc?.stamp.activityMtime ?? 0)
-        let startedAt = [peek.firstTs, dbPeek?.firstTs, txStat?.birthtime].compactMap { $0 }.first { $0 > AITitleReader.minValidEpochSec }.map { min($0, lastActive > 0 ? lastActive : $0) } ?? lastActive
+        let delegFirstStart = linkedDelegations.compactMap(\.record.startedAtEpoch).min()
+        let delegLastActive = linkedDelegations.compactMap { $0.record.endedAtEpoch ?? $0.record.lastEventAtEpoch ?? $0.record.startedAtEpoch }.max() ?? 0
+        let lastActive = max(r.lastModifiedSec, peek.lastTs ?? 0, txStat?.mtime ?? 0, dbPeek?.lastTs ?? 0, dbLoc?.stamp.activityMtime ?? 0, delegLastActive)
+        let startedAt = [peek.firstTs, dbPeek?.firstTs, txStat?.birthtime, delegFirstStart].compactMap { $0 }.first { $0 > AITitleReader.minValidEpochSec }.map { min($0, lastActive > 0 ? lastActive : $0) } ?? lastActive
         let topology: SessionTopologyKind = (!r.battleId.isEmpty || children.contains { $0.kind == .battleBranch }) ? .battle
             : ((swarm != nil || children.contains { $0.kind == .swarmWorker }) ? .swarm
                 : ((children.contains { $0.kind == .workflowStage } || peek.hasWF) ? .dynamicWorkflow
-                    : ((!children.isEmpty || peek.hasSub) ? .subagentTree : .solo)))
+                    : ((!children.isEmpty || !linkedDelegations.isEmpty || peek.hasSub) ? .subagentTree : .solo)))
         let wsPath = !r.workspacePath.isEmpty ? r.workspacePath : wsHint
         let effectiveSteps = max(r.stepCount, dbPeek?.stepCount ?? 0)
+        let encodedId = ReplayLogic.replaySessionKey(source: .antigravity, sessionId: r.id)
         return ReplayMissionSummary(
-            id: r.id, title: resolveTitle(id: r.id, dbTitle: r.title, dbPreview: r.preview, swarmTitle: swarm?.title, prompt: peek.prompt),
+            id: encodedId, title: resolveTitle(id: r.id, dbTitle: r.title, dbPreview: r.preview, swarmTitle: swarm?.title, prompt: peek.prompt),
             workspaceLabel: wsPath.isEmpty ? "" : ReplayLogic.resolveWorkspaceDisplayName(wsPath, homeDir: homeDir), topology: topology, startedAt: startedAt, lastActiveAt: lastActive,
-            durationSec: max(0.0, lastActive - startedAt), trackCount: 1 + children.count,
+            durationSec: max(0.0, lastActive - startedAt), trackCount: 1 + children.count + Set(linkedDelegations.map {
+                ReplayLogic.delegatedTrackKey(source: $0.record.childSource, childThreadId: $0.record.childThreadId, jobId: $0.record.jobId)
+            }).count,
             stepCount: effectiveSteps > 0 ? effectiveSteps : ((hasTx || hasPlayableDB) ? 1 : 0), isLive: isLive
         )
     }
 
-    private func scanRecentMissions(liveSessionIds: Set<String>, limit: Int, ensuringMissionId: String? = nil) -> [ReplayMissionSummary] {
-        let records = loadAllConversationRecords()
+    private func scanRecentMissions(
+        liveSessionKeys: Set<SessionKey>,
+        encodedLiveIds: Set<String>,
+        enabledSources: Set<AgentSource>,
+        limit: Int,
+        ensuringMissionId: String? = nil,
+        isCurrent: (@Sendable () -> Bool)? = nil,
+        guardForSource: (@Sendable (AgentSource) -> ExternalAuthGuard)? = nil
+    ) -> [ReplayMissionSummary] {
+        let alive: @Sendable () -> Bool = { isCurrent?() ?? true }
+        let resolveGuard: @Sendable (AgentSource) -> ExternalAuthGuard = { src in
+            guardForSource?(src) ?? ExternalAuthGuard.checking(isCurrent)
+        }
+        let sourceAlive: @Sendable (AgentSource) -> Bool = { src in
+            resolveGuard(src).isCurrent() && alive()
+        }
+        guard alive() else { return [] }
+        let records = loadAllConversationRecords(isCurrent: isCurrent)
+        guard alive() else { return [] }
         let (childrenByParent, battleGroups) = indexRelations(records)
+        let delegationManifests = loadDelegationManifests()
 
         var skippedBattle = Set<String>()
         for group in battleGroups.values where group.count > 1 {
@@ -371,7 +560,7 @@ final class SessionReplayService {
 
         let roots = records.values.filter { r in
             if skippedBattle.contains(r.id) { return false }
-            if liveSessionIds.contains(r.id) { return true }
+            if liveSessionKeys.contains(SessionKey(source: .antigravity, rawId: r.id)) { return true }
             if !r.parentConversationId.isEmpty && (records[r.parentConversationId] != nil || locateBrainDir(for: r.parentConversationId, preferredSurface: r.appDataDir) != nil) { return false }
             return r.nestingDepth == 0 && !r.isInternal
         }.sorted {
@@ -382,32 +571,44 @@ final class SessionReplayService {
         var missions: [ReplayMissionSummary] = []
         var claimedOpt: Set<String>? = Set<String>()
         for r in roots {
+            guard alive() else { return [] }
             guard missions.count < limit else { break }
-            if let summary = buildMissionSummary(for: r, records: records, childrenByParent: childrenByParent, battleGroups: battleGroups, liveSessionIds: liveSessionIds, claimed: &claimedOpt) {
+            if let summary = buildMissionSummary(for: r, records: records, childrenByParent: childrenByParent, battleGroups: battleGroups, delegationManifests: delegationManifests, liveSessionKeys: liveSessionKeys, claimed: &claimedOpt) {
                 missions.append(summary)
             }
         }
 
         let ensureTrimmed = ensuringMissionId?.trimmingCharacters(in: .whitespacesAndNewlines)
-        if let rawEnsure = ensureTrimmed,
+        if alive(), let rawEnsure = ensureTrimmed,
            !rawEnsure.isEmpty,
-           !Self.isExternalMissionId(rawEnsure),
-           AGYLocator.isSafeConversationId(rawEnsure),
+           let decodedEnsure = ReplayLogic.decodeReplayMissionKey(rawEnsure),
+           decodedEnsure.source == .antigravity,
+           AGYLocator.isSafeConversationId(decodedEnsure.rawId),
            !missions.contains(where: { $0.id == rawEnsure }) {
-            let targetRec = records[rawEnsure] ?? ConversationRecord(id: rawEnsure)
+            let targetRec = records[decodedEnsure.rawId] ?? ConversationRecord(id: decodedEnsure.rawId)
             var noClaim: Set<String>? = nil
-            if let ensured = buildMissionSummary(for: targetRec, records: records, childrenByParent: childrenByParent, battleGroups: battleGroups, liveSessionIds: liveSessionIds, claimed: &noClaim) {
+            if let ensured = buildMissionSummary(for: targetRec, records: records, childrenByParent: childrenByParent, battleGroups: battleGroups, delegationManifests: delegationManifests, liveSessionKeys: liveSessionKeys, claimed: &noClaim) {
                 missions.append(ensured)
             }
         }
 
-        let externalSources = currentEnabledSources().subtracting([.antigravity])
+        onAfterAGYPhaseBeforeExternal?()
+        guard alive() else { return [] }
+
+        let externalSources = enabledSources.subtracting([.antigravity]).filter { sourceAlive($0) }
         if !externalSources.isEmpty {
-            let externalMissions = ExternalUsageScanner.shared.listRecentMissions(
+            let extAlive: @Sendable () -> Bool = {
+                alive() && externalSources.allSatisfy(sourceAlive)
+            }
+            guard extAlive() else { return [] }
+            let externalMissions = external.listRecentMissions(
                 sources: externalSources,
-                liveSessionIds: liveSessionIds,
-                limit: limit
+                liveSessionIds: encodedLiveIds,
+                limit: limit,
+                isCurrent: extAlive,
+                authGuardForSource: resolveGuard
             )
+            guard alive() else { return [] }
             if !externalMissions.isEmpty {
                 var byId: [String: ReplayMissionSummary] = [:]
                 byId.reserveCapacity(missions.count + externalMissions.count)
@@ -430,22 +631,28 @@ final class SessionReplayService {
         }
 
         if let rawEnsure = ensureTrimmed, !rawEnsure.isEmpty,
-           let (ensureSrc, _) = ExternalParsersLogic.parseNamespacedMissionId(rawEnsure),
-           currentEnabledSources().contains(ensureSrc),
+           let decodedEnsure = ReplayLogic.decodeReplayMissionKey(rawEnsure),
+           decodedEnsure.source != .antigravity,
+           enabledSources.contains(decodedEnsure.source),
            Self.isSafeMissionId(rawEnsure),
-           !missions.contains(where: { $0.id == rawEnsure }),
-           let tl = ExternalUsageScanner.shared.loadTimeline(missionId: rawEnsure) {
-            let steps = tl.tracks.reduce(0) { $0 + $1.totalStepCount }
-            let nowEpoch = Date().timeIntervalSince1970
-            missions.append(ReplayMissionSummary(
-                id: tl.id, title: tl.title, workspaceLabel: tl.workspaceLabel,
-                topology: tl.topology, startedAt: nowEpoch - tl.totalDurationSec,
-                lastActiveAt: nowEpoch, durationSec: tl.totalDurationSec,
-                trackCount: max(1, tl.tracks.count), stepCount: max(1, steps),
-                isLive: liveSessionIds.contains(rawEnsure), source: tl.source
-            ))
+           !missions.contains(where: { $0.id == rawEnsure }) {
+            let extSrc = decodedEnsure.source
+            let ensureGuard = resolveGuard(extSrc)
+            guard ensureGuard.isCurrent() else { return [] }
+            if let tl = external.loadTimeline(missionId: rawEnsure, authGuard: ensureGuard) {
+                guard ensureGuard.isCurrent() else { return [] }
+                let steps = tl.tracks.reduce(0) { $0 + $1.totalStepCount }
+                let nowEpoch = Date().timeIntervalSince1970
+                missions.append(ReplayMissionSummary(
+                    id: tl.id, title: tl.title, workspaceLabel: tl.workspaceLabel,
+                    topology: tl.topology, startedAt: nowEpoch - tl.totalDurationSec,
+                    lastActiveAt: nowEpoch, durationSec: tl.totalDurationSec,
+                    trackCount: max(1, tl.tracks.count), stepCount: max(1, steps),
+                    isLive: liveSessionKeys.contains(decodedEnsure), source: tl.source
+                ))
+            }
         }
-        return missions
+        return alive() ? missions : []
     }
 
     private static func primaryBattleRecord(in group: [ConversationRecord]) -> ConversationRecord {
@@ -646,27 +853,39 @@ final class SessionReplayService {
     private func queryTopSessions(
         filter: SessionDrillDownFilter,
         sources: Set<AgentSource>,
-        liveSessionIds: Set<String>,
+        liveSessionKeys: Set<SessionKey>,
+        encodedLiveIds: Set<String>,
+        enabledSources: Set<AgentSource>,
         limit: Int,
-        isCurrent: (@Sendable () -> Bool)?
+        isCurrent: (@Sendable () -> Bool)?,
+        guardForSource: (@Sendable (AgentSource) -> ExternalAuthGuard)? = nil
     ) -> [SessionSummaryDigest] {
-        let alive = { isCurrent?() ?? true }
+        let alive: @Sendable () -> Bool = { isCurrent?() ?? true }
+        let resolveGuard: @Sendable (AgentSource) -> ExternalAuthGuard = { src in
+            guardForSource?(src) ?? ExternalAuthGuard.checking(isCurrent)
+        }
+        let sourceAlive: @Sendable (AgentSource) -> Bool = { src in
+            resolveGuard(src).isCurrent() && alive()
+        }
         guard alive() else { return [] }
 
         let wantAGY = sources.contains(.antigravity)
-        let externalSources = sources.subtracting([.antigravity]).intersection(currentEnabledSources())
-
         let agyResults: [SessionSummaryDigest] = wantAGY
-            ? queryTopSessionsAGY(filter: filter, liveSessionIds: liveSessionIds, limit: limit, isCurrent: isCurrent)
+            ? queryTopSessionsAGY(filter: filter, liveSessionKeys: liveSessionKeys, limit: limit, isCurrent: isCurrent)
             : []
+        onAfterAGYPhaseBeforeExternal?()
         guard alive() else { return [] }
 
-        let extResults: [SessionSummaryDigest] = !externalSources.isEmpty
-            ? ExternalUsageScanner.shared.queryTopSessions(
+        let externalSources = sources.subtracting([.antigravity]).intersection(enabledSources).filter { sourceAlive($0) }
+        let extAlive: @Sendable () -> Bool = { alive() && externalSources.allSatisfy(sourceAlive) }
+        let extResults: [SessionSummaryDigest] = (!externalSources.isEmpty && extAlive())
+            ? external.queryTopSessions(
                 sources: externalSources,
                 filter: filter,
-                liveSessionIds: liveSessionIds,
-                limit: limit
+                liveSessionIds: encodedLiveIds,
+                limit: limit,
+                isCurrent: extAlive,
+                authGuardForSource: resolveGuard
             )
             : []
         guard alive() else { return [] }
@@ -686,7 +905,7 @@ final class SessionReplayService {
 
     private func queryTopSessionsAGY(
         filter: SessionDrillDownFilter,
-        liveSessionIds: Set<String>,
+        liveSessionKeys: Set<SessionKey>,
         limit: Int,
         isCurrent: (@Sendable () -> Bool)?
     ) -> [SessionSummaryDigest] {
@@ -726,7 +945,7 @@ final class SessionReplayService {
         if !cachedRecordsStamp.isEmpty,
            let hit = drillDownResultCache.get(queryCacheKey),
            hit.recordsStamp == cachedRecordsStamp,
-           hit.liveSessionIds == liveSessionIds {
+           hit.liveSessionKeys == liveSessionKeys {
             let filesFresh = hit.watchedFiles.allSatisfy { w in
                 guard let st = AppFS.stat(w.path) else { return w.size < 0 }
                 return st.mtime == w.mtime && st.size == w.size
@@ -752,8 +971,8 @@ final class SessionReplayService {
         // Also link unindexed swarm/subagent children for candidate roots overlapping the coarse window (mtime-cached).
         let buf = Self.coarseTimeFilterBufferSec
         for r in records.values where parentById[r.id] == nil {
-            if r.lastModifiedSec > 0 && r.lastModifiedSec < windowStart - buf && !liveSessionIds.contains(r.id) { continue }
-            let isLiveRoot = liveSessionIds.contains(r.id)
+            let isLiveRoot = liveSessionKeys.contains(SessionKey(source: .antigravity, rawId: r.id))
+            if r.lastModifiedSec > 0 && r.lastModifiedSec < windowStart - buf && !isLiveRoot { continue }
             let childIds: [String]
             if !isLiveRoot, r.lastModifiedSec > 0, let hit = unindexedChildrenCache.get(r.id), hit.mtime == r.lastModifiedSec {
                 childIds = hit.childIds
@@ -852,7 +1071,7 @@ final class SessionReplayService {
                 let wsName = ReplayLogic.resolveWorkspaceDisplayName(workspaceByRoot[rootId] ?? "", homeDir: homeDir)
                 if wsName != targetWs { continue }
             }
-            let convLive = liveSessionIds.contains(r.id)
+            let convLive = liveSessionKeys.contains(SessionKey(source: .antigravity, rawId: r.id))
             guard let usage = loadConversationUsage(
                 cid: r.id, record: r, windowStart: windowStart, windowEnd: windowEnd, isLive: convLive, isCurrent: isCurrent
             ) else { continue }
@@ -904,7 +1123,7 @@ final class SessionReplayService {
             if let f = usage.firstTs, f < acc.overallFirstTs { acc.overallFirstTs = f }
             if let l = usage.lastTs, l > acc.overallLastTs { acc.overallLastTs = l }
             if usage.isPlayable { acc.isPlayable = true }
-            if convLive || liveSessionIds.contains(rootId) { acc.isLive = true }
+            if convLive || liveSessionKeys.contains(SessionKey(source: .antigravity, rawId: rootId)) { acc.isLive = true }
             if r.id != rootId { acc.hasChild = true }
             if usage.hasWorkflowTool { acc.hasWorkflowTool = true }
             if usage.hasSubagentTool { acc.hasSubagentTool = true }
@@ -966,7 +1185,7 @@ final class SessionReplayService {
             let playable = acc.isPlayable || (swarm != nil && rootBrain.flatMap { AppFS.stat(Self.swarmBoardPath(brainDir: $0, conversationId: rootId)) } != nil)
 
             results.append(SessionSummaryDigest(
-                id: rootId,
+                id: ReplayLogic.replaySessionKey(source: .antigravity, sessionId: rootId),
                 title: safeTitle.isEmpty ? "Session \(rootId.prefix(8))" : safeTitle,
                 workspaceLabel: wsLabel,
                 topology: topology,
@@ -983,12 +1202,13 @@ final class SessionReplayService {
             var watched: [(path: String, mtime: Double, size: Int64)] = []
             watched.reserveCapacity(results.count * 2)
             for item in results {
-                let surf = records[item.id]?.appDataDir
-                if let b = locateBrainDir(for: item.id, preferredSurface: surf) {
-                    let tp = AGYLocator.transcriptPath(brainDir: b, conversationId: item.id)
+                let rawRootId = ReplayLogic.decodeReplayMissionKey(item.id)?.rawId ?? item.id
+                let surf = records[rawRootId]?.appDataDir
+                if let b = locateBrainDir(for: rawRootId, preferredSurface: surf) {
+                    let tp = AGYLocator.transcriptPath(brainDir: b, conversationId: rawRootId)
                     if let st = AppFS.stat(tp) { watched.append((tp, st.mtime, st.size)) }
                 }
-                if let db = locateConversationDB(for: item.id, preferredSurface: surf) {
+                if let db = locateConversationDB(for: rawRootId, preferredSurface: surf) {
                     watched.append((db.path, db.stamp.dbMtime, db.stamp.dbSize))
                     let walPath = db.path + "-wal"
                     if let wst = AppFS.stat(walPath) {
@@ -999,7 +1219,7 @@ final class SessionReplayService {
                 }
             }
             drillDownResultCache.set(
-                CachedDrillDownResult(recordsStamp: cachedRecordsStamp, liveSessionIds: liveSessionIds, watchedFiles: watched, results: results),
+                CachedDrillDownResult(recordsStamp: cachedRecordsStamp, liveSessionKeys: liveSessionKeys, watchedFiles: watched, results: results),
                 for: queryCacheKey
             )
         }
@@ -1079,20 +1299,30 @@ final class SessionReplayService {
         }
     }
 
-    private func buildAndCacheTimeline(missionId: String, isCurrent: (@Sendable () -> Bool)? = nil) -> ReplayTimeline? {
-        let alive = { isCurrent?() ?? true }
+    private func buildAndCacheTimeline(
+        missionId: String,
+        rawConversationId: String,
+        enabledSources: Set<AgentSource>,
+        isCurrent: (@Sendable () -> Bool)? = nil,
+        guardForSource: (@Sendable (AgentSource) -> ExternalAuthGuard)? = nil
+    ) -> ReplayTimeline? {
+        let alive: @Sendable () -> Bool = { isCurrent?() ?? true }
+        let codexGuard: ExternalAuthGuard = guardForSource?(.codex) ?? ExternalAuthGuard.checking(isCurrent)
+        let codexAlive: @Sendable () -> Bool = {
+            codexGuard.isCurrent() && alive()
+        }
         guard alive() else { return nil }
         let records = loadAllConversationRecords(isCurrent: isCurrent)
-        let rootRec = records[missionId], prefSurf = rootRec?.appDataDir, rootBrain = locateBrainDir(for: missionId, preferredSurface: prefSurf)
-        let rootDBLoc = locateConversationDB(for: missionId, preferredSurface: prefSurf)
+        let rootRec = records[rawConversationId], prefSurf = rootRec?.appDataDir, rootBrain = locateBrainDir(for: rawConversationId, preferredSurface: prefSurf)
+        let rootDBLoc = locateConversationDB(for: rawConversationId, preferredSurface: prefSurf)
         guard alive(), rootRec != nil || rootBrain != nil || rootDBLoc != nil else { return nil }
 
-        let rootTxPath = rootBrain.map { AGYLocator.transcriptPath(brainDir: $0, conversationId: missionId) }
+        let rootTxPath = rootBrain.map { AGYLocator.transcriptPath(brainDir: $0, conversationId: rawConversationId) }
         let rootStat = rootTxPath.flatMap(AppFS.stat), (childrenByParent, battleGroups) = indexRelations(records)
-        let swarm = rootBrain.flatMap { inspectSwarmDir(brainDir: $0, conversationId: missionId) }
-        let boardPath = rootBrain.map { Self.swarmBoardPath(brainDir: $0, conversationId: missionId) }
-        let boardStat = boardPath.flatMap(AppFS.stat), membersStat = rootBrain.flatMap { AppFS.stat(AGYLocator.swarmMembersPath(brainDir: $0, conversationId: missionId)) }
-        let (allChildren, wsHint) = discoverChildren(rootId: missionId, rootBrainDir: rootBrain, rootRecord: rootRec, records: records, childrenByParent: childrenByParent, battleGroups: battleGroups, preloadedSwarm: swarm?.members)
+        let swarm = rootBrain.flatMap { inspectSwarmDir(brainDir: $0, conversationId: rawConversationId) }
+        let boardPath = rootBrain.map { Self.swarmBoardPath(brainDir: $0, conversationId: rawConversationId) }
+        let boardStat = boardPath.flatMap(AppFS.stat), membersStat = rootBrain.flatMap { AppFS.stat(AGYLocator.swarmMembersPath(brainDir: $0, conversationId: rawConversationId)) }
+        let (allChildren, wsHint) = discoverChildren(rootId: rawConversationId, rootBrainDir: rootBrain, rootRecord: rootRec, records: records, childrenByParent: childrenByParent, battleGroups: battleGroups, preloadedSwarm: swarm?.members)
         guard alive() else { return nil }
 
         typealias SelectedChild = (child: DiscoveredChild, txPath: String?, txStat: AppFS.Stat?, dbPath: String?, dbStamp: AppFS.DBWalStamp?)
@@ -1112,10 +1342,28 @@ final class SessionReplayService {
             return a.child.name != b.child.name ? a.child.name < b.child.name : a.child.conversationId < b.child.conversationId
         }.prefix(Self.maxChildTracks)
 
+        let knownTrackIds = Set([rawConversationId] + allChildren.map(\.conversationId))
+        let linkedDelegations = matchingDelegations(for: rawConversationId, knownTrackIds: knownTrackIds, all: loadDelegationManifests())
+        onAfterAGYPhaseBeforeExternal?()
+        guard alive() else { return nil }
+        let allowCodexRollouts = enabledSources.contains(.codex) && codexAlive()
+        let ids = Set(linkedDelegations.compactMap { item -> String? in
+            guard allowCodexRollouts, item.record.childSource == .codex else { return nil }
+            return item.record.childThreadId
+        })
+        let rollouts: [ExternalParsedFileEntry] = (!ids.isEmpty && codexAlive())
+            ? external.codexReplayFiles(threadIds: ids, authGuard: codexGuard)
+            : []
+        guard alive() else { return nil }
+        let pricing: NativePricingCatalog = rollouts.isEmpty ? .fallback : external.loadPricingCatalog()
+        guard alive() else { return nil }
         let cacheKey = Self.buildCacheKey(
             missionId: missionId, rootStat: rootStat, rootDBStamp: rootDBLoc?.stamp,
             membersStat: membersStat, boardStat: boardStat,
-            childStats: selected.map { ($0.child.conversationId, $0.txStat, $0.dbStamp) }
+            childStats: selected.map { ($0.child.conversationId, $0.txStat, $0.dbStamp) },
+            delegationStats: linkedDelegations.map { ("\($0.record.childSource.rawValue):\($0.record.jobId)", $0.stat) },
+            rollouts: rollouts, pricingSignature: pricing.replaySignature,
+            enabledSources: enabledSources
         )
         if let cached = timelineCache.get(cacheKey) { return alive() ? cached : nil }
 
@@ -1156,19 +1404,66 @@ final class SessionReplayService {
                 childInputs.append(ReplayChildInput(conversationId: item.child.conversationId, name: item.child.name, roleLabel: item.child.roleLabel, kind: item.child.kind, parentId: item.child.parentId, depth: item.child.depth, steps: steps))
             }
         }
-        guard alive(), !rootSteps.isEmpty || !childInputs.isEmpty || !boardEvents.isEmpty else { return nil }
+        guard alive(), !rootSteps.isEmpty || !childInputs.isEmpty || !boardEvents.isEmpty || !linkedDelegations.isEmpty else { return nil }
 
         let prompt = rootTxPath.flatMap { Self.peekTranscript(at: $0, needHints: false).prompt }
         let bid = rootRec?.battleId.trimmingCharacters(in: .whitespacesAndNewlines)
+        let canonical = ReplayLogic.canonicalizeAGYTimelineInputs(
+            rawRootId: rawConversationId,
+            children: childInputs,
+            childSQLiteData: childSQLiteData
+        )
         let meta = ReplayMissionMeta(
-            conversationId: missionId,
-            title: resolveTitle(id: missionId, dbTitle: rootRec?.title ?? "", dbPreview: rootRec?.preview ?? "", swarmTitle: swarm?.title, prompt: prompt),
+            conversationId: canonical.rootMissionId,
+            title: resolveTitle(id: rawConversationId, dbTitle: rootRec?.title ?? "", dbPreview: rootRec?.preview ?? "", swarmTitle: swarm?.title, prompt: prompt),
             workspaceLabel: wsPath.isEmpty ? "" : ReplayLogic.resolveWorkspaceDisplayName(wsPath, homeDir: homeDir), battleId: (bid?.isEmpty == false) ? bid : nil, hasSwarmDir: swarm != nil
         )
-        let timeline = ReplayLogic.buildTimeline(
-            meta: meta, rootSteps: rootSteps, children: childInputs, boardEvents: boardEvents,
-            rootSQLiteData: rootSQLiteData, childSQLiteData: childSQLiteData
+        let baseTimeline = ReplayLogic.buildTimeline(
+            meta: meta, rootSteps: rootSteps, children: canonical.children, boardEvents: boardEvents,
+            rootSQLiteData: rootSQLiteData, childSQLiteData: canonical.childSQLiteData
         )
+        let timeline: ReplayTimeline
+        if !linkedDelegations.isEmpty {
+            var parentRawTs: [Double] = []
+            parentRawTs.reserveCapacity(rootSteps.count + boardEvents.count + childInputs.reduce(0) { $0 + $1.steps.count })
+            for s in rootSteps where s.timestamp.isFinite && s.timestamp > 0 { parentRawTs.append(s.timestamp) }
+            for c in childInputs {
+                for s in c.steps where s.timestamp.isFinite && s.timestamp > 0 { parentRawTs.append(s.timestamp) }
+            }
+            for b in boardEvents where b.timestamp.isFinite && b.timestamp > 0 { parentRawTs.append(b.timestamp) }
+            let parentOriginTs = parentRawTs.min()
+            guard alive() else { return nil }
+            let tracks: [String: [ReplayRawStep]]
+            if !rollouts.isEmpty {
+                guard codexAlive() else { return nil }
+                tracks = external.loadCodexSteps(rollouts, authGuard: codexGuard)
+                guard alive() else { return nil }
+            } else {
+                tracks = [:]
+            }
+            let tree = CodexThreadIndex(rollouts)
+            let delegatedInputs = linkedDelegations.map { item -> ReplayDelegatedTrackInput in
+                let manifest = item.record
+                let thread = manifest.childThreadId
+                let steps = (enabledSources.contains(.codex) && manifest.childSource == .codex) ? (thread.flatMap { tracks[$0] } ?? []) : []
+                let children = (enabledSources.contains(.codex) && manifest.childSource == .codex) ? (thread.map { tree.replayChildren(of: $0, steps: tracks) } ?? []) : []
+                let mappedParentTrackId = ReplayLogic.replaySessionKey(source: .antigravity, sessionId: item.parentTrackId)
+                return ReplayDelegatedTrackInput(
+                    manifest: manifest, childOriginTimestamp: steps.first?.timestamp,
+                    parentTrackId: mappedParentTrackId, childRawSteps: steps, descendants: children
+                )
+            }
+            guard alive() else { return nil }
+            timeline = ReplayLogic.mergeDelegatedTracks(
+                into: baseTimeline,
+                parentOriginTimestamp: parentOriginTs,
+                parentRawTimestamps: parentRawTs,
+                delegatedTracks: delegatedInputs, pricing: pricing
+            )
+        } else {
+            timeline = baseTimeline
+        }
+        guard alive() else { return nil }
         timelineCache.set(timeline, for: cacheKey)
         return timeline
     }
@@ -1444,18 +1739,105 @@ final class SessionReplayService {
         }
     }
 
+    // MARK: - 4. Cross-Harness Delegation Manifest & Codex Rollout Loader
+
+    private func loadDelegationManifests() -> [(record: DelegationManifestRecord, stat: AppFS.Stat)] {
+        let dir = AGYLocator.delegationsDir(
+            home: homeDir,
+            envDelegationsDir: AGYLocator.resolvedDelegationsEnvDir(environment: ProcessInfo.processInfo.environment)
+        )
+        guard AppFS.isDir(dir), let entries = try? FileManager.default.contentsOfDirectory(atPath: dir) else {
+            if !delegationManifestCache.isEmpty { delegationManifestCache.removeAll(keepingCapacity: false) }
+            return []
+        }
+        var seenPaths = Set<String>()
+        var out: [(record: DelegationManifestRecord, stat: AppFS.Stat)] = []
+        for name in entries.sorted() where name.hasSuffix(".json") && !name.hasPrefix(".") {
+            let fullPath = (dir as NSString).appendingPathComponent(name)
+            guard let st = AppFS.stat(fullPath), !st.isDir, st.size > 0, st.size <= 256 * 1024 else { continue }
+            seenPaths.insert(fullPath)
+            if let hit = delegationManifestCache[fullPath], hit.size == st.size, hit.mtime == st.mtime {
+                if let rec = hit.record { out.append((rec, st)) }
+                continue
+            }
+            let parsed = (try? Data(contentsOf: URL(fileURLWithPath: fullPath))).flatMap {
+                SessionLogic.parseDelegationManifestJSON($0, expectedFilename: name)
+            }
+            delegationManifestCache[fullPath] = (st.size, st.mtime, parsed)
+            if let rec = parsed { out.append((rec, st)) }
+        }
+        if delegationManifestCache.count != seenPaths.count {
+            delegationManifestCache = delegationManifestCache.filter { seenPaths.contains($0.key) }
+        }
+        return out
+    }
+
+    private func matchingDelegations(
+        for rootId: String,
+        knownTrackIds: Set<String>,
+        all: [(record: DelegationManifestRecord, stat: AppFS.Stat)]
+    ) -> [(record: DelegationManifestRecord, stat: AppFS.Stat, parentTrackId: String)] {
+        struct DelegJobKey: Hashable {
+            let childSource: AgentSource
+            let jobId: String
+        }
+        var byJob: [DelegJobKey: (record: DelegationManifestRecord, stat: AppFS.Stat, parentTrackId: String)] = [:]
+        for item in all {
+            let m = item.record
+            guard m.parentSource == .antigravity else { continue }
+            let resolvedParent: String?
+            if let pid = m.parentConversationId, knownTrackIds.contains(pid) {
+                resolvedParent = pid
+            } else if m.rootConversationId == rootId {
+                resolvedParent = rootId
+            } else {
+                resolvedParent = nil
+            }
+            guard let parentTrackId = resolvedParent else { continue }
+            let jk = DelegJobKey(childSource: m.childSource, jobId: m.jobId)
+            if let ex = byJob[jk] {
+                let mTs = m.lastEventAtEpoch ?? m.startedAtEpoch ?? 0
+                let exTs = ex.record.lastEventAtEpoch ?? ex.record.startedAtEpoch ?? 0
+                if m.round > ex.record.round || (m.round == ex.record.round && mTs >= exTs) {
+                    byJob[jk] = (m, item.stat, parentTrackId)
+                }
+            } else {
+                byJob[jk] = (m, item.stat, parentTrackId)
+            }
+        }
+        return byJob.values.sorted { a, b in
+            let at = a.record.startedAtEpoch ?? a.record.lastEventAtEpoch ?? .greatestFiniteMagnitude
+            let bt = b.record.startedAtEpoch ?? b.record.lastEventAtEpoch ?? .greatestFiniteMagnitude
+            if at != bt { return at < bt }
+            if a.record.round != b.record.round { return a.record.round < b.record.round }
+            if a.record.jobId != b.record.jobId { return a.record.jobId < b.record.jobId }
+            return a.record.childSource.rawValue < b.record.childSource.rawValue
+        }.prefix(Self.maxChildTracks).map { $0 }
+    }
+
     private static func buildCacheKey(
         missionId: String, rootStat: AppFS.Stat?, rootDBStamp: AppFS.DBWalStamp?,
         membersStat: AppFS.Stat?, boardStat: AppFS.Stat?,
-        childStats: [(String, AppFS.Stat?, AppFS.DBWalStamp?)]
+        childStats: [(String, AppFS.Stat?, AppFS.DBWalStamp?)],
+        delegationStats: [(String, AppFS.Stat)] = [],
+        rollouts: [ExternalParsedFileEntry], pricingSignature: Int,
+        enabledSources: Set<AgentSource> = [.antigravity]
     ) -> String {
         func ms(_ s: Double) -> Int64 { (s * 1000).isFinite ? Int64(min(max(s * 1000, -Double(Int64.max / 2)), Double(Int64.max / 2))) : 0 }
-        var parts = [missionId]
+        let srcKey = enabledSources.map(\.rawValue).sorted().joined(separator: ",")
+        var parts = [missionId, "s:\(srcKey)"]
         for (p, st) in [("r", rootStat), ("m", membersStat), ("b", boardStat)] where st != nil { parts.append("\(p):\(ms(st!.mtime)):\(st!.size)") }
         if let db = rootDBStamp { parts.append("rd:\(ms(db.dbMtime)):\(db.dbSize):\(ms(db.walMtime)):\(db.walSize)") }
         for (cid, st, db) in childStats {
             if let st { parts.append("\(cid):\(ms(st.mtime)):\(st.size)") }
             if let db { parts.append("\(cid)d:\(ms(db.dbMtime)):\(db.dbSize):\(ms(db.walMtime)):\(db.walSize)") }
+        }
+        parts.append("prices:\(pricingSignature)")
+        for (jobId, mst) in delegationStats {
+            parts.append("dj:\(jobId):\(ms(mst.mtime)):\(mst.size)")
+        }
+        for file in rollouts {
+            parts.append("dr:\(file.path):\(file.inode):\(file.mtimeNs):\(file.size)")
         }
         return parts.joined(separator: "|")
     }

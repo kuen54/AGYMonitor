@@ -8,19 +8,68 @@ public struct ExternalSourceScanReport: Equatable, Sendable {
     public let allDays: [DailyUsage]
     public let time: TimeData
     public let hasAnyLocalData: Bool
+    public let diagnostics: SourceScanDiagnostics
+    public let workspaceDistinctPathsByName: [String: Set<String>]
+    /// Exact per-day contributing local workspace paths (`dayKey -> workspaceName -> canonicalPaths`) — strictly in-memory, never persisted (M6).
+    public let workspacePathsByDay: [String: [String: Set<String>]]
+
+    public var ambiguousWorkspaceNames: Set<String> {
+        Set(workspaceDistinctPathsByName.compactMap { $0.value.count > 1 ? $0.key : nil })
+    }
 
     public init(
         source: AgentSource,
         period: PeriodUsage,
         allDays: [DailyUsage],
         time: TimeData,
-        hasAnyLocalData: Bool
+        hasAnyLocalData: Bool,
+        diagnostics: SourceScanDiagnostics = .completeClean,
+        workspaceDistinctPathsByName: [String: Set<String>] = [:],
+        workspacePathsByDay: [String: [String: Set<String>]] = [:]
     ) {
         self.source = source
         self.period = period
         self.allDays = allDays
         self.time = time
         self.hasAnyLocalData = hasAnyLocalData
+        self.diagnostics = diagnostics
+        self.workspaceDistinctPathsByName = workspaceDistinctPathsByName
+        self.workspacePathsByDay = workspacePathsByDay
+    }
+
+    public func withDiagnostics(_ next: SourceScanDiagnostics) -> ExternalSourceScanReport {
+        ExternalSourceScanReport(
+            source: source,
+            period: period,
+            allDays: allDays,
+            time: time,
+            hasAnyLocalData: hasAnyLocalData,
+            diagnostics: next,
+            workspaceDistinctPathsByName: workspaceDistinctPathsByName,
+            workspacePathsByDay: workspacePathsByDay
+        )
+    }
+
+    /// Returns contributing local workspace paths scoped strictly to days within `[startDayKey...endDayKey]` (M6).
+    public func workspacePaths(forDayRange startDayKey: String, endDayKey: String) -> [String: Set<String>] {
+        if !workspacePathsByDay.isEmpty {
+            var out: [String: Set<String>] = [:]
+            for (dk, dayMap) in workspacePathsByDay where AppDate.isValidDayKey(dk) && dk >= startDayKey && dk <= endDayKey {
+                for (name, paths) in dayMap where !name.isEmpty && !paths.isEmpty {
+                    out[name, default: []].formUnion(paths)
+                }
+            }
+            return out
+        }
+        guard !workspaceDistinctPathsByName.isEmpty else { return [:] }
+        var activeNames = Set<String>()
+        for d in allDays where AppDate.isValidDayKey(d.dateString) && d.dateString >= startDayKey && d.dateString <= endDayKey {
+            for w in d.workspaces where w.cost > 0 || w.tokens > 0 || w.sessions > 0 {
+                activeNames.insert(w.name)
+            }
+        }
+        if activeNames.isEmpty { return [:] }
+        return workspaceDistinctPathsByName.filter { activeNames.contains($0.key) }
     }
 
     public func dailyBreakdown(forYearMonth yearMonth: String) -> [DailyUsage]? {
@@ -28,50 +77,6 @@ public struct ExternalSourceScanReport: Equatable, Sendable {
         let prefix = yearMonth + "-"
         let filtered = allDays.filter { $0.dateString.hasPrefix(prefix) }.sorted { $0.day < $1.day }
         return filtered.isEmpty ? nil : filtered
-    }
-}
-
-public struct ExternalTokenRates: Codable, Equatable, Sendable {
-    public let inputPerM: Double
-    public let outputPerM: Double
-    public let cacheWritePerM: Double
-    public let cacheWrite1hPerM: Double
-    public let cacheReadPerM: Double
-
-    public init(
-        inputPerM: Double,
-        outputPerM: Double,
-        cacheWritePerM: Double,
-        cacheWrite1hPerM: Double? = nil,
-        cacheReadPerM: Double
-    ) {
-        self.inputPerM = inputPerM
-        self.outputPerM = outputPerM
-        self.cacheWritePerM = cacheWritePerM
-        self.cacheWrite1hPerM = cacheWrite1hPerM ?? (inputPerM * 2.0)
-        self.cacheReadPerM = cacheReadPerM
-    }
-
-    public init(from native: NativeTokenRates, cacheWrite1hPerM: Double? = nil) {
-        self.inputPerM = native.inputPerM
-        self.outputPerM = native.outputPerM
-        self.cacheWritePerM = native.cacheWritePerM
-        self.cacheWrite1hPerM = cacheWrite1hPerM ?? (native.inputPerM * 2.0)
-        self.cacheReadPerM = native.cacheReadPerM
-    }
-
-    @inline(__always)
-    public func costUSD(input: Int, output: Int, cacheWrite5m: Int, cacheWrite1h: Int, cacheRead: Int) -> Double {
-        Double(max(0, input)) * (inputPerM * 1e-6)
-            + Double(max(0, output)) * (outputPerM * 1e-6)
-            + Double(max(0, cacheWrite5m)) * (cacheWritePerM * 1e-6)
-            + Double(max(0, cacheWrite1h)) * (cacheWrite1hPerM * 1e-6)
-            + Double(max(0, cacheRead)) * (cacheReadPerM * 1e-6)
-    }
-
-    @inline(__always)
-    public func costUSD(input: Int, output: Int, cacheWrite: Int, cacheRead: Int) -> Double {
-        costUSD(input: input, output: output, cacheWrite5m: cacheWrite, cacheWrite1h: 0, cacheRead: cacheRead)
     }
 }
 
@@ -124,6 +129,28 @@ public struct CodexUsageCounts: Codable, Equatable, Hashable, Sendable {
         self.outputTokens = outputTokens
         self.reasoningOutputTokens = reasoningOutputTokens
         self.totalTokens = totalTokens
+    }
+
+    fileprivate func covers(_ base: Self) -> Bool {
+        inputTokens >= base.inputTokens && outputTokens >= base.outputTokens && totalTokens >= base.totalTokens
+    }
+
+    fileprivate func adding(_ other: Self) -> Self {
+        Self(inputTokens: inputTokens &+ other.inputTokens,
+             cachedInputTokens: cachedInputTokens &+ other.cachedInputTokens,
+             cacheWriteInputTokens: cacheWriteInputTokens &+ other.cacheWriteInputTokens,
+             outputTokens: outputTokens &+ other.outputTokens,
+             reasoningOutputTokens: reasoningOutputTokens &+ other.reasoningOutputTokens,
+             totalTokens: totalTokens &+ other.totalTokens)
+    }
+
+    fileprivate func subtracting(_ base: Self) -> Self {
+        Self(inputTokens: max(0, inputTokens &- base.inputTokens),
+             cachedInputTokens: max(0, cachedInputTokens &- base.cachedInputTokens),
+             cacheWriteInputTokens: max(0, cacheWriteInputTokens &- base.cacheWriteInputTokens),
+             outputTokens: max(0, outputTokens &- base.outputTokens),
+             reasoningOutputTokens: max(0, reasoningOutputTokens &- base.reasoningOutputTokens),
+             totalTokens: max(0, totalTokens &- base.totalTokens))
     }
 
     public var isAllZero: Bool {
@@ -237,6 +264,9 @@ public struct ExternalParsedFileEntry: Equatable, Sendable {
     public var firstMsg: String
     public var firstTsEpoch: Int?
     public var lastTsEpoch: Int?
+    public var threadId: String { sessionId }
+    public var rootSessionId: String?
+    public var parentSessionId: String?
     public var isSubagent: Bool
     public var stepCount: Int
     public var time: [NativeTimeIntervalTriple]
@@ -257,6 +287,8 @@ public struct ExternalParsedFileEntry: Equatable, Sendable {
         firstMsg: String = "",
         firstTsEpoch: Int? = nil,
         lastTsEpoch: Int? = nil,
+        rootSessionId: String? = nil,
+        parentSessionId: String? = nil,
         isSubagent: Bool = false,
         stepCount: Int = 0,
         time: [NativeTimeIntervalTriple] = [],
@@ -276,6 +308,8 @@ public struct ExternalParsedFileEntry: Equatable, Sendable {
         self.firstMsg = firstMsg
         self.firstTsEpoch = firstTsEpoch
         self.lastTsEpoch = lastTsEpoch
+        self.rootSessionId = rootSessionId
+        self.parentSessionId = parentSessionId
         self.isSubagent = isSubagent
         self.stepCount = stepCount
         self.time = time
@@ -307,6 +341,8 @@ public struct ExternalCacheHeaderSlot: Sendable {
     public let firstMsg: String
     public let firstTsEpoch: Int?
     public let lastTsEpoch: Int?
+    public let rootSessionId: String?
+    public let parentSessionId: String?
     public let isSubagent: Bool
     public let hasForeignCodexThread: Bool
     public let hasOwnCodexThread: Bool
@@ -349,6 +385,7 @@ public final class ExternalMappedCacheIndex: @unchecked Sendable {
             firstMsg: h.firstMsg,
             firstTsEpoch: h.firstTsEpoch,
             lastTsEpoch: h.lastTsEpoch,
+            rootSessionId: h.rootSessionId, parentSessionId: h.parentSessionId,
             isSubagent: h.isSubagent,
             stepCount: h.stepCount
         )
@@ -401,11 +438,82 @@ public struct ExternalCacheBuilder {
     }
 }
 
+/// Parent edges are resolved against available rollouts only. Orphans remain playable.
+public struct CodexThreadIndex: Equatable, Sendable {
+    public let parents: [String: String]
+    public let roots: [String: String]
+
+    public init(_ entries: [ExternalParsedFileEntry]) {
+        let codex = entries.filter { $0.source == .codex }
+        let ids = Set(codex.map(\.sessionId))
+        var edges: [String: String] = [:]
+        for e in codex.sorted(by: { $0.path < $1.path }) where edges[e.sessionId] == nil {
+            edges[e.sessionId] = [e.parentSessionId, e.rootSessionId].compactMap { $0 }
+                .first { $0 != e.sessionId && ids.contains($0) }
+        }
+        var resolved: [String: String] = [:]
+        for id in ids.sorted() where resolved[id] == nil {
+            var chain = Set<String>()
+            var cursor = id
+            while let next = edges[cursor], resolved[cursor] == nil {
+                guard chain.insert(cursor).inserted else {
+                    edges.removeValue(forKey: cursor)
+                    break
+                }
+                cursor = next
+            }
+            let root = resolved[cursor] ?? cursor
+            resolved[cursor] = root
+            for child in chain { resolved[child] = root }
+        }
+        parents = edges
+        roots = resolved
+    }
+
+    public func root(_ id: String) -> String { roots[id] ?? id }
+
+    public func replayChildren(of thread: String, steps: [String: [ReplayRawStep]]) -> [ReplayChildInput] {
+        subtree(thread).dropFirst().enumerated().map { offset, node in
+            ReplayChildInput(
+                conversationId: ReplayLogic.replaySessionKey(source: .codex, sessionId: node.id),
+                name: "CDX · \(offset + 1)", roleLabel: "Codex",
+                kind: .subagent, parentId: ReplayLogic.replaySessionKey(source: .codex, sessionId: node.parent ?? thread),
+                depth: node.depth, steps: steps[node.id] ?? [], source: .codex
+            )
+        }
+    }
+
+    public func subtree(_ id: String) -> [(id: String, parent: String?, depth: Int)] {
+        let children = Dictionary(grouping: parents.keys.sorted()) { parents[$0]! }
+        var result: [(id: String, parent: String?, depth: Int)] = [(id, nil, 0)]
+        var i = 0
+        while i < result.count {
+            let node = result[i]
+            for child in children[node.id] ?? [] {
+                result.append((child, node.id, node.depth + 1))
+            }
+            i += 1
+        }
+        return result
+    }
+}
+
+private extension CodexResponseKey {
+    init?(_ event: CodexRawLedgerEvent) {
+        guard event.kind == .tokenUsageRecord, event.respHashLo != 0 || event.respHashHi != 0,
+              let u = event.usage, !u.isAllZero, u.cachedInputTokens <= u.inputTokens,
+              u.reasoningOutputTokens <= u.outputTokens else { return nil }
+        self.init(lo: event.respHashLo, hi: event.respHashHi)
+    }
+}
+
 public struct CodexResolvedEvent: Equatable, Sendable {
     public let sessionId: String
     public let cwd: String
     public let model: String
     public let epochSec: Int
+    public var microsec: Int = 0
+    public var responseKey: CodexResponseKey? = nil
     public let dayKey: String
     public let uncachedInputTokens: Int
     public let cacheReadTokens: Int
@@ -573,14 +681,14 @@ private final class ExternalDayBracketCache {
         return rec
     }
 
-    func splitEpochInterval(startEpoch sEp: Int, endEpoch eEp: Int) -> [(dayKey: String, wallStart: Int, wallEnd: Int, duration: Int)] {
-        var pieces: [(String, Int, Int, Int)] = []
+    func splitEpochInterval(startEpoch sEp: Int, endEpoch eEp: Int) -> [(dayKey: String, wallStart: Int, wallEnd: Int, duration: Int, utcStart: Int, utcEnd: Int)] {
+        var pieces: [(String, Int, Int, Int, Int, Int)] = []
         var cur = sEp
         while true {
             let br = bracket(forEpoch: cur)
             let segE = eEp <= br.endUTC ? eEp : br.endUTC
             if !br.hasDST {
-                pieces.append((br.dayKey, cur &- br.startUTC, segE &- br.startUTC, segE &- cur))
+                pieces.append((br.dayKey, cur &- br.startUTC, segE &- br.startUTC, segE &- cur, cur, segE))
             } else {
                 let comps = AppDate.parseDayKeyComponents(br.dayKey, minYear: 1970, maxYear: 9999)
                 let dayEp = comps.map { AppDate.daysFromCivil(year: $0.year, month: $0.month, day: $0.day) &* 86_400 } ?? (localCivilDay(forEpoch: cur) &* 86_400)
@@ -591,7 +699,7 @@ private final class ExternalDayBracketCache {
                     let nxt = (eOff == sOff) ? segE : Self.bsearchFirst(sub, segE) { offsetSec(forEpoch: $0) != sOff }
                     let ws = min(max(sub &+ sOff &- dayEp, 0), 86_400)
                     let we = min(max(nxt &+ sOff &- dayEp, 0), 86_400)
-                    pieces.append((br.dayKey, ws, we, nxt &- sub))
+                    pieces.append((br.dayKey, ws, we, nxt &- sub, sub, nxt))
                     if nxt >= segE { break }
                     sub = nxt
                 }
@@ -999,7 +1107,7 @@ private enum ExtJSONScanner {
 
 public enum ExternalParsersLogic {
     public static let cacheMagic: [UInt8] = Array("AGYX".utf8)
-    public static let cacheFormatVersion: UInt32 = 4
+    public static let cacheFormatVersion: UInt32 = 5
 
     @inline(__always)
     public static func nonZeroHash64(_ s: String?) -> UInt64 {
@@ -1066,88 +1174,13 @@ public enum ExternalParsersLogic {
 
     // MARK: - Calibrated External Pricing (LiteLLM + Offline Family Fallback)
 
-    public static let fallbackBucketPricing: [ExternalModelBucket: ExternalTokenRates] = [
-        .gptAstra:      ExternalTokenRates(inputPerM: 8.00,  outputPerM: 40.00, cacheWritePerM: 10.00,  cacheWrite1hPerM: 16.00, cacheReadPerM: 0.40),
-        .gptSol:        ExternalTokenRates(inputPerM: 2.00,  outputPerM: 10.00, cacheWritePerM: 2.50,   cacheWrite1hPerM: 4.00,  cacheReadPerM: 0.10),
-        .gptCodex:      ExternalTokenRates(inputPerM: 1.75,  outputPerM: 14.00, cacheWritePerM: 2.1875, cacheWrite1hPerM: 3.50,  cacheReadPerM: 0.175),
-        .claudeFable:   ExternalTokenRates(inputPerM: 10.00, outputPerM: 50.00, cacheWritePerM: 12.50,  cacheWrite1hPerM: 20.00, cacheReadPerM: 1.00),
-        .claudeOpus:    ExternalTokenRates(inputPerM: 5.00,  outputPerM: 25.00, cacheWritePerM: 6.25,   cacheWrite1hPerM: 10.00, cacheReadPerM: 0.50),
-        .claudeSonnet:  ExternalTokenRates(inputPerM: 3.00,  outputPerM: 15.00, cacheWritePerM: 3.75,   cacheWrite1hPerM: 6.00,  cacheReadPerM: 0.30),
-        .claudeHaiku:   ExternalTokenRates(inputPerM: 1.00,  outputPerM: 5.00,  cacheWritePerM: 1.25,   cacheWrite1hPerM: 2.00,  cacheReadPerM: 0.10),
-        .externalOther: ExternalTokenRates(inputPerM: 0.15,  outputPerM: 0.60,  cacheWritePerM: 0.1875, cacheWrite1hPerM: 0.30,  cacheReadPerM: 0.0375),
-    ]
-
-    public static let fallbackFamilyPricing: [(pattern: String, rates: ExternalTokenRates)] = [
-        ("gpt-6.2-astra*",      ExternalTokenRates(inputPerM: 8.00,  outputPerM: 40.00, cacheWritePerM: 10.00,  cacheWrite1hPerM: 16.00, cacheReadPerM: 0.40)),
-        ("gpt-6*-astra*",       ExternalTokenRates(inputPerM: 10.00, outputPerM: 50.00, cacheWritePerM: 12.50,  cacheWrite1hPerM: 20.00, cacheReadPerM: 1.00)),
-        ("gpt-6.2-sol*",        ExternalTokenRates(inputPerM: 2.00,  outputPerM: 10.00, cacheWritePerM: 2.50,   cacheWrite1hPerM: 4.00,  cacheReadPerM: 0.10)),
-        ("gpt-6.1-sol*",        ExternalTokenRates(inputPerM: 2.00,  outputPerM: 10.00, cacheWritePerM: 2.50,   cacheWrite1hPerM: 4.00,  cacheReadPerM: 0.10)),
-        ("gpt-6*-sol*",         ExternalTokenRates(inputPerM: 2.00,  outputPerM: 10.00, cacheWritePerM: 2.50,   cacheWrite1hPerM: 4.00,  cacheReadPerM: 0.20)),
-        ("gpt-5.6-sol*",        ExternalTokenRates(inputPerM: 5.00,  outputPerM: 30.00, cacheWritePerM: 6.25,   cacheWrite1hPerM: 10.00, cacheReadPerM: 0.50)),
-        ("gpt-5.4-mini*",       ExternalTokenRates(inputPerM: 0.75,  outputPerM: 4.50,  cacheWritePerM: 0.9375, cacheWrite1hPerM: 1.50,  cacheReadPerM: 0.075)),
-        ("gpt-5.4*",            ExternalTokenRates(inputPerM: 2.50,  outputPerM: 15.00, cacheWritePerM: 3.125,  cacheWrite1hPerM: 5.00,  cacheReadPerM: 0.25)),
-        ("gpt-5.3*",            ExternalTokenRates(inputPerM: 1.75,  outputPerM: 14.00, cacheWritePerM: 2.1875, cacheWrite1hPerM: 3.50,  cacheReadPerM: 0.175)),
-        ("gpt-5.2*",            ExternalTokenRates(inputPerM: 1.75,  outputPerM: 14.00, cacheWritePerM: 2.1875, cacheWrite1hPerM: 3.50,  cacheReadPerM: 0.175)),
-        ("gpt-5.1-codex-mini*", ExternalTokenRates(inputPerM: 0.25,  outputPerM: 2.00,  cacheWritePerM: 0.3125, cacheWrite1hPerM: 0.50,  cacheReadPerM: 0.025)),
-        ("gpt-5.1*",            ExternalTokenRates(inputPerM: 1.25,  outputPerM: 10.00, cacheWritePerM: 1.5625, cacheWrite1hPerM: 2.50,  cacheReadPerM: 0.125)),
-        ("gpt-5-mini*",         ExternalTokenRates(inputPerM: 0.25,  outputPerM: 2.00,  cacheWritePerM: 0.3125, cacheWrite1hPerM: 0.50,  cacheReadPerM: 0.025)),
-        ("gpt-5*",              ExternalTokenRates(inputPerM: 1.25,  outputPerM: 10.00, cacheWritePerM: 1.5625, cacheWrite1hPerM: 2.50,  cacheReadPerM: 0.125)),
-        ("codex-mini*",         ExternalTokenRates(inputPerM: 0.25,  outputPerM: 2.00,  cacheWritePerM: 0.3125, cacheWrite1hPerM: 0.50,  cacheReadPerM: 0.025)),
-        ("codex*",              ExternalTokenRates(inputPerM: 1.75,  outputPerM: 14.00, cacheWritePerM: 2.1875, cacheWrite1hPerM: 3.50,  cacheReadPerM: 0.175)),
-        ("claude-fable-5-2*",   ExternalTokenRates(inputPerM: 8.00,  outputPerM: 40.00, cacheWritePerM: 10.00,  cacheWrite1hPerM: 16.00, cacheReadPerM: 0.20)),
-        ("claude-fable*",       ExternalTokenRates(inputPerM: 10.00, outputPerM: 50.00, cacheWritePerM: 12.50,  cacheWrite1hPerM: 20.00, cacheReadPerM: 1.00)),
-        ("claude-opus-5-5*",    ExternalTokenRates(inputPerM: 4.00,  outputPerM: 20.00, cacheWritePerM: 5.00,   cacheWrite1hPerM: 8.00,  cacheReadPerM: 0.20)),
-        ("claude-opus*",        ExternalTokenRates(inputPerM: 5.00,  outputPerM: 25.00, cacheWritePerM: 6.25,   cacheWrite1hPerM: 10.00, cacheReadPerM: 0.50)),
-        ("claude-sonnet*",      ExternalTokenRates(inputPerM: 3.00,  outputPerM: 15.00, cacheWritePerM: 3.75,   cacheWrite1hPerM: 6.00,  cacheReadPerM: 0.30)),
-        ("claude-haiku*",       ExternalTokenRates(inputPerM: 1.00,  outputPerM: 5.00,  cacheWritePerM: 1.25,   cacheWrite1hPerM: 2.00,  cacheReadPerM: 0.10)),
-    ]
-
-    private static let dotProviderPrefixes: Set<String> = [
-        "aws", "anthropic", "bedrock", "vertex_ai", "azure_ai", "perplexity",
-        "us", "eu", "au", "apac", "global",
-    ]
-
-    private static func stripDotProviderPrefixes(_ raw: String) -> String {
-        var cur = raw
-        while let dot = cur.firstIndex(of: ".") {
-            let head = cur[..<dot].lowercased()
-            if dotProviderPrefixes.contains(head) {
-                cur = String(cur[cur.index(after: dot)...])
-            } else {
-                break
-            }
-        }
-        return cur
-    }
+    public static let fallbackBucketPricing = ExternalPricing.fallbackBucketPricing
+    public static let fallbackFamilyPricing = ExternalPricing.fallbackFamilyPricing
 
     public static func lookupRates(
-        for modelStr: String,
-        source: AgentSource,
-        pricing: NativePricingCatalog = .fallback
+        for modelStr: String, source: AgentSource, pricing: NativePricingCatalog = .fallback
     ) -> ExternalTokenRates {
-        let trimmed = CoreKit.trim(modelStr)
-        if !trimmed.isEmpty {
-            if let hit = pricing.lookupLiteLLMPricing(trimmed) {
-                return ExternalTokenRates(from: hit)
-            }
-            let dotStripped = stripDotProviderPrefixes(trimmed)
-            if dotStripped != trimmed, let hit = pricing.lookupLiteLLMPricing(dotStripped) {
-                return ExternalTokenRates(from: hit)
-            }
-            let lower = trimmed.lowercased()
-            let bareSlash = lower.lastIndex(of: "/").map { String(lower[lower.index(after: $0)...]) } ?? lower
-            let bare = stripDotProviderPrefixes(bareSlash)
-            let bareHyphen = bare.contains("claude") ? bare.replacingOccurrences(of: ".", with: "-") : bare
-            for (pat, rates) in fallbackFamilyPricing {
-                if NativePricingCatalog.fnmatchCase(bare, pattern: pat)
-                    || NativePricingCatalog.fnmatchCase(bareHyphen, pattern: pat)
-                    || NativePricingCatalog.fnmatchCase(lower, pattern: pat) {
-                    return rates
-                }
-            }
-        }
-        let bucket = ExternalModelBucket.classify(trimmed, source: source)
-        return fallbackBucketPricing[bucket] ?? fallbackBucketPricing[.externalOther]!
+        ExternalPricing.lookupRates(for: modelStr, source: source, pricing: pricing)
     }
 
     // MARK: - Multi-Source Combiners (Preserved Public Contracts + Neumaier Accuracy)
@@ -1376,6 +1409,1440 @@ public enum ExternalParsersLogic {
         return out
     }
 
+    // MARK: - Stage 3 Conserved Attribution & Time Overlap/Estimation Combiners
+
+    public struct SourcePeriodInput: Equatable, Sendable {
+        public let source: AgentSource
+        public let period: PeriodUsage?
+        /// Strictly local-device period for this source (zero remote dollars), used for local Git avg-cost matching.
+        /// When `nil` and `hasRemoteData == false`, `period` itself is treated as local-only.
+        public let localPeriod: PeriodUsage?
+        public let isAvailable: Bool
+        public let isPartial: Bool
+        public let hasRemoteData: Bool
+        public let contributingRemoteDeviceIds: Set<String>
+        public let contributingDeviceCount: Int
+        public let isWorkspaceTop5Truncated: Bool
+        public let hasWorkspaceDroppedRowsBeforeMerge: Bool
+        public let hasUnattributedRemoteWorkspaceCost: Bool
+        public let ambiguousLocalWorkspaceNames: Set<String>
+        public let localWorkspaceDistinctPathsByName: [String: Set<String>]
+        public let localWorkspaceEvidenceComplete: Bool
+
+        public init(
+            source: AgentSource,
+            period: PeriodUsage?,
+            localPeriod: PeriodUsage? = nil,
+            isAvailable: Bool,
+            isPartial: Bool = false,
+            hasRemoteData: Bool = false,
+            contributingRemoteDeviceIds: Set<String> = [],
+            contributingDeviceCount: Int? = nil,
+            isWorkspaceTop5Truncated: Bool = false,
+            hasWorkspaceDroppedRowsBeforeMerge: Bool = false,
+            hasUnattributedRemoteWorkspaceCost: Bool = false,
+            ambiguousLocalWorkspaceNames: Set<String> = [],
+            localWorkspaceDistinctPathsByName: [String: Set<String>] = [:],
+            localWorkspaceEvidenceComplete: Bool = true
+        ) {
+            self.source = source
+            self.period = period
+            self.localPeriod = localPeriod
+            self.isAvailable = isAvailable
+            self.isPartial = isPartial
+            self.hasRemoteData = hasRemoteData || !contributingRemoteDeviceIds.isEmpty
+            self.contributingRemoteDeviceIds = contributingRemoteDeviceIds
+            let inferredDevices = (localPeriod != nil || (!hasRemoteData && period != nil) ? 1 : 0) + contributingRemoteDeviceIds.count
+            self.contributingDeviceCount = max(0, contributingDeviceCount ?? max(hasRemoteData ? 2 : 1, inferredDevices))
+            self.isWorkspaceTop5Truncated = isWorkspaceTop5Truncated
+            self.hasWorkspaceDroppedRowsBeforeMerge = hasWorkspaceDroppedRowsBeforeMerge
+            self.hasUnattributedRemoteWorkspaceCost = hasUnattributedRemoteWorkspaceCost
+            self.ambiguousLocalWorkspaceNames = ambiguousLocalWorkspaceNames
+            self.localWorkspaceDistinctPathsByName = localWorkspaceDistinctPathsByName
+            self.localWorkspaceEvidenceComplete = localWorkspaceEvidenceComplete
+        }
+    }
+
+    /// Detects when per-day workspace lists dropped rows before merging (multi-day Top-5 cap) or left positive daily cost unattributed (M6).
+    public static func dailyListHasWorkspaceCoverageGap(_ days: [DailyUsage], tolerancePerDay: Double = 0.002) -> Bool {
+        guard !days.isEmpty else { return false }
+        let multiDay = days.count > 1
+        for d in days {
+            let dayCost = CoreKit.nonNeg(d.cost)
+            if multiDay {
+                if d.workspaces.count >= 5 { return true }
+                guard dayCost > tolerancePerDay else { continue }
+                if d.workspaces.isEmpty { return true }
+                let wsSum = d.workspaces.reduce(0.0) { $0 + CoreKit.nonNeg($1.cost) }
+                if (wsSum + tolerancePerDay) < dayCost { return true }
+            } else if dayCost > tolerancePerDay && d.workspaces.isEmpty {
+                return true
+            }
+        }
+        return false
+    }
+
+    public struct AttributedTimeDaysResult: Equatable, Sendable {
+        public let days: [String: DayTimeUsage]
+        public let overlappedDayKeys: Set<String>
+        public let estimatedDayKeys: Set<String>
+        public let hasMergedOverlaps: Bool
+        public let hasEstimatedDuration: Bool
+
+        public init(
+            days: [String: DayTimeUsage],
+            overlappedDayKeys: Set<String>,
+            estimatedDayKeys: Set<String>
+        ) {
+            self.days = days
+            self.overlappedDayKeys = overlappedDayKeys
+            self.estimatedDayKeys = estimatedDayKeys
+            self.hasMergedOverlaps = !overlappedDayKeys.isEmpty
+            self.hasEstimatedDuration = !estimatedDayKeys.isEmpty
+        }
+
+        public init(days: [String: DayTimeUsage], hasMergedOverlaps: Bool, hasEstimatedDuration: Bool) {
+            self.days = days
+            self.overlappedDayKeys = []
+            self.estimatedDayKeys = []
+            self.hasMergedOverlaps = hasMergedOverlaps
+            self.hasEstimatedDuration = hasEstimatedDuration
+        }
+
+        public func hasOverlaps<S: Sequence>(in dayKeys: S) -> Bool where S.Element == String {
+            dayKeys.contains { overlappedDayKeys.contains($0) }
+        }
+
+        public func hasEstimates<S: Sequence>(in dayKeys: S) -> Bool where S.Element == String {
+            dayKeys.contains { estimatedDayKeys.contains($0) }
+        }
+
+        public func hasOverlaps(withPrefix prefix: String) -> Bool {
+            overlappedDayKeys.contains { $0.hasPrefix(prefix) }
+        }
+
+        public func hasEstimates(withPrefix prefix: String) -> Bool {
+            estimatedDayKeys.contains { $0.hasPrefix(prefix) }
+        }
+    }
+
+    /// Combines multiple `PeriodUsage` items for a single source WITHOUT prematurely truncating workspaces
+    /// or rounding intermediate costs, preserving exact single-denominator conservation before display formatting.
+    public static func combinePeriodUsagesPreservingWorkspaces(_ items: [PeriodUsage]) -> PeriodUsage {
+        guard !items.isEmpty else { return PeriodUsage(cost: 0, models: [], totalMessages: 0, totalTokens: 0) }
+        if items.count == 1 { return items[0] }
+        var totalCost = 0.0, totalCostComp = 0.0
+        var totalMsgs = 0, totalToks = 0, cliffs = 0
+        var cliffCost = 0.0, cliffCostComp = 0.0
+        var modelMap: [String: CombineModelAccum] = [:]
+        var modelOrder: [String] = []
+        var wsMap: [String: (cost: Double, comp: Double, tokens: Int, sessions: Int)] = [:]
+
+        for p in items {
+            neumaierAdd(&totalCost, &totalCostComp, CoreKit.nonNeg(p.cost))
+            totalMsgs &+= max(0, p.totalMessages)
+            totalToks &+= max(0, p.totalTokens)
+            cliffs &+= max(0, p.cacheCliffs)
+            neumaierAdd(&cliffCost, &cliffCostComp, CoreKit.nonNeg(p.cacheCliffCost))
+
+            for m in p.models {
+                if var prev = modelMap[m.id] {
+                    neumaierAdd(&prev.cost, &prev.costComp, CoreKit.nonNeg(m.cost))
+                    prev.messages &+= max(0, m.messages)
+                    prev.inputTokens &+= max(0, m.inputTokens)
+                    prev.outputTokens &+= max(0, m.outputTokens)
+                    prev.cacheRead &+= max(0, m.cacheRead)
+                    prev.cacheWrite &+= max(0, m.cacheWrite)
+                    modelMap[m.id] = prev
+                } else {
+                    var acc = CombineModelAccum(name: m.name)
+                    acc.cost = CoreKit.nonNeg(m.cost)
+                    acc.messages = max(0, m.messages)
+                    acc.inputTokens = max(0, m.inputTokens)
+                    acc.outputTokens = max(0, m.outputTokens)
+                    acc.cacheRead = max(0, m.cacheRead)
+                    acc.cacheWrite = max(0, m.cacheWrite)
+                    modelMap[m.id] = acc
+                    modelOrder.append(m.id)
+                }
+            }
+
+            for w in p.workspaces where !w.name.isEmpty {
+                var cur = wsMap[w.name] ?? (0.0, 0.0, 0, 0)
+                neumaierAdd(&cur.cost, &cur.comp, CoreKit.nonNeg(w.cost))
+                cur.tokens &+= max(0, w.tokens)
+                cur.sessions &+= max(0, w.sessions)
+                wsMap[w.name] = cur
+            }
+        }
+
+        let orderedModelIds = modelOrder.sorted { a, b in
+            let ra = modelOrderRank[a] ?? Int.max
+            let rb = modelOrderRank[b] ?? Int.max
+            return ra != rb ? ra < rb : a < b
+        }
+        let mergedModels: [ModelUsage] = orderedModelIds.compactMap { id in
+            guard let a = modelMap[id] else { return nil }
+            return ModelUsage(
+                id: id,
+                name: a.name,
+                cost: CoreKit.nonNeg(a.cost + a.costComp),
+                messages: a.messages,
+                inputTokens: a.inputTokens,
+                outputTokens: a.outputTokens,
+                cacheRead: a.cacheRead,
+                cacheWrite: a.cacheWrite
+            )
+        }
+        let sortedWS = wsMap.map { (name, v) in
+            WorkspaceUsage(name: name, cost: CoreKit.nonNeg(v.cost + v.comp), tokens: v.tokens, sessions: v.sessions)
+        }.sorted {
+            if $0.cost != $1.cost { return $0.cost > $1.cost }
+            if $0.tokens != $1.tokens { return $0.tokens > $1.tokens }
+            if $0.sessions != $1.sessions { return $0.sessions > $1.sessions }
+            return $0.name < $1.name
+        }
+
+        return PeriodUsage(
+            cost: CoreKit.nonNeg(totalCost + totalCostComp),
+            models: mergedModels,
+            totalMessages: totalMsgs,
+            totalTokens: totalToks,
+            cacheCliffs: cliffs,
+            cacheCliffCost: CoreKit.nonNeg(cliffCost + cliffCostComp),
+            workspaces: sortedWS
+        )
+    }
+
+    /// Aggregates daily records for one source into a `PeriodUsage` without truncating workspaces.
+    public static func periodUsageFromDailyPreservingWorkspaces(
+        _ daily: [DailyUsage],
+        fallbackWorkspaces: [WorkspaceUsage] = []
+    ) -> PeriodUsage {
+        let periods = daily.map {
+            PeriodUsage(
+                cost: $0.cost,
+                models: $0.models,
+                totalMessages: $0.models.reduce(0) { $0 + $1.messages },
+                totalTokens: $0.totalTokens,
+                cacheCliffs: $0.cacheCliffs,
+                cacheCliffCost: $0.cacheCliffCost,
+                workspaces: $0.workspaces
+            )
+        }
+        let combined = combinePeriodUsagesPreservingWorkspaces(periods)
+        if combined.workspaces.isEmpty && !fallbackWorkspaces.isEmpty {
+            return PeriodUsage(
+                cost: combined.cost,
+                models: combined.models,
+                totalMessages: combined.totalMessages,
+                totalTokens: combined.totalTokens,
+                cacheCliffs: combined.cacheCliffs,
+                cacheCliffCost: combined.cacheCliffCost,
+                workspaces: fallbackWorkspaces
+            )
+        }
+        return combined
+    }
+
+    /// Combines per-source daily breakdowns while preserving exact per-`(dayKey, modelId)` contributing sources
+    /// BEFORE merging across sources, so daily charts and signal plots color each day by that day's true sources.
+    public static func combineAttributedDailyBreakdowns(
+        _ perSourceDaily: [(source: AgentSource, daily: [DailyUsage])]
+    ) -> (daily: [DailyUsage]?, dailyModelSources: [String: [String: Set<AgentSource>]]) {
+        guard !perSourceDaily.isEmpty else { return (nil, [:]) }
+        var dayModelSources: [String: [String: Set<AgentSource>]] = [:]
+        var lists: [[DailyUsage]] = []
+        lists.reserveCapacity(perSourceDaily.count)
+        for item in perSourceDaily where !item.daily.isEmpty {
+            lists.append(item.daily)
+            for d in item.daily where AppDate.isValidDayKey(d.dateString) {
+                for m in d.models where CoreKit.nonNeg(m.cost) > 0 || m.messages > 0 || m.totalTokens > 0 {
+                    dayModelSources[d.dateString, default: [:]][m.id, default: []].insert(item.source)
+                }
+            }
+        }
+        let merged = combineDailyBreakdowns(lists)
+        return (merged, dayModelSources)
+    }
+
+    /// Single-pass combiner that produces BOTH the Hero `PeriodUsage` AND its conserved `UsageSourceBreakdown`.
+    /// Drives BOTH `period.cost` and `breakdown.totalCostUSD` from the EXACT SAME unrounded total
+    /// (rounding occurs strictly at display formatting time).
+    public static func combineAttributedPeriodUsages(
+        _ inputs: [SourcePeriodInput]
+    ) -> (period: PeriodUsage, breakdown: UsageSourceBreakdown) {
+        guard !inputs.isEmpty else {
+            return (PeriodUsage(cost: 0, models: [], totalMessages: 0, totalTokens: 0), .empty)
+        }
+
+        // Order canonically by AgentSource.allCases; merge duplicate source entries defensively if passed.
+        var bySource: [AgentSource: SourcePeriodInput] = [:]
+        for item in inputs {
+            if let existing = bySource[item.source] {
+                let mergedPeriod: PeriodUsage?
+                switch (existing.period, item.period) {
+                case (let a?, let b?): mergedPeriod = combinePeriodUsagesPreservingWorkspaces([a, b])
+                case (let a?, nil): mergedPeriod = a
+                case (nil, let b?): mergedPeriod = b
+                case (nil, nil): mergedPeriod = nil
+                }
+                let mergedLocal: PeriodUsage?
+                switch (existing.localPeriod, item.localPeriod) {
+                case (let a?, let b?): mergedLocal = combinePeriodUsagesPreservingWorkspaces([a, b])
+                case (let a?, nil): mergedLocal = a
+                case (nil, let b?): mergedLocal = b
+                case (nil, nil): mergedLocal = nil
+                }
+                let mergedRemoteIds = existing.contributingRemoteDeviceIds.union(item.contributingRemoteDeviceIds)
+                var mergedPaths = existing.localWorkspaceDistinctPathsByName
+                for (name, paths) in item.localWorkspaceDistinctPathsByName {
+                    mergedPaths[name, default: []].formUnion(paths)
+                }
+                bySource[item.source] = SourcePeriodInput(
+                    source: item.source,
+                    period: mergedPeriod,
+                    localPeriod: mergedLocal,
+                    isAvailable: existing.isAvailable && item.isAvailable,
+                    isPartial: existing.isPartial || item.isPartial,
+                    hasRemoteData: existing.hasRemoteData || item.hasRemoteData,
+                    contributingRemoteDeviceIds: mergedRemoteIds,
+                    contributingDeviceCount: max(existing.contributingDeviceCount, item.contributingDeviceCount),
+                    isWorkspaceTop5Truncated: existing.isWorkspaceTop5Truncated || item.isWorkspaceTop5Truncated,
+                    hasWorkspaceDroppedRowsBeforeMerge: existing.hasWorkspaceDroppedRowsBeforeMerge || item.hasWorkspaceDroppedRowsBeforeMerge,
+                    hasUnattributedRemoteWorkspaceCost: existing.hasUnattributedRemoteWorkspaceCost || item.hasUnattributedRemoteWorkspaceCost,
+                    ambiguousLocalWorkspaceNames: existing.ambiguousLocalWorkspaceNames.union(item.ambiguousLocalWorkspaceNames),
+                    localWorkspaceDistinctPathsByName: mergedPaths,
+                    localWorkspaceEvidenceComplete: existing.localWorkspaceEvidenceComplete && item.localWorkspaceEvidenceComplete
+                )
+            } else {
+                bySource[item.source] = item
+            }
+        }
+        let orderedInputs = AgentSource.allCases.compactMap { bySource[$0] }
+        let requestedSources = Set(orderedInputs.map(\.source))
+
+        var entries: [SourceUsageShare] = []
+        entries.reserveCapacity(orderedInputs.count)
+        var missingSources = Set<AgentSource>()
+        var partialSources = Set<AgentSource>()
+        var anyRemote = false
+        var allRemoteDeviceIds = Set<String>()
+        var anySourceTop5Truncated = false
+        var anyDroppedRowsBeforeMerge = false
+        var anyUnattributedRemoteWS = false
+        var anyLocalWsEvidenceIncomplete = false
+        var maxSourceDeviceCount = 0
+        var ambiguousLocalWsNames = Set<String>()
+        var combinedLocalWsPaths: [String: Set<String>] = [:]
+
+        var totalCost = 0.0, totalCostComp = 0.0
+        var totalMsgs = 0, totalToks = 0, cliffs = 0
+        var cliffCost = 0.0, cliffCostComp = 0.0
+        var modelMap: [String: CombineModelAccum] = [:]
+        var modelOrder: [String] = []
+        var modelSourcesById: [String: Set<AgentSource>] = [:]
+        var wsMap: [String: (cost: Double, comp: Double, tokens: Int, sessions: Int)] = [:]
+        var localWsCostMap: [String: (cost: Double, comp: Double)] = [:]
+        var wsKnownSources: [String: Set<AgentSource>] = [:]
+
+        var nonNilPeriods: [PeriodUsage] = []
+        nonNilPeriods.reserveCapacity(orderedInputs.count)
+
+        for item in orderedInputs {
+            if !item.isAvailable {
+                missingSources.insert(item.source)
+            } else if item.isPartial {
+                partialSources.insert(item.source)
+            }
+            if item.hasRemoteData { anyRemote = true }
+            allRemoteDeviceIds.formUnion(item.contributingRemoteDeviceIds)
+            if item.isWorkspaceTop5Truncated { anySourceTop5Truncated = true }
+            if item.hasWorkspaceDroppedRowsBeforeMerge { anyDroppedRowsBeforeMerge = true }
+            if item.hasUnattributedRemoteWorkspaceCost { anyUnattributedRemoteWS = true }
+            if !item.localWorkspaceEvidenceComplete { anyLocalWsEvidenceIncomplete = true }
+            maxSourceDeviceCount = max(maxSourceDeviceCount, item.contributingDeviceCount)
+            ambiguousLocalWsNames.formUnion(item.ambiguousLocalWorkspaceNames)
+            for (name, paths) in item.localWorkspaceDistinctPathsByName where !name.isEmpty {
+                combinedLocalWsPaths[name, default: []].formUnion(paths)
+            }
+
+            let localOnly: PeriodUsage? = item.localPeriod ?? (item.hasRemoteData ? nil : item.period)
+            if let lp = localOnly {
+                for w in lp.workspaces where !w.name.isEmpty {
+                    let wCost = CoreKit.nonNeg(w.cost)
+                    if wCost > 0 {
+                        var cur = localWsCostMap[w.name] ?? (0.0, 0.0)
+                        neumaierAdd(&cur.cost, &cur.comp, wCost)
+                        localWsCostMap[w.name] = cur
+                    }
+                }
+            }
+
+            let srcCost: Double
+            let srcTokens: Int
+            if let p = item.period {
+                nonNilPeriods.append(p)
+                srcCost = CoreKit.nonNeg(p.cost)
+                srcTokens = max(0, p.totalTokens)
+                if p.workspaces.count >= 5 { anySourceTop5Truncated = true }
+
+                neumaierAdd(&totalCost, &totalCostComp, srcCost)
+                totalMsgs &+= max(0, p.totalMessages)
+                totalToks &+= srcTokens
+                cliffs &+= max(0, p.cacheCliffs)
+                neumaierAdd(&cliffCost, &cliffCostComp, CoreKit.nonNeg(p.cacheCliffCost))
+
+                for m in p.models {
+                    let mCost = CoreKit.nonNeg(m.cost)
+                    let mMsgs = max(0, m.messages)
+                    let mIn = max(0, m.inputTokens)
+                    let mOut = max(0, m.outputTokens)
+                    let mCR = max(0, m.cacheRead)
+                    let mCW = max(0, m.cacheWrite)
+                    if mCost > 0 || mMsgs > 0 || (mIn + mOut + mCR + mCW) > 0 {
+                        modelSourcesById[m.id, default: []].insert(item.source)
+                    }
+                    if var prev = modelMap[m.id] {
+                        neumaierAdd(&prev.cost, &prev.costComp, mCost)
+                        prev.messages &+= mMsgs
+                        prev.inputTokens &+= mIn
+                        prev.outputTokens &+= mOut
+                        prev.cacheRead &+= mCR
+                        prev.cacheWrite &+= mCW
+                        modelMap[m.id] = prev
+                    } else {
+                        var acc = CombineModelAccum(name: m.name)
+                        acc.cost = mCost
+                        acc.messages = mMsgs
+                        acc.inputTokens = mIn
+                        acc.outputTokens = mOut
+                        acc.cacheRead = mCR
+                        acc.cacheWrite = mCW
+                        modelMap[m.id] = acc
+                        modelOrder.append(m.id)
+                    }
+                }
+
+                for w in p.workspaces where !w.name.isEmpty {
+                    let wCost = CoreKit.nonNeg(w.cost)
+                    let wTok = max(0, w.tokens)
+                    let wSess = max(0, w.sessions)
+                    if wCost > 0 || wTok > 0 || wSess > 0 {
+                        wsKnownSources[w.name, default: []].insert(item.source)
+                    }
+                    var cur = wsMap[w.name] ?? (0.0, 0.0, 0, 0)
+                    neumaierAdd(&cur.cost, &cur.comp, wCost)
+                    cur.tokens &+= wTok
+                    cur.sessions &+= wSess
+                    wsMap[w.name] = cur
+                }
+            } else {
+                srcCost = 0.0
+                srcTokens = 0
+            }
+
+            entries.append(SourceUsageShare(
+                source: item.source,
+                costUSD: srcCost,
+                totalTokens: srcTokens,
+                isAvailable: item.isAvailable,
+                isPartial: item.isAvailable && item.isPartial
+            ))
+        }
+
+        for (name, paths) in combinedLocalWsPaths where paths.count > 1 {
+            ambiguousLocalWsNames.insert(name)
+        }
+        let exactTotalCost = CoreKit.nonNeg(totalCost + totalCostComp)
+        let multiSourceOrDevice = requestedSources.count > 1 || maxSourceDeviceCount > 1 || anyRemote
+        // Single-source multi-day dropped rows (before merge) OR multi-source/device top-5 cap both hide exact Hero % (M6)!
+        let wsTruncated = anyDroppedRowsBeforeMerge
+            || (multiSourceOrDevice && (anySourceTop5Truncated || wsMap.count > 5 || !missingSources.isEmpty || !partialSources.isEmpty))
+        let wsApprox = wsTruncated || anyUnattributedRemoteWS || !missingSources.isEmpty || !partialSources.isEmpty
+        // Local-only Git $/commit requires complete, untruncated local workspace totals & verified local path evidence!
+        let localWsIncomplete = anyDroppedRowsBeforeMerge
+            || anyLocalWsEvidenceIncomplete
+            || !missingSources.isEmpty
+            || !partialSources.isEmpty
+            || (requestedSources.count > 1 && anySourceTop5Truncated)
+        var localWsFinal: [String: Double] = [:]
+        if !localWsIncomplete {
+            localWsFinal.reserveCapacity(localWsCostMap.count)
+            for (name, v) in localWsCostMap where !ambiguousLocalWsNames.contains(name) {
+                let exact = CoreKit.nonNeg(v.cost + v.comp)
+                if exact > 0 { localWsFinal[name] = exact }
+            }
+        }
+
+        let combinedPeriod: PeriodUsage
+        if nonNilPeriods.isEmpty {
+            combinedPeriod = PeriodUsage(cost: 0, models: [], totalMessages: 0, totalTokens: 0)
+        } else if nonNilPeriods.count == 1 && nonNilPeriods[0].workspaces.count <= 5 {
+            let only = nonNilPeriods[0]
+            combinedPeriod = PeriodUsage(
+                cost: exactTotalCost,
+                models: only.models,
+                totalMessages: only.totalMessages,
+                totalTokens: only.totalTokens,
+                cacheCliffs: only.cacheCliffs,
+                cacheCliffCost: CoreKit.nonNeg(only.cacheCliffCost),
+                workspaces: only.workspaces
+            )
+        } else {
+            let orderedModelIds = modelOrder.sorted { a, b in
+                let ra = modelOrderRank[a] ?? Int.max
+                let rb = modelOrderRank[b] ?? Int.max
+                return ra != rb ? ra < rb : a < b
+            }
+            let mergedModels: [ModelUsage] = orderedModelIds.compactMap { id in
+                guard let a = modelMap[id] else { return nil }
+                return ModelUsage(
+                    id: id,
+                    name: a.name,
+                    cost: CoreKit.nonNeg(a.cost + a.costComp),
+                    messages: a.messages,
+                    inputTokens: a.inputTokens,
+                    outputTokens: a.outputTokens,
+                    cacheRead: a.cacheRead,
+                    cacheWrite: a.cacheWrite
+                )
+            }
+            let sortedWS = Array(wsMap.map { (name, v) in
+                WorkspaceUsage(name: name, cost: CoreKit.nonNeg(v.cost + v.comp), tokens: v.tokens, sessions: v.sessions)
+            }.sorted {
+                if $0.cost != $1.cost { return $0.cost > $1.cost }
+                if $0.tokens != $1.tokens { return $0.tokens > $1.tokens }
+                if $0.sessions != $1.sessions { return $0.sessions > $1.sessions }
+                return $0.name < $1.name
+            }.prefix(5))
+            combinedPeriod = PeriodUsage(
+                cost: exactTotalCost,
+                models: mergedModels,
+                totalMessages: totalMsgs,
+                totalTokens: totalToks,
+                cacheCliffs: cliffs,
+                cacheCliffCost: CoreKit.nonNeg(cliffCost + cliffCostComp),
+                workspaces: sortedWS
+            )
+        }
+
+        let remoteCount = max(allRemoteDeviceIds.count, anyRemote ? 1 : 0)
+        let breakdown = UsageSourceBreakdown(
+            requestedSources: requestedSources,
+            entries: entries,
+            totalCostUSD: exactTotalCost,
+            totalTokens: totalToks,
+            modelSourcesById: modelSourcesById,
+            workspaceKnownSourcesByName: wsKnownSources,
+            workspaceAttributionIsTop5Truncated: wsTruncated,
+            workspaceSharesAreApproximate: wsApprox,
+            localWorkspaceCostByName: localWsFinal,
+            ambiguousLocalWorkspaceNames: ambiguousLocalWsNames,
+            localWorkspaceCostIsIncomplete: localWsIncomplete,
+            localWorkspacePathsByName: combinedLocalWsPaths,
+            missingSources: missingSources,
+            partialSources: partialSources,
+            hasRemoteData: anyRemote,
+            contributingRemoteDeviceCount: remoteCount
+        )
+        return (combinedPeriod, breakdown)
+    }
+
+    /// Unified per-`(source, localDevice, dayKey)` scan-vs-archive authoritative selector shared across Week, Month, and Year.
+    /// Same-device same-source records are NEVER double-counted: intervals union idempotently (preserving pruned archived
+    /// intervals alongside newly scanned intervals), while retained seconds never regress below the higher watermark.
+    public static func selectAuthoritativeLocalDayTime(
+        scanned: DayTimeUsage?,
+        archived: DayTimeUsage?
+    ) -> DayTimeUsage? {
+        let sValid: DayTimeUsage? = scanned.flatMap { ($0.totalSeconds > 0 || !$0.intervals.isEmpty || !$0.utcIntervals.isEmpty) ? $0 : nil }
+        let aValid: DayTimeUsage? = archived.flatMap { ($0.totalSeconds > 0 || !$0.intervals.isEmpty || !$0.utcIntervals.isEmpty) ? $0 : nil }
+        switch (sValid, aValid) {
+        case (nil, nil):
+            return nil
+        case (let s?, nil):
+            let utcU = unionUTCEpochIntervals(s.utcIntervals)
+            if !s.intervals.isEmpty {
+                let u = unionDayIntervals(s.intervals)
+                return DayTimeUsage(
+                    intervals: u.intervals,
+                    totalSeconds: min(86_400, max(max(u.totalSeconds, utcU.totalSeconds), max(0, s.totalSeconds))),
+                    utcIntervals: utcU.intervals
+                )
+            }
+            return DayTimeUsage(intervals: [], totalSeconds: min(86_400, max(max(0, s.totalSeconds), utcU.totalSeconds)), utcIntervals: utcU.intervals)
+        case (nil, let a?):
+            let utcU = unionUTCEpochIntervals(a.utcIntervals)
+            if !a.intervals.isEmpty {
+                let u = unionDayIntervals(a.intervals)
+                return DayTimeUsage(
+                    intervals: u.intervals,
+                    totalSeconds: min(86_400, max(max(u.totalSeconds, utcU.totalSeconds), max(0, a.totalSeconds))),
+                    utcIntervals: utcU.intervals
+                )
+            }
+            return DayTimeUsage(intervals: [], totalSeconds: min(86_400, max(max(0, a.totalSeconds), utcU.totalSeconds)), utcIntervals: utcU.intervals)
+        case (let s?, let a?):
+            let maxRetained = min(86_400, max(max(0, s.totalSeconds), max(0, a.totalSeconds)))
+            let mergedUTC: (intervals: [UTCEpochInterval], totalSeconds: Int) = {
+                if !s.utcIntervals.isEmpty && !a.utcIntervals.isEmpty {
+                    return unionUTCEpochIntervals(s.utcIntervals + a.utcIntervals)
+                }
+                // R6 M1: Retain exact UTC evidence when the UTC-bearing side completely covers the other side's
+                // wall-clock intervals and duration (e.g., merging a live NY fall-back scan against its own legacy archive).
+                if !s.utcIntervals.isEmpty {
+                    let sUTC = unionUTCEpochIntervals(s.utcIntervals)
+                    let aCovered = (a.intervals.isEmpty || intervalsCover(s.intervals, target: a.intervals))
+                        && sUTC.totalSeconds >= max(0, s.totalSeconds)
+                        && max(0, s.totalSeconds) >= max(0, a.totalSeconds)
+                    if aCovered { return sUTC }
+                }
+                if !a.utcIntervals.isEmpty {
+                    let aUTC = unionUTCEpochIntervals(a.utcIntervals)
+                    let sCovered = (s.intervals.isEmpty || intervalsCover(a.intervals, target: s.intervals))
+                        && aUTC.totalSeconds >= max(0, a.totalSeconds)
+                        && max(0, a.totalSeconds) >= max(0, s.totalSeconds)
+                    if sCovered { return aUTC }
+                }
+                return ([], 0)
+            }()
+            if !s.intervals.isEmpty && !a.intervals.isEmpty {
+                let u = unionDayIntervals(s.intervals + a.intervals)
+                return DayTimeUsage(
+                    intervals: u.intervals,
+                    totalSeconds: min(86_400, max(max(u.totalSeconds, mergedUTC.totalSeconds), maxRetained)),
+                    utcIntervals: mergedUTC.intervals
+                )
+            } else if !s.intervals.isEmpty {
+                let u = unionDayIntervals(s.intervals)
+                return DayTimeUsage(
+                    intervals: u.intervals,
+                    totalSeconds: min(86_400, max(max(u.totalSeconds, mergedUTC.totalSeconds), maxRetained)),
+                    utcIntervals: mergedUTC.intervals
+                )
+            } else if !a.intervals.isEmpty {
+                let u = unionDayIntervals(a.intervals)
+                return DayTimeUsage(
+                    intervals: u.intervals,
+                    totalSeconds: min(86_400, max(max(u.totalSeconds, mergedUTC.totalSeconds), maxRetained)),
+                    utcIntervals: mergedUTC.intervals
+                )
+            } else {
+                return DayTimeUsage(intervals: [], totalSeconds: min(86_400, max(maxRetained, mergedUTC.totalSeconds)), utcIntervals: mergedUTC.intervals)
+            }
+        }
+    }
+
+    public struct AuthoritativeLocalDayTime: Equatable, Sendable {
+        public let usage: DayTimeUsage
+        public let isEstimated: Bool
+        public let timeZoneId: String?
+
+        public init(usage: DayTimeUsage, isEstimated: Bool, timeZoneId: String?) {
+            self.usage = usage
+            self.isEstimated = isEstimated
+            self.timeZoneId = timeZoneId
+        }
+    }
+
+    /// Timezone-aware local scan-vs-archive authoritative selector (M3):
+    /// - Matching timezone (`archivedTimeZoneId == currentTimeZoneId`): monotonic interval union (preserves pruned morning + live afternoon).
+    /// - Timezone mismatch or legacy nil-timezone archive WITH live rescan (`scanned != nil`): rebuilds cleanly in `currentTimeZoneId`
+    ///   without unioning cross-timezone wall-clock intervals (prevents 10:00 UTC + 18:00 Shanghai = 3600s double-counting!).
+    /// - Timezone mismatch or legacy nil-timezone archive WITHOUT live scan (`scanned == nil`, un-rescanable pruned history):
+    ///   retains totalSeconds ONLY as explicitly flagged estimated (`intervals: []`, `isEstimated: true`).
+    public static func selectAuthoritativeLocalDayTime(
+        scanned: DayTimeUsage?,
+        archived: DayTimeUsage?,
+        archivedTimeZoneId: String?,
+        currentTimeZoneId: String
+    ) -> AuthoritativeLocalDayTime? {
+        let sValid: DayTimeUsage? = scanned.flatMap { ($0.totalSeconds > 0 || !$0.intervals.isEmpty || !$0.utcIntervals.isEmpty) ? $0 : nil }
+        let aValid: DayTimeUsage? = archived.flatMap { ($0.totalSeconds > 0 || !$0.intervals.isEmpty || !$0.utcIntervals.isEmpty) ? $0 : nil }
+        let normArchTZ = archivedTimeZoneId.flatMap(CoreKit.nonEmpty)
+        let tzMatches = (normArchTZ == currentTimeZoneId)
+
+        switch (sValid, aValid) {
+        case (nil, nil):
+            return nil
+        case (let s?, nil):
+            let chosen = selectAuthoritativeLocalDayTime(scanned: s, archived: nil)!
+            let wallSecs = chosen.intervals.isEmpty ? 0 : unionDayIntervals(chosen.intervals).totalSeconds
+            let utcSecs = chosen.utcIntervals.isEmpty ? 0 : unionUTCEpochIntervals(chosen.utcIntervals).totalSeconds
+            let exactSecs = max(wallSecs, utcSecs)
+            let est = ((chosen.intervals.isEmpty && chosen.utcIntervals.isEmpty) && chosen.totalSeconds > 0) || (exactSecs < chosen.totalSeconds)
+            return AuthoritativeLocalDayTime(usage: chosen, isEstimated: est, timeZoneId: currentTimeZoneId)
+        case (nil, let a?):
+            if tzMatches {
+                let chosen = selectAuthoritativeLocalDayTime(scanned: nil, archived: a)!
+                let wallSecs = chosen.intervals.isEmpty ? 0 : unionDayIntervals(chosen.intervals).totalSeconds
+                let utcSecs = chosen.utcIntervals.isEmpty ? 0 : unionUTCEpochIntervals(chosen.utcIntervals).totalSeconds
+                let exactSecs = max(wallSecs, utcSecs)
+                let est = ((chosen.intervals.isEmpty && chosen.utcIntervals.isEmpty) && chosen.totalSeconds > 0) || (exactSecs < chosen.totalSeconds)
+                return AuthoritativeLocalDayTime(usage: chosen, isEstimated: est, timeZoneId: currentTimeZoneId)
+            }
+            // Legacy/cross-timezone retained archive whose local logs are gone -> preserve duration ONLY as estimated!
+            let secs = min(86_400, max(0, a.totalSeconds))
+            guard secs > 0 else { return nil }
+            return AuthoritativeLocalDayTime(
+                usage: DayTimeUsage(intervals: [], totalSeconds: secs),
+                isEstimated: true,
+                timeZoneId: normArchTZ
+            )
+        case (let s?, let a?):
+            if tzMatches {
+                let chosen = selectAuthoritativeLocalDayTime(scanned: s, archived: a)!
+                let wallSecs = chosen.intervals.isEmpty ? 0 : unionDayIntervals(chosen.intervals).totalSeconds
+                let utcSecs = chosen.utcIntervals.isEmpty ? 0 : unionUTCEpochIntervals(chosen.utcIntervals).totalSeconds
+                let exactSecs = max(wallSecs, utcSecs)
+                let est = ((chosen.intervals.isEmpty && chosen.utcIntervals.isEmpty) && chosen.totalSeconds > 0) || (exactSecs < chosen.totalSeconds)
+                return AuthoritativeLocalDayTime(usage: chosen, isEstimated: est, timeZoneId: currentTimeZoneId)
+            }
+            // M2: Unmigrated/unknown-TZ/mismatched archive: ONLY replace when scanned has complete intervals covering >= archived duration!
+            let sChosen = selectAuthoritativeLocalDayTime(scanned: s, archived: nil)!
+            let sWall = sChosen.intervals.isEmpty ? 0 : unionDayIntervals(sChosen.intervals).totalSeconds
+            let sUTC = sChosen.utcIntervals.isEmpty ? 0 : unionUTCEpochIntervals(sChosen.utcIntervals).totalSeconds
+            let sExact = max(sWall, sUTC)
+            let sHasCompleteIntervals = (!sChosen.intervals.isEmpty || !sChosen.utcIntervals.isEmpty) && sExact >= sChosen.totalSeconds
+            if sHasCompleteIntervals && sChosen.totalSeconds >= min(86_400, max(0, a.totalSeconds)) {
+                return AuthoritativeLocalDayTime(usage: sChosen, isEstimated: false, timeZoneId: currentTimeZoneId)
+            }
+            let boundedSecs = min(86_400, max(max(0, a.totalSeconds), sChosen.totalSeconds))
+            return AuthoritativeLocalDayTime(
+                usage: DayTimeUsage(intervals: a.intervals, totalSeconds: boundedSecs, utcIntervals: a.utcIntervals),
+                isEstimated: true,
+                timeZoneId: normArchTZ
+            )
+        }
+    }
+
+    /// Returns `true` iff every second of `target` is contained within `covering` (both normalized/unioned) (S2).
+    public static func intervalsCover(_ covering: [ActiveInterval], target: [ActiveInterval]) -> Bool {
+        guard !target.isEmpty else { return true }
+        guard !covering.isEmpty else { return false }
+        let cov = unionDayIntervals(covering).intervals
+        let tgt = unionDayIntervals(target).intervals
+        guard !cov.isEmpty else { return false }
+        var ci = 0
+        for t in tgt {
+            while ci < cov.count && cov[ci].endSec < t.startSec { ci &+= 1 }
+            guard ci < cov.count && cov[ci].startSec <= t.startSec && cov[ci].endSec >= t.endSec else {
+                return false
+            }
+        }
+        return true
+    }
+
+    /// Returns `true` iff `scanned` (under `scanStatus == .complete`) proves exact measured coverage
+    /// over 100% of the retained `archived` day so a prior `timeIsEstimated` flag may be cleared (S2 / R6 M1).
+    public static func measuredScanCoversArchivedDay(
+        scanned: DayTimeUsage,
+        archived: DayTimeUsage,
+        scanStatus: SourceScanStatus
+    ) -> Bool {
+        guard scanStatus == .complete else { return false }
+        if !scanned.utcIntervals.isEmpty && !archived.utcIntervals.isEmpty {
+            let sUTC = unionUTCEpochIntervals(scanned.utcIntervals)
+            let aUTC = unionUTCEpochIntervals(archived.utcIntervals)
+            guard !sUTC.intervals.isEmpty, sUTC.totalSeconds >= scanned.totalSeconds,
+                  !aUTC.intervals.isEmpty, aUTC.totalSeconds >= archived.totalSeconds else { return false }
+            return utcIntervalsCover(sUTC.intervals, target: aUTC.intervals)
+        }
+        let sUnion = unionDayIntervals(scanned.intervals)
+        let sUTC = unionUTCEpochIntervals(scanned.utcIntervals)
+        let sExact = max(sUnion.totalSeconds, sUTC.totalSeconds)
+        guard (!sUnion.intervals.isEmpty || !sUTC.intervals.isEmpty), sExact >= scanned.totalSeconds else { return false }
+        let aUnion = unionDayIntervals(archived.intervals)
+        guard !aUnion.intervals.isEmpty, aUnion.totalSeconds >= archived.totalSeconds else { return false }
+        return intervalsCover(sUnion.intervals, target: aUnion.intervals)
+    }
+
+    /// Offsets a valid `"YYYY-MM-DD"` day key by `delta` civil days using pure Gregorian math.
+    public static func offsetDayKey(_ dayKey: String, byDays delta: Int) -> String? {
+        guard let c = AppDate.parseDayKeyComponents(dayKey, minYear: 1970, maxYear: 9998) else { return nil }
+        return AppDate.formatDayKey(civilDays: AppDate.daysFromCivil(year: c.year, month: c.month, day: c.day) &+ delta)
+    }
+
+    /// Resolves a `TimeZone` from a persisted `NativeScannerLogic.timeZoneStamp` (`"<id>|<std>|<dst>"`).
+    public static func resolveTimeZone(fromStamp stamp: String?) -> TimeZone? {
+        guard let raw = stamp.flatMap(CoreKit.nonEmpty) else { return nil }
+        let parts = raw.split(separator: "|", omittingEmptySubsequences: false)
+        if let first = parts.first, !first.isEmpty {
+            let ident = String(first)
+            if let tz = TimeZone(identifier: ident) { return tz }
+            if ident == "UTC" || ident == "GMT" { return TimeZone(secondsFromGMT: 0) }
+        }
+        if parts.count >= 3, let std = Int(parts[1]), let dst = Int(parts[2]), dst == 0 {
+            return TimeZone(secondsFromGMT: std)
+        }
+        return nil
+    }
+
+    private struct DayOffsetSegment {
+        let utcStart: Int
+        let utcEnd: Int
+        let offsetSec: Int
+        let wallStart: Int
+        let wallEnd: Int
+    }
+
+    private static func localCivilDay(forEpochUTC epoch: Int, in tz: TimeZone) -> Int {
+        let off = tz.secondsFromGMT(for: Date(timeIntervalSince1970: Double(epoch)))
+        let shifted = epoch &+ off
+        return shifted >= 0 ? (shifted / 86_400) : ((shifted &- 86_399) / 86_400)
+    }
+
+    private static func bsearchFirstEpoch(_ lo: Int, _ hi: Int, _ pred: (Int) -> Bool) -> Int {
+        var l = lo, r = hi
+        while l < r {
+            let mid = l &+ ((r &- l) >> 1)
+            if pred(mid) { r = mid } else { l = mid &+ 1 }
+        }
+        return l
+    }
+
+    /// Exact offset-segmented civil-day partition matching `Core_NativeScanner.swift:NativeTZCache.splitEpochInterval` (M1).
+    /// Handles 23h spring-forward days, 25h fall-back days, 00:00 DST transitions, half-hour offsets, and date-line zones identically!
+    private static func dayOffsetSegments(dayKey: String, in timeZone: TimeZone) -> (dayEp: Int, segments: [DayOffsetSegment])? {
+        guard let c = AppDate.parseDayKeyComponents(dayKey, minYear: 1970, maxYear: 9998) else { return nil }
+        let civilDay = AppDate.daysFromCivil(year: c.year, month: c.month, day: c.day)
+        let dayEp = civilDay &* 86_400
+
+        let initOff = timeZone.secondsFromGMT(for: Date(timeIntervalSince1970: Double(dayEp)))
+        var probe = dayEp &- initOff &+ 43_200
+        var probeDay = localCivilDay(forEpochUTC: probe, in: timeZone)
+        var steps = 0
+        while probeDay < civilDay && steps < 8 {
+            probe &+= 43_200
+            probeDay = localCivilDay(forEpochUTC: probe, in: timeZone)
+            steps &+= 1
+        }
+        while probeDay > civilDay && steps < 8 {
+            probe &-= 43_200
+            probeDay = localCivilDay(forEpochUTC: probe, in: timeZone)
+            steps &+= 1
+        }
+        guard probeDay == civilDay else { return nil }
+
+        let startUTC = bsearchFirstEpoch(probe &- 108_000, probe) { localCivilDay(forEpochUTC: $0, in: timeZone) >= civilDay }
+        let endUTC = bsearchFirstEpoch(probe, probe &+ 108_000) { localCivilDay(forEpochUTC: $0, in: timeZone) > civilDay }
+        guard endUTC > startUTC else { return nil }
+
+        var segments: [DayOffsetSegment] = []
+        var sub = startUTC
+        var segGuard = 0
+        while sub < endUTC && segGuard < 8 {
+            segGuard &+= 1
+            let sOff = timeZone.secondsFromGMT(for: Date(timeIntervalSince1970: Double(sub)))
+            let eOff = timeZone.secondsFromGMT(for: Date(timeIntervalSince1970: Double(endUTC &- 1)))
+            let nxt = (eOff == sOff) ? endUTC : bsearchFirstEpoch(sub, endUTC) {
+                timeZone.secondsFromGMT(for: Date(timeIntervalSince1970: Double($0))) != sOff
+            }
+            let ws = min(max(sub &+ sOff &- dayEp, 0), 86_400)
+            let we = min(max(nxt &+ sOff &- dayEp, 0), 86_400)
+            if nxt > sub && we > ws {
+                segments.append(DayOffsetSegment(utcStart: sub, utcEnd: nxt, offsetSec: sOff, wallStart: ws, wallEnd: we))
+            }
+            if nxt <= sub { break }
+            sub = nxt
+        }
+        guard !segments.isEmpty else { return nil }
+        return (dayEp, segments)
+    }
+
+    private static func dayKey(forEpochUTC epoch: Int, in timeZone: TimeZone) -> String {
+        let civil = localCivilDay(forEpochUTC: epoch, in: timeZone)
+        return AppDate.formatDayKey(civilDays: civil)
+    }
+
+    /// Unions overlapping/touching absolute UTC epoch intervals `[startEpoch, endEpoch)` (P0-01).
+    public static func unionUTCEpochIntervals(_ intervals: [UTCEpochInterval]) -> (intervals: [UTCEpochInterval], totalSeconds: Int) {
+        UTCEpochInterval.union(intervals)
+    }
+
+    /// Returns `true` iff every second of `target` UTC intervals is covered by `covering` UTC intervals (P0-02).
+    public static func utcIntervalsCover(_ covering: [UTCEpochInterval], target: [UTCEpochInterval]) -> Bool {
+        let tgt = unionUTCEpochIntervals(target).intervals
+        guard !tgt.isEmpty else { return true }
+        let cov = unionUTCEpochIntervals(covering).intervals
+        guard !cov.isEmpty else { return false }
+        var ci = 0
+        for t in tgt {
+            while ci < cov.count && cov[ci].endEpoch < t.startEpoch { ci &+= 1 }
+            guard ci < cov.count && cov[ci].startEpoch <= t.startEpoch && cov[ci].endEpoch >= t.endEpoch else {
+                return false
+            }
+        }
+        return true
+    }
+
+    /// Resolves wall-clock `intervals` on `dayKey` in `timeZoneId` into exact `[UTCEpochInterval]`.
+    /// Returns `nil` if `timeZoneId` cannot be resolved, or if any interval falls in a nonexistent spring-forward gap
+    /// or an ambiguous fall-back repeated wall-clock hour (P0-01 + P0-02).
+    public static func resolveWallIntervalsToUTC(
+        dayKey: String,
+        intervals: [ActiveInterval],
+        timeZoneId: String
+    ) -> [UTCEpochInterval]? {
+        guard AppDate.isValidDayKey(dayKey),
+              let tz = resolveTimeZone(fromStamp: timeZoneId) else { return nil }
+        let union = unionDayIntervals(intervals)
+        guard !union.intervals.isEmpty else { return [] }
+        guard let (dayEp, segments) = dayOffsetSegments(dayKey: dayKey, in: tz) else { return nil }
+
+        var out: [UTCEpochInterval] = []
+        out.reserveCapacity(union.intervals.count)
+        for iv in union.intervals {
+            let s = max(0, min(86_400, iv.startSec))
+            let e = max(s, min(86_400, iv.endSec))
+            guard e > s else { continue }
+            let wantDur = e &- s
+
+            if segments.count > 1 {
+                for i in 0..<segments.count {
+                    for j in (i &+ 1)..<segments.count {
+                        let ambS = max(segments[i].wallStart, segments[j].wallStart)
+                        let ambE = min(segments[i].wallEnd, segments[j].wallEnd)
+                        if ambS < ambE && max(s, ambS) < min(e, ambE) {
+                            return nil
+                        }
+                    }
+                }
+            }
+
+            var matchedWallDur = 0
+            for seg in segments {
+                let ovS = max(s, seg.wallStart)
+                let ovE = min(e, seg.wallEnd)
+                guard ovE > ovS else { continue }
+                let uS = ovS &+ dayEp &- seg.offsetSec
+                let uE = ovE &+ dayEp &- seg.offsetSec
+                guard uS >= seg.utcStart, uE <= seg.utcEnd, uE > uS else { return nil }
+                out.append(UTCEpochInterval(startEpoch: uS, endEpoch: uE, model: iv.model))
+                matchedWallDur &+= (ovE &- ovS)
+            }
+            guard matchedWallDur == wantDur else { return nil }
+        }
+        return unionUTCEpochIntervals(out).intervals
+    }
+
+    /// Result of converting a single archived day-time entry onto `targetTimeZoneId` via the exact DST offset-segmented UTC timeline (M1 + P0-01).
+    public struct SingleEntryRebucketResult: Equatable, Sendable {
+        public let convertedCleanly: Bool
+        public let intervalsByDay: [String: [ActiveInterval]]
+        public let utcIntervalsByDay: [String: [UTCEpochInterval]]
+        public let utcDurationByDay: [String: Int]
+        public let hasTargetFallBackWallOverlap: Bool
+        public let estimatedDayKeys: Set<String>
+    }
+
+    /// Converts ONE known-TZ archived day entry onto `targetTimeZoneId` using the exact wall-clock ↔ UTC offset-segment bijection (M1 + P0-01):
+    /// - Spring-forward (e.g. NY 2026-03-08 23:00–23:30 & 10:00–10:30) converts exact UTC (`03:00–03:30 UTC+1d`, `14:00–14:30 UTC`) without dropping or shifting!
+    /// - Nonexistent spring-forward hours (`02:00–03:00`) and ambiguous fall-back repeated hours (`01:00–02:00`) return `convertedCleanly == false`!
+    /// - Retains exact `utcIntervalsByDay` per destination day so cross-device/cross-day unioning preserves disjoint fall-back hours!
+    public static func rebucketSingleEntry(
+        srcDayKey: String,
+        entry: ArchivedDayTimeEntry,
+        intoTimeZoneId targetTimeZoneId: String
+    ) -> SingleEntryRebucketResult {
+        let fail = SingleEntryRebucketResult(
+            convertedCleanly: false,
+            intervalsByDay: [:],
+            utcIntervalsByDay: [:],
+            utcDurationByDay: [:],
+            hasTargetFallBackWallOverlap: false,
+            estimatedDayKeys: []
+        )
+        guard AppDate.isValidDayKey(srcDayKey),
+              let dstTZ = resolveTimeZone(fromStamp: targetTimeZoneId),
+              let normUsage = selectAuthoritativeLocalDayTime(scanned: entry.usage, archived: nil) else {
+            return fail
+        }
+        let origSecs = min(86_400, max(0, normUsage.totalSeconds))
+        let preUTC = unionUTCEpochIntervals(normUsage.utcIntervals)
+
+        var utcPieces: [(start: Int, end: Int, model: String?)] = []
+        var totalSourceUTCSecs = 0
+
+        if !preUTC.intervals.isEmpty && preUTC.totalSeconds >= origSecs && preUTC.totalSeconds > 0 {
+            // R6 M1: Persisted exact UTC epoch intervals directly bypass ambiguous wall-clock inversion (e.g. NY fall-back 01:00)!
+            utcPieces.reserveCapacity(preUTC.intervals.count)
+            for u in preUTC.intervals where u.endEpoch > u.startEpoch {
+                utcPieces.append((u.startEpoch, u.endEpoch, u.model))
+                totalSourceUTCSecs &+= (u.endEpoch &- u.startEpoch)
+            }
+            guard totalSourceUTCSecs == preUTC.totalSeconds else { return fail }
+        } else {
+            guard let srcTZId = entry.timeZoneId.flatMap(CoreKit.nonEmpty),
+                  let srcTZ = resolveTimeZone(fromStamp: srcTZId) else {
+                return fail
+            }
+            let ivs = normUsage.intervals
+            guard origSecs > 0, !ivs.isEmpty else { return fail }
+            let ivUnion = unionDayIntervals(ivs)
+            guard ivUnion.totalSeconds >= origSecs else { return fail }
+
+            guard let (srcDayEp, srcSegments) = dayOffsetSegments(dayKey: srcDayKey, in: srcTZ) else {
+                return fail
+            }
+
+            utcPieces.reserveCapacity(ivUnion.intervals.count)
+            for iv in ivUnion.intervals {
+                let s = max(0, min(86_400, iv.startSec))
+                let e = max(s, min(86_400, iv.endSec))
+                guard e > s else { continue }
+                let wantDur = e &- s
+
+                if srcSegments.count > 1 {
+                    for i in 0..<srcSegments.count {
+                        for j in (i &+ 1)..<srcSegments.count {
+                            let ambS = max(srcSegments[i].wallStart, srcSegments[j].wallStart)
+                            let ambE = min(srcSegments[i].wallEnd, srcSegments[j].wallEnd)
+                            if ambS < ambE && max(s, ambS) < min(e, ambE) {
+                                return fail
+                            }
+                        }
+                    }
+                }
+
+                var matchedWallDur = 0
+                for seg in srcSegments {
+                    let ovS = max(s, seg.wallStart)
+                    let ovE = min(e, seg.wallEnd)
+                    guard ovE > ovS else { continue }
+                    let uS = ovS &+ srcDayEp &- seg.offsetSec
+                    let uE = ovE &+ srcDayEp &- seg.offsetSec
+                    guard uS >= seg.utcStart, uE <= seg.utcEnd, uE > uS else { return fail }
+                    utcPieces.append((uS, uE, iv.model))
+                    matchedWallDur &+= (ovE &- ovS)
+                    totalSourceUTCSecs &+= (uE &- uS)
+                }
+                guard matchedWallDur == wantDur else { return fail }
+            }
+            guard totalSourceUTCSecs == origSecs else { return fail }
+        }
+        let expectedUTCTotal = totalSourceUTCSecs
+
+        var outIvsByDay: [String: [ActiveInterval]] = [:]
+        var outUTCIvsByDay: [String: [UTCEpochInterval]] = [:]
+        var outUTCSecsByDay: [String: Int] = [:]
+        var outEstKeys = Set<String>()
+        var totalTargetUTCSecs = 0
+
+        for piece in utcPieces {
+            var cursor = piece.start
+            var guardSteps = 0
+            while cursor < piece.end && guardSteps < 8 {
+                guardSteps &+= 1
+                let dstDayKey = dayKey(forEpochUTC: cursor, in: dstTZ)
+                guard let (dstDayEp, dstSegments) = dayOffsetSegments(dayKey: dstDayKey, in: dstTZ) else {
+                    return fail
+                }
+                guard let seg = dstSegments.first(where: { cursor >= $0.utcStart && cursor < $0.utcEnd }) else {
+                    return fail
+                }
+                let segEnd = min(piece.end, seg.utcEnd)
+                guard segEnd > cursor else { return fail }
+                let localStart = max(0, min(86_400, cursor &+ seg.offsetSec &- dstDayEp))
+                let localEnd = max(localStart, min(86_400, segEnd &+ seg.offsetSec &- dstDayEp))
+                let dur = segEnd &- cursor
+                guard (localEnd &- localStart) == dur, dur > 0 else { return fail }
+                outIvsByDay[dstDayKey, default: []].append(
+                    ActiveInterval(startSec: localStart, endSec: localEnd, model: piece.model)
+                )
+                outUTCIvsByDay[dstDayKey, default: []].append(
+                    UTCEpochInterval(startEpoch: cursor, endEpoch: segEnd, model: piece.model)
+                )
+                outUTCSecsByDay[dstDayKey, default: 0] &+= dur
+                totalTargetUTCSecs &+= dur
+                if entry.isEstimated {
+                    outEstKeys.insert(dstDayKey)
+                }
+                cursor = segEnd
+            }
+            guard cursor == piece.end else { return fail }
+        }
+        guard totalTargetUTCSecs == expectedUTCTotal else { return fail }
+
+        var hasTargetWallOverlap = false
+        for (dk, dayIvs) in outIvsByDay {
+            let wallUnion = unionDayIntervals(dayIvs).totalSeconds
+            let utcDur = outUTCSecsByDay[dk] ?? 0
+            if wallUnion < utcDur {
+                hasTargetWallOverlap = true
+            }
+        }
+
+        return SingleEntryRebucketResult(
+            convertedCleanly: true,
+            intervalsByDay: outIvsByDay,
+            utcIntervalsByDay: outUTCIvsByDay,
+            utcDurationByDay: outUTCSecsByDay,
+            hasTargetFallBackWallOverlap: hasTargetWallOverlap,
+            estimatedDayKeys: outEstKeys
+        )
+    }
+
+    /// Re-projects detailed archived/remote day-time entries (including any `extraLayers`) onto the unified UTC timeline
+    /// and re-buckets them into `targetTimeZoneId` local calendar days across midnight/month/year/DST/date-line boundaries (M1 + P0-01 + P0-02 + P0-03).
+    /// Retains exact `utcIntervals` on every resulting `DayTimeUsage` so downstream cross-device/cross-source unioning
+    /// preserves disjoint fall-back repeated hours without wall-clock collision!
+    public static func rebucketTimeEntries(
+        _ entries: [String: ArchivedDayTimeEntry],
+        intoTimeZoneId targetTimeZoneId: String,
+        dayFilter: ((String) -> Bool)? = nil
+    ) -> (days: [String: DayTimeUsage], estimatedDayKeys: Set<String>, unconvertibleDayKeys: Set<String>) {
+        guard !entries.isEmpty else { return ([:], [], []) }
+
+        var intervalsByDay: [String: [ActiveInterval]] = [:]
+        var utcIntervalsByDay: [String: [UTCEpochInterval]] = [:]
+        var fallbackSecsByDay: [String: Int] = [:]
+        var estimatedKeys = Set<String>()
+        var unconvertibleKeys = Set<String>()
+
+        func processLayer(srcDayKey: String, usage: DayTimeUsage, timeZoneId: String?, isEstimated: Bool) {
+            guard usage.totalSeconds > 0 || !usage.intervals.isEmpty || !usage.utcIntervals.isEmpty else { return }
+            let normSrcTZId = timeZoneId.flatMap(CoreKit.nonEmpty)
+            let normUsage = selectAuthoritativeLocalDayTime(scanned: usage, archived: nil)
+            let secs = min(86_400, max(0, normUsage?.totalSeconds ?? usage.totalSeconds))
+            let ivs = normUsage?.intervals ?? []
+            let ivUnionSecs = ivs.isEmpty ? 0 : unionDayIntervals(ivs).totalSeconds
+            let preUTC = normUsage?.utcIntervals ?? []
+            let preUTCUnionSecs = preUTC.isEmpty ? 0 : unionUTCEpochIntervals(preUTC).totalSeconds
+            let hasCompleteIntervals = (!ivs.isEmpty && ivUnionSecs >= secs) || (!preUTC.isEmpty && preUTCUnionSecs >= secs)
+
+            if normSrcTZId == targetTimeZoneId {
+                if !ivs.isEmpty {
+                    intervalsByDay[srcDayKey, default: []].append(contentsOf: ivs)
+                }
+                if !preUTC.isEmpty {
+                    utcIntervalsByDay[srcDayKey, default: []].append(contentsOf: preUTC)
+                } else if !ivs.isEmpty, let resolvedUTC = resolveWallIntervalsToUTC(dayKey: srcDayKey, intervals: ivs, timeZoneId: targetTimeZoneId) {
+                    utcIntervalsByDay[srcDayKey, default: []].append(contentsOf: resolvedUTC)
+                }
+                if secs > max(ivUnionSecs, preUTCUnionSecs) {
+                    fallbackSecsByDay[srcDayKey] = max(fallbackSecsByDay[srcDayKey] ?? 0, secs)
+                }
+                if isEstimated || !hasCompleteIntervals {
+                    estimatedKeys.insert(srcDayKey)
+                }
+                return
+            }
+
+            let layerEntry = ArchivedDayTimeEntry(usage: usage, timeZoneId: normSrcTZId, isEstimated: isEstimated)
+            let single = rebucketSingleEntry(srcDayKey: srcDayKey, entry: layerEntry, intoTimeZoneId: targetTimeZoneId)
+            if single.convertedCleanly {
+                for (dstDayKey, dayIvs) in single.intervalsByDay {
+                    intervalsByDay[dstDayKey, default: []].append(contentsOf: dayIvs)
+                }
+                for (dstDayKey, dayUTCIvs) in single.utcIntervalsByDay {
+                    utcIntervalsByDay[dstDayKey, default: []].append(contentsOf: dayUTCIvs)
+                }
+                for (dstDayKey, utcDur) in single.utcDurationByDay {
+                    let wallDur = unionDayIntervals(single.intervalsByDay[dstDayKey] ?? []).totalSeconds
+                    if utcDur > wallDur {
+                        fallbackSecsByDay[dstDayKey] = max(fallbackSecsByDay[dstDayKey] ?? 0, min(86_400, utcDur))
+                    }
+                }
+                estimatedKeys.formUnion(single.estimatedDayKeys)
+            } else {
+                if secs > 0 {
+                    fallbackSecsByDay[srcDayKey] = max(fallbackSecsByDay[srcDayKey] ?? 0, secs)
+                    estimatedKeys.insert(srcDayKey)
+                    unconvertibleKeys.insert(srcDayKey)
+                }
+            }
+        }
+
+        for (srcDayKey, entry) in entries where AppDate.isValidDayKey(srcDayKey) {
+            processLayer(srcDayKey: srcDayKey, usage: entry.usage, timeZoneId: entry.timeZoneId, isEstimated: entry.isEstimated)
+            for layer in entry.extraLayers {
+                let lIvs = layer.timeIntervals ?? []
+                let lUTCIvs = layer.utcIntervals ?? []
+                let lUsage = DayTimeUsage(intervals: lIvs, totalSeconds: min(86_400, max(0, layer.timeSeconds)), utcIntervals: lUTCIvs)
+                let lEst = (layer.timeIsEstimated == true) || (lIvs.isEmpty && lUTCIvs.isEmpty && layer.timeSeconds > 0)
+                processLayer(srcDayKey: srcDayKey, usage: lUsage, timeZoneId: layer.timeZoneId, isEstimated: lEst)
+            }
+        }
+
+        let allKeys = Set(intervalsByDay.keys).union(utcIntervalsByDay.keys).union(fallbackSecsByDay.keys)
+        var outDays: [String: DayTimeUsage] = [:]
+        var outEstimated = Set<String>()
+        var outUnconvertible = Set<String>()
+        outDays.reserveCapacity(allKeys.count)
+
+        for dk in allKeys where AppDate.isValidDayKey(dk) && (dayFilter?(dk) ?? true) {
+            let ivs = intervalsByDay[dk] ?? []
+            let wallUnion = ivs.isEmpty ? DayTimeUsage(intervals: [], totalSeconds: 0) : unionDayIntervals(ivs)
+            let utcIvs = utcIntervalsByDay[dk] ?? []
+            let utcUnion = utcIvs.isEmpty ? (intervals: [UTCEpochInterval](), totalSeconds: 0) : unionUTCEpochIntervals(utcIvs)
+            let exactUnionSecs = max(wallUnion.totalSeconds, utcUnion.totalSeconds)
+            let fb = fallbackSecsByDay[dk] ?? 0
+            let totalSecs = min(86_400, max(exactUnionSecs, fb))
+            guard totalSecs > 0 || !wallUnion.intervals.isEmpty || !utcUnion.intervals.isEmpty else { continue }
+            outDays[dk] = DayTimeUsage(intervals: wallUnion.intervals, totalSeconds: totalSecs, utcIntervals: utcUnion.intervals)
+            if estimatedKeys.contains(dk) || (wallUnion.intervals.isEmpty && utcUnion.intervals.isEmpty) || exactUnionSecs < totalSecs {
+                outEstimated.insert(dk)
+            }
+            if unconvertibleKeys.contains(dk) {
+                outUnconvertible.insert(dk)
+            }
+        }
+        return (outDays, outEstimated, outUnconvertible)
+    }
+
+    public static func selectAuthoritativeLocalTimeDaysDetailed(
+        scanned: [String: DayTimeUsage]?,
+        archived: [String: ArchivedDayTimeEntry]?,
+        currentTimeZoneId: String,
+        scanStatus: SourceScanStatus = .complete,
+        partialDayKeys: Set<String> = [],
+        dayFilter: ((String) -> Bool)? = nil
+    ) -> (days: [String: DayTimeUsage], estimatedDayKeys: Set<String>) {
+        // Re-bucket padded archived entries onto `currentTimeZoneId` BEFORE applying `dayFilter` (M1 + P0-01)!
+        let rebucketed = archived.map {
+            rebucketTimeEntries($0, intoTimeZoneId: currentTimeZoneId, dayFilter: dayFilter)
+        } ?? (days: [:], estimatedDayKeys: Set<String>(), unconvertibleDayKeys: Set<String>())
+
+        var keys = Set<String>(rebucketed.days.keys)
+        if let scanned {
+            for (k, d) in scanned where AppDate.isValidDayKey(k) && (dayFilter?(k) ?? true) && (d.totalSeconds > 0 || !d.intervals.isEmpty || !d.utcIntervals.isEmpty) {
+                keys.insert(k)
+            }
+        }
+        guard !keys.isEmpty else { return ([:], []) }
+
+        var out: [String: DayTimeUsage] = [:]
+        var est = Set<String>()
+        out.reserveCapacity(keys.count)
+
+        for key in keys {
+            let sValid: DayTimeUsage? = scanned?[key].flatMap { ($0.totalSeconds > 0 || !$0.intervals.isEmpty || !$0.utcIntervals.isEmpty) ? selectAuthoritativeLocalDayTime(scanned: $0, archived: nil) : nil }
+            let aValid: DayTimeUsage? = rebucketed.days[key]
+            let aWasEst = rebucketed.estimatedDayKeys.contains(key)
+            let aWasUnconvertible = rebucketed.unconvertibleDayKeys.contains(key)
+            let dayStatus: SourceScanStatus = (scanStatus != .complete || partialDayKeys.contains(key)) ? .partial : .complete
+
+            switch (sValid, aValid) {
+            case (nil, nil):
+                continue
+            case (let s?, nil):
+                out[key] = s
+                let sWallUnion = s.intervals.isEmpty ? 0 : unionDayIntervals(s.intervals).totalSeconds
+                let sUTCUnion = s.utcIntervals.isEmpty ? 0 : unionUTCEpochIntervals(s.utcIntervals).totalSeconds
+                let sExactUnion = max(sWallUnion, sUTCUnion)
+                if (s.intervals.isEmpty && s.utcIntervals.isEmpty) || sExactUnion < s.totalSeconds {
+                    est.insert(key)
+                }
+            case (nil, let a?):
+                out[key] = a
+                if aWasEst { est.insert(key) }
+            case (let s?, let a?):
+                if aWasUnconvertible {
+                    let sWallUnion = s.intervals.isEmpty ? 0 : unionDayIntervals(s.intervals).totalSeconds
+                    let sUTCUnion = s.utcIntervals.isEmpty ? 0 : unionUTCEpochIntervals(s.utcIntervals).totalSeconds
+                    let sExactUnion = max(sWallUnion, sUTCUnion)
+                    let sHasCompleteIntervals = (!s.intervals.isEmpty || !s.utcIntervals.isEmpty) && sExactUnion >= s.totalSeconds
+                    if dayStatus == .complete && sHasCompleteIntervals && s.totalSeconds >= a.totalSeconds {
+                        // Complete measured scan covering >= unconvertible legacy duration cleanly upgrades!
+                        out[key] = s
+                    } else {
+                        // M2 + R6 M3: Partial scan OR smaller scan against unknown-TZ / shortfall / DST-ambiguous archive:
+                        // NEVER shrink 3600s -> 600s AND NEVER sum potential duplicates, while preserving traceable intervals!
+                        let boundedSecs = min(86_400, max(a.totalSeconds, s.totalSeconds))
+                        let combinedIvs = unionDayIntervals(s.intervals + a.intervals).intervals
+                        out[key] = DayTimeUsage(intervals: combinedIvs, totalSeconds: boundedSecs)
+                        est.insert(key)
+                    }
+                } else {
+                    // Both `s` and `a` are in the unified `currentTimeZoneId` frame -> exact monotonic union!
+                    if let merged = selectAuthoritativeLocalDayTime(scanned: s, archived: a) {
+                        out[key] = merged
+                        let wallUnionSecs = merged.intervals.isEmpty ? 0 : unionDayIntervals(merged.intervals).totalSeconds
+                        let utcUnionSecs = merged.utcIntervals.isEmpty ? 0 : unionUTCEpochIntervals(merged.utcIntervals).totalSeconds
+                        let exactUnionSecs = max(wallUnionSecs, utcUnionSecs)
+                        // S2: Keep `estimated` unless measured `s` (complete!) covers 100% of retained estimated `a`!
+                        let stillEstimated = (merged.intervals.isEmpty && merged.utcIntervals.isEmpty)
+                            || exactUnionSecs < merged.totalSeconds
+                            || (aWasEst && !measuredScanCoversArchivedDay(scanned: s, archived: a, scanStatus: dayStatus))
+                        if stillEstimated {
+                            est.insert(key)
+                        }
+                    }
+                }
+            }
+        }
+        return (out, est)
+    }
+
+    /// Merges one source's local scan map and local archive map using `selectAuthoritativeLocalDayTime`.
+    public static func selectAuthoritativeLocalTimeDays(
+        scanned: [String: DayTimeUsage]?,
+        archived: [String: DayTimeUsage]?,
+        dayFilter: ((String) -> Bool)? = nil
+    ) -> [String: DayTimeUsage] {
+        var keys = Set<String>()
+        if let scanned {
+            for (k, d) in scanned where AppDate.isValidDayKey(k) && (dayFilter?(k) ?? true) && (d.totalSeconds > 0 || !d.intervals.isEmpty) {
+                keys.insert(k)
+            }
+        }
+        if let archived {
+            for (k, d) in archived where AppDate.isValidDayKey(k) && (dayFilter?(k) ?? true) && (d.totalSeconds > 0 || !d.intervals.isEmpty) {
+                keys.insert(k)
+            }
+        }
+        guard !keys.isEmpty else { return [:] }
+        var out: [String: DayTimeUsage] = [:]
+        out.reserveCapacity(keys.count)
+        for key in keys {
+            if let chosen = selectAuthoritativeLocalDayTime(scanned: scanned?[key], archived: archived?[key]) {
+                out[key] = chosen
+            }
+        }
+        return out
+    }
+
+    /// Flat interval-union combiner across sources and remote devices that tracks exact per-day overlap merging
+    /// (`overlappedDayKeys`) AND per-day legacy/partial estimation (`estimatedDayKeys`, including single-record days
+    /// where `intervals.isEmpty && totalSeconds > 0` or `unionSeconds < retainedSeconds`).
+    public static func combineAttributedTimeDays(
+        _ contributions: [[String: DayTimeUsage]],
+        dayFilter: ((String) -> Bool)? = nil
+    ) -> AttributedTimeDaysResult {
+        guard !contributions.isEmpty else {
+            return AttributedTimeDaysResult(days: [:], overlappedDayKeys: [], estimatedDayKeys: [])
+        }
+        var allKeys = Set<String>()
+        for map in contributions {
+            for (k, d) in map
+            where AppDate.isValidDayKey(k) && (dayFilter?(k) ?? true) && (d.totalSeconds > 0 || !d.intervals.isEmpty) {
+                allKeys.insert(k)
+            }
+        }
+        guard !allKeys.isEmpty else {
+            return AttributedTimeDaysResult(days: [:], overlappedDayKeys: [], estimatedDayKeys: [])
+        }
+
+        var out: [String: DayTimeUsage] = [:]
+        out.reserveCapacity(allKeys.count)
+        var overlappedDayKeys = Set<String>()
+        var estimatedDayKeys = Set<String>()
+
+        for key in allKeys {
+            var group: [DayTimeUsage] = []
+            for map in contributions {
+                if let d = map[key], d.totalSeconds > 0 || !d.intervals.isEmpty || !d.utcIntervals.isEmpty {
+                    group.append(d)
+                }
+            }
+            guard !group.isEmpty else { continue }
+            if group.count == 1 {
+                let d = group[0]
+                let retained = min(86_400, max(0, d.totalSeconds))
+                let utcUnion = d.utcIntervals.isEmpty ? (intervals: [UTCEpochInterval](), totalSeconds: 0) : unionUTCEpochIntervals(d.utcIntervals)
+                if d.intervals.isEmpty && utcUnion.intervals.isEmpty {
+                    if retained > 0 { estimatedDayKeys.insert(key) }
+                    out[key] = DayTimeUsage(intervals: [], totalSeconds: retained)
+                } else {
+                    let wallUnion = unionDayIntervals(d.intervals)
+                    let exactUnionSecs = max(wallUnion.totalSeconds, utcUnion.totalSeconds)
+                    let total = min(86_400, max(retained, exactUnionSecs))
+                    if total > exactUnionSecs {
+                        estimatedDayKeys.insert(key)
+                    }
+                    out[key] = DayTimeUsage(intervals: wallUnion.intervals, totalSeconds: total, utcIntervals: utcUnion.intervals)
+                }
+                continue
+            }
+
+            var allIvs: [ActiveInterval] = []
+            var allUTCIvs: [UTCEpochInterval] = []
+            var ivLessSecs = 0
+            var maxSingle = 0
+            var sumIndividualWallSecs = 0
+            var sumIndividualUTCSecs = 0
+            var allIntervalItemsHaveUTC = true
+            var sawAnyIntervalItem = false
+            var dayIncomplete = false
+
+            for d in group {
+                let s = min(86_400, max(0, d.totalSeconds))
+                if s > maxSingle { maxSingle = s }
+                let hasWall = !d.intervals.isEmpty
+                let hasUTC = !d.utcIntervals.isEmpty
+                if hasWall || hasUTC {
+                    sawAnyIntervalItem = true
+                    let singleWall = hasWall ? unionDayIntervals(d.intervals) : DayTimeUsage(intervals: [], totalSeconds: 0)
+                    let singleUTC: (intervals: [UTCEpochInterval], totalSeconds: Int) = hasUTC ? unionUTCEpochIntervals(d.utcIntervals) : ([], 0)
+                    if hasWall {
+                        allIvs.append(contentsOf: singleWall.intervals)
+                        sumIndividualWallSecs &+= singleWall.totalSeconds
+                    }
+                    if hasUTC && singleUTC.totalSeconds >= singleWall.totalSeconds {
+                        allUTCIvs.append(contentsOf: singleUTC.intervals)
+                        sumIndividualUTCSecs &+= singleUTC.totalSeconds
+                    } else {
+                        allIntervalItemsHaveUTC = false
+                    }
+                    let itemExact = max(singleWall.totalSeconds, singleUTC.totalSeconds)
+                    if s > itemExact {
+                        dayIncomplete = true
+                    }
+                } else if s > 0 {
+                    ivLessSecs &+= s
+                    dayIncomplete = true
+                }
+            }
+
+            if sawAnyIntervalItem && allIntervalItemsHaveUTC && !allUTCIvs.isEmpty {
+                // P0-01: Exact absolute UTC epoch union across all devices/sources (preserves disjoint DST fall-back repeated hours)!
+                let utcUnion = unionUTCEpochIntervals(allUTCIvs)
+                let wallUnion = unionDayIntervals(allIvs)
+                if sumIndividualUTCSecs > utcUnion.totalSeconds {
+                    overlappedDayKeys.insert(key)
+                }
+                let total = min(86_400, max(utcUnion.totalSeconds &+ ivLessSecs, maxSingle))
+                if dayIncomplete || total > utcUnion.totalSeconds {
+                    estimatedDayKeys.insert(key)
+                }
+                out[key] = DayTimeUsage(intervals: wallUnion.intervals, totalSeconds: total, utcIntervals: utcUnion.intervals)
+            } else if !allIvs.isEmpty {
+                let union = unionDayIntervals(allIvs)
+                if sumIndividualWallSecs > union.totalSeconds {
+                    overlappedDayKeys.insert(key)
+                }
+                let total = min(86_400, max(union.totalSeconds &+ ivLessSecs, maxSingle))
+                if dayIncomplete || total > union.totalSeconds {
+                    estimatedDayKeys.insert(key)
+                }
+                out[key] = DayTimeUsage(intervals: union.intervals, totalSeconds: total)
+            } else {
+                let total = min(86_400, max(ivLessSecs, maxSingle))
+                if total > 0 || dayIncomplete {
+                    estimatedDayKeys.insert(key)
+                }
+                out[key] = DayTimeUsage(intervals: [], totalSeconds: total)
+            }
+        }
+
+        return AttributedTimeDaysResult(
+            days: out,
+            overlappedDayKeys: overlappedDayKeys,
+            estimatedDayKeys: estimatedDayKeys
+        )
+    }
+
+    public static func combineAttributedTimeData(
+        _ items: [TimeData],
+        gapMinutes: Int = 10
+    ) -> (time: TimeData?, hasMergedOverlaps: Bool, hasEstimatedDuration: Bool) {
+        guard !items.isEmpty else { return (nil, false, false) }
+        let res = combineAttributedTimeDays(items.map(\.days))
+        return (TimeData(gapMinutes: gapMinutes, days: res.days), res.hasMergedOverlaps, res.hasEstimatedDuration)
+    }
+
     // MARK: - Sanitized Snippet Helpers
 
     private static func isCodexBoilerplateText(_ text: String) -> Bool {
@@ -1499,6 +2966,9 @@ public enum ExternalParsersLogic {
 
     private struct CodexPayloadParsed {
         var sessionId: String?
+        var rootSessionId: String?
+        var parentSessionId: String?
+        var isSubagent = false
         var cwd: String?
         var model: String?
         var turnHash: UInt64 = 0
@@ -1600,6 +3070,10 @@ public enum ExternalParsersLogic {
             let fk: UInt8
             if !k.escaped {
                 switch k.end &- k.start {
+                case 6 where ExtJSONScanner.eqASCII(buf, k.start, k.end, "source"): fk = 16
+                case 15 where ExtJSONScanner.eqASCII(buf, k.start, k.end, "root_session_id"): fk = 17
+                case 17 where ExtJSONScanner.eqASCII(buf, k.start, k.end, "parent_session_id"): fk = 18
+                case 16 where ExtJSONScanner.eqASCII(buf, k.start, k.end, "parent_thread_id"): fk = 18
                 case 2 where ExtJSONScanner.eqASCII(buf, k.start, k.end, "id"): fk = 1
                 case 3 where ExtJSONScanner.eqASCII(buf, k.start, k.end, "cwd"): fk = 3
                 case 4 where ExtJSONScanner.eqASCII(buf, k.start, k.end, "type"): fk = 8
@@ -1634,6 +3108,9 @@ public enum ExternalParsersLogic {
                 case "content": fk = 13
                 case "item": fk = 14
                 case "role": fk = 15
+                case "source": fk = 16
+                case "root_session_id": fk = 17
+                case "parent_session_id", "parent_thread_id": fk = 18
                 default: fk = 0
                 }
             } else {
@@ -1673,6 +3150,22 @@ public enum ExternalParsersLogic {
             }
 
             switch fk {
+            case 16:
+                let start = i
+                guard ExtJSONScanner.skipValue(buf, &i, end, depth: 2) else { return nil }
+                if buf[start] == 0x7B, let source = CoreKit.jsonDict(Data(buf[start..<i])),
+                   let agent = source["subagent"], !(agent is NSNull), (agent as? Bool) != false {
+                    p.isSubagent = true
+                    let details = agent as? [String: Any]
+                    let spawn = details?["thread_spawn"] as? [String: Any] ?? details
+                    p.parentSessionId = p.parentSessionId ?? CoreKit.nonEmptyStr(spawn, "parent_thread_id", "parent_session_id")
+                    p.rootSessionId = p.rootSessionId ?? CoreKit.nonEmptyStr(spawn, "root_thread_id", "root_session_id")
+                }
+            case 17, 18:
+                let r = readOptStr(); guard r.ok else { return nil }
+                if let id = CoreKit.nonEmpty(r.val) {
+                    if fk == 17 { p.rootSessionId = id } else { p.parentSessionId = id }
+                }
             case 1:
                 let r = readOptStr(); guard r.ok else { return nil }
                 if let s = r.val, !s.isEmpty { rawId = s }
@@ -1821,7 +3314,9 @@ public enum ExternalParsersLogic {
             return nil
         }
 
-        p.sessionId = rawId ?? rawSessionId
+        // session_id can be the root of a spawned rollout. Only id identifies the file.
+        p.sessionId = CoreKit.nonEmpty(rawId)
+        p.rootSessionId = p.rootSessionId ?? CoreKit.nonEmpty(rawSessionId)
         if p.userSnippet == nil, roleStr == "user", let cs = contentSnippet {
             p.userSnippet = cs
         }
@@ -2075,7 +3570,8 @@ public enum ExternalParsersLogic {
         var modelEvents: [(epoch: Int, bucket: ExternalModelBucket)] = []
         var currentBucket: ExternalModelBucket? = nil
         var codexEvents: [CodexRawLedgerEvent] = []
-        var stepCount = 0
+        var rootId: String?, parentId: String?, fallbackId: String?
+        var isSubagent = false
 
         @inline(__always) func recordEpoch(_ ep: Int) {
             if ep != lastTimeEpoch {
@@ -2106,81 +3602,34 @@ public enum ExternalParsersLogic {
             if e > s && buf[e &- 1] == 0x0D { e &-= 1 }
             guard e > s else { continue }
 
-            // Fast O(1) header path for standard Codex JSONL lines
-            if let fast = matchCodexFastHead(buf, start: s, end: e, wantUserSnippet: firstMsg.isEmpty) {
+            // Both header paths feed the same metadata lock and usage decoder.
+            let parsed: CodexFullLineParsed
+            if let fast = matchCodexFastHead(buf, start: s, end: e, wantUserSnippet: firstMsg.isEmpty),
+               fast.typeKind == 99 || fast.payloadStart >= 0 {
                 recordEpoch(fast.ts.epochSec)
                 if fast.typeKind == 99 { continue }
-
-                var payloadOpt: CodexPayloadParsed? = nil
-                if fast.payloadStart >= 0 {
-                    var pi = fast.payloadStart
-                    payloadOpt = parseCodexPayload(buf, &pi, e, wantUserSnippet: firstMsg.isEmpty)
-                } else if let full = scanCodexFullLine(buf, start: s, end: e, wantUserSnippet: firstMsg.isEmpty) {
-                    payloadOpt = full.payload
-                }
-                guard let pl = payloadOpt else { continue }
-
-                switch fast.typeKind {
-                case 1: // session_meta
-                    if let sid = pl.sessionId, !sid.isEmpty { sessionId = sid }
-                    if let c = pl.cwd, !c.isEmpty { cwd = c }
-                case 2: // turn_context
-                    if let m = pl.model, !m.isEmpty, !m.hasPrefix("<") {
-                        let b = ExternalModelBucket.classify(m, source: .codex)
-                        currentBucket = b
-                        modelEvents.append((fast.ts.epochSec, b))
-                    }
-                    let cwdOv = (pl.cwd == cwd) ? nil : pl.cwd
-                    codexEvents.append(CodexRawLedgerEvent(
-                        epochSec: fast.ts.epochSec, microsec: fast.ts.microsec, kind: .turnContext,
-                        model: pl.model, cwd: cwdOv, turnHash: pl.turnHash
-                    ))
-                case 3: // token_usage_record
-                    if let cb = currentBucket { modelEvents.append((fast.ts.epochSec, cb)) }
-                    stepCount &+= 1
-                    codexEvents.append(CodexRawLedgerEvent(
-                        epochSec: fast.ts.epochSec, microsec: fast.ts.microsec, kind: .tokenUsageRecord,
-                        turnHash: pl.turnHash, respHashLo: pl.respHashLo, respHashHi: pl.respHashHi, threadHash: pl.threadHash,
-                        usage: pl.usage, totalUsage: pl.totalUsage
-                    ))
-                case 4: // event_msg
-                    if pl.payloadType == "token_count" {
-                        guard pl.hasInfoDict else { continue }
-                        if let cb = currentBucket { modelEvents.append((fast.ts.epochSec, cb)) }
-                        stepCount &+= 1
-                        codexEvents.append(CodexRawLedgerEvent(
-                            epochSec: fast.ts.epochSec, microsec: fast.ts.microsec, kind: .legacyTokenCount,
-                            usage: pl.usage, totalUsage: pl.totalUsage,
-                            hadInvalidUsage: pl.hadRawUsage && pl.usage == nil,
-                            hadInvalidTotal: pl.hadRawTotal && pl.totalUsage == nil
-                        ))
-                    } else if firstMsg.isEmpty, let snip = pl.userSnippet {
-                        let cleaned = cleanTitleSnippet(snip, homeDir: homeDir, maxLen: 80)
-                        if !cleaned.isEmpty { firstMsg = cleaned }
-                    }
-                case 5: // response_item (only reaches here when firstMsg is empty & role=="user")
-                    if firstMsg.isEmpty, let snip = pl.userSnippet {
-                        let cleaned = cleanTitleSnippet(snip, homeDir: homeDir, maxLen: 80)
-                        if !cleaned.isEmpty { firstMsg = cleaned }
-                    }
-                default:
-                    break
-                }
-                continue
-            }
-
-            // General fallback for non-standard whitespace/key ordering (e.g., hand-crafted JSONL)
-            while s < e && ExtJSONScanner.isJSONWS(buf[s]) { s &+= 1 }
-            while e > s && ExtJSONScanner.isJSONWS(buf[e &- 1]) { e &-= 1 }
-            guard e > s, buf[s] == 0x7B, buf[e &- 1] == 0x7D,
-                  let parsed = scanCodexFullLine(buf, start: s, end: e, wantUserSnippet: firstMsg.isEmpty) else { continue }
-            if let ts = parsed.ts {
-                recordEpoch(ts.epochSec)
+                var pi = fast.payloadStart
+                parsed = CodexFullLineParsed(ts: fast.ts, typeKind: fast.typeKind,
+                    payload: parseCodexPayload(buf, &pi, e, wantUserSnippet: firstMsg.isEmpty))
+            } else {
+                while s < e && ExtJSONScanner.isJSONWS(buf[s]) { s &+= 1 }
+                while e > s && ExtJSONScanner.isJSONWS(buf[e &- 1]) { e &-= 1 }
+                guard e > s, buf[s] == 0x7B, buf[e &- 1] == 0x7D,
+                      let full = scanCodexFullLine(buf, start: s, end: e, wantUserSnippet: firstMsg.isEmpty) else { continue }
+                parsed = full
+                if let ts = parsed.ts { recordEpoch(ts.epochSec) }
             }
             guard let pl = parsed.payload else { continue }
             if parsed.typeKind == 1 {
-                if let sid = pl.sessionId, !sid.isEmpty { sessionId = sid }
-                if let c = pl.cwd, !c.isEmpty { cwd = c }
+                guard sessionId.isEmpty else { continue }
+                fallbackId = fallbackId ?? pl.rootSessionId
+                guard let sid = pl.sessionId, AGYLocator.isSafeConversationId(sid) else { continue }
+                sessionId = sid
+                parentId = pl.parentSessionId.flatMap { $0 == sid ? nil : $0 }
+                rootId = pl.rootSessionId.flatMap { $0 == sid ? nil : $0 } ?? parentId ?? sid
+                if parentId == nil, rootId != sid { parentId = rootId }
+                isSubagent = pl.isSubagent || parentId != nil
+                cwd = pl.cwd ?? "unknown"
                 continue
             }
             if firstMsg.isEmpty, (parsed.typeKind == 4 || parsed.typeKind == 5), let snip = pl.userSnippet {
@@ -2201,19 +3650,18 @@ public enum ExternalParsersLogic {
                     model: pl.model, cwd: cwdOv, turnHash: pl.turnHash
                 ))
             case 3:
-                if let cb = currentBucket { modelEvents.append((ts.epochSec, cb)) }
-                stepCount &+= 1
+                let bucket = pl.model.map { ExternalModelBucket.classify($0, source: .codex) } ?? currentBucket
+                if let bucket { modelEvents.append((ts.epochSec, bucket)) }
                 codexEvents.append(CodexRawLedgerEvent(
-                    epochSec: ts.epochSec, microsec: ts.microsec, kind: .tokenUsageRecord,
+                    epochSec: ts.epochSec, microsec: ts.microsec, kind: .tokenUsageRecord, model: pl.model,
                     turnHash: pl.turnHash, respHashLo: pl.respHashLo, respHashHi: pl.respHashHi, threadHash: pl.threadHash,
                     usage: pl.usage, totalUsage: pl.totalUsage
                 ))
             case 4:
                 if pl.payloadType == "token_count", pl.hasInfoDict {
                     if let cb = currentBucket { modelEvents.append((ts.epochSec, cb)) }
-                    stepCount &+= 1
                     codexEvents.append(CodexRawLedgerEvent(
-                        epochSec: ts.epochSec, microsec: ts.microsec, kind: .legacyTokenCount,
+                        epochSec: ts.epochSec, microsec: ts.microsec, kind: .legacyTokenCount, model: pl.model,
                         usage: pl.usage, totalUsage: pl.totalUsage,
                         hadInvalidUsage: pl.hadRawUsage && pl.usage == nil,
                         hadInvalidTotal: pl.hadRawTotal && pl.totalUsage == nil
@@ -2224,7 +3672,7 @@ public enum ExternalParsersLogic {
             }
         }
 
-        if sessionId.isEmpty { sessionId = "missing-meta:\(fileStem)" }
+        if sessionId.isEmpty { sessionId = fallbackId ?? "missing-meta:\(fileStem)" }
         let timeIvs = buildFileTimeTriples(epochs: &timeEpochs, modelEvents: &modelEvents, gapMinutes: gapMinutes)
         return ExternalParsedFileEntry(
             source: .codex,
@@ -2237,8 +3685,9 @@ public enum ExternalParsersLogic {
             firstMsg: firstMsg,
             firstTsEpoch: firstTsEpoch,
             lastTsEpoch: lastTsEpoch,
-            isSubagent: false,
-            stepCount: stepCount,
+            rootSessionId: rootId ?? sessionId, parentSessionId: parentId,
+            isSubagent: isSubagent,
+            stepCount: codexResponseCount(codexEvents),
             time: timeIvs,
             codexEvents: codexEvents
         )
@@ -2266,225 +3715,168 @@ public enum ExternalParsersLogic {
         }
     }
 
-    // MARK: - Codex Cross-File Deduplication Ledger (Exact Parity with local-cc-cost/scripts/analyze_usage.py)
+    // MARK: - Shared response reconciliation for cache, ledger and replay
+
+    private static func codexResponseCount(_ events: [CodexRawLedgerEvent]) -> Int {
+        var count = 0
+        reconcileThread(events) { _, _, _, _ in count += 1 }
+        return count
+    }
+
+    /// Only subtract records not already represented in a cumulative checkpoint.
+    /// An initial last_token_usage excludes inherited history, including after a reset.
+    private static func reconcileThread(
+        _ events: [CodexRawLedgerEvent],
+        emit: (CodexRawLedgerEvent, CodexUsageCounts, String, String?) -> Void
+    ) {
+        var seenRows = Set<CodexRawLedgerEvent>()
+        var seen = Set<CodexResponseKey>()
+        var checkpoints = Set<CodexUsageCounts>()
+        var previous: CodexUsageCounts?
+        var pending = CodexUsageCounts.zero
+        var lastRecord: CodexUsageCounts?
+        var turnModels: [UInt64: String] = [:]
+        var model = "unknown"
+        var cwd: String?
+        let ordered = events.sorted {
+            if $0.epochSec != $1.epochSec { return $0.epochSec < $1.epochSec }
+            if $0.microsec != $1.microsec { return $0.microsec < $1.microsec }
+            return $0.kind.rawValue < $1.kind.rawValue
+        }
+        // A checkpoint may precede the corresponding record in another copy.
+        let recordTotals = Set(ordered.compactMap { CodexResponseKey($0) == nil ? nil : $0.totalUsage })
+        for ev in ordered where seenRows.insert(ev).inserted {
+            if ev.kind == .turnContext {
+                model = CoreKit.nonEmpty(ev.model) ?? "unknown"
+                if let c = CoreKit.nonEmpty(ev.cwd) { cwd = c }
+                if ev.turnHash != 0 { turnModels[ev.turnHash] = model }
+                lastRecord = nil
+                continue
+            }
+            let resolvedModel = CoreKit.nonEmpty(ev.model) ?? turnModels[ev.turnHash] ?? model
+            if ev.kind == .tokenUsageRecord {
+                guard let key = CodexResponseKey(ev), seen.insert(key).inserted, let u = ev.usage else { continue }
+                emit(ev, u, resolvedModel, cwd)
+                lastRecord = u
+                if let total = ev.totalUsage {
+                    previous = total
+                    checkpoints.insert(total)
+                    pending = .zero
+                } else {
+                    pending = pending.adding(u)
+                }
+                continue
+            }
+            guard !ev.hadInvalidUsage, !ev.hadInvalidTotal else { continue }
+            let delta: CodexUsageCounts
+            if let total = ev.totalUsage {
+                guard checkpoints.insert(total).inserted else {
+                    if total == previous { lastRecord = nil }
+                    continue
+                }
+                let base = (previous ?? .zero).adding(pending)
+                if let last = ev.usage, previous == nil || !total.covers(base) {
+                    // Identical consecutive responses can be distinguished when
+                    // the total proves that a second full delta was added.
+                    let advanced = !base.isAllZero && total == base.adding(last)
+                    delta = lastRecord == last && !advanced ? .zero : last
+                } else if total.covers(base) {
+                    delta = total.subtracting(base)
+                } else {
+                    delta = total
+                }
+                previous = total
+                pending = .zero
+                lastRecord = nil
+                if recordTotals.contains(total) { continue }
+            } else if let last = ev.usage {
+                defer { lastRecord = nil }
+                guard last != lastRecord else { continue }
+                delta = last
+                pending = pending.adding(last)
+            } else { continue }
+            guard !delta.isAllZero, delta.cachedInputTokens <= delta.inputTokens,
+                  delta.reasoningOutputTokens <= delta.outputTokens else { continue }
+            emit(ev, delta, resolvedModel, cwd)
+        }
+    }
+
+    private static func streamCodexLedger(
+        entries: [ExternalParsedFileEntry], timeZone: TimeZone,
+        hasForeign: (Int) -> Bool,
+        append: (Int, inout [CodexRawLedgerEvent]) -> Void,
+        emit: (CodexResolvedEvent) -> Void
+    ) {
+        let indices = entries.indices.filter { entries[$0].source == .codex }.sorted { entries[$0].path < entries[$1].path }
+        let groups = Dictionary(grouping: indices) { entries[$0].sessionId }
+        let tz = ExternalDayBracketCache(timeZone: timeZone)
+        var ids = Set<CodexResponseKey>()
+        // Prefer the original even if a lexically earlier fork contains its own new responses.
+        // Only prefetch IDs for copied records, never retain the whole mapped ledger.
+        var owners: [CodexResponseKey: UInt64] = [:]
+        var buffer: [CodexRawLedgerEvent] = []
+        for i in indices where hasForeign(i) {
+            buffer.removeAll(keepingCapacity: true)
+            append(i, &buffer)
+            let own = nonZeroHash64(entries[i].sessionId)
+            for ev in buffer where ev.threadHash != 0 && ev.threadHash != own {
+                if let key = CodexResponseKey(ev) { owners[key] = ev.threadHash }
+            }
+        }
+        if !owners.isEmpty {
+            let referenced = Set(owners.values)
+            var confirmed: [CodexResponseKey: UInt64] = [:]
+            for i in indices where referenced.contains(nonZeroHash64(entries[i].sessionId)) {
+                buffer.removeAll(keepingCapacity: true)
+                append(i, &buffer)
+                let own = nonZeroHash64(entries[i].sessionId)
+                for ev in buffer where ev.threadHash == own {
+                    if let key = CodexResponseKey(ev), owners[key] == own { confirmed[key] = own }
+                }
+            }
+            owners = confirmed
+        }
+        for (sid, slots) in groups.sorted(by: { entries[$0.value[0]].path < entries[$1.value[0]].path }) {
+            buffer.removeAll(keepingCapacity: true)
+            for i in slots { append(i, &buffer) }
+            let cwd = slots.lazy.map { entries[$0].cwd }.first { $0 != "unknown" } ?? "unknown"
+            let own = nonZeroHash64(sid)
+            var prior: [UInt64: (input: Int, read: Int)] = [:]
+            reconcileThread(buffer) { ev, delta, model, override in
+                if let key = CodexResponseKey(ev) {
+                    guard owners[key] == nil || owners[key] == own, ids.insert(key).inserted else { return }
+                }
+                let thread = ev.threadHash == 0 ? own : ev.threadHash
+                let input = delta.inputTokens - delta.cachedInputTokens
+                let read = delta.cachedInputTokens
+                let cliff = prior[thread].map {
+                    NativeScannerLogic.cacheCliffExcessTokens(prevInput: $0.input, prevCacheRead: $0.read,
+                                                              currInput: input, currCacheRead: read)
+                } ?? (false, 0)
+                prior[thread] = (input, read)
+                var result = CodexResolvedEvent(
+                    sessionId: sid, cwd: override ?? cwd, model: model, epochSec: ev.epochSec,
+                    dayKey: tz.bracket(forEpoch: ev.epochSec).dayKey,
+                    uncachedInputTokens: input, cacheReadTokens: read, cacheWriteTokens: delta.cacheWriteInputTokens,
+                    outputTokens: delta.outputTokens, reasoningOutputTokens: delta.reasoningOutputTokens,
+                    cliffExcessTokens: cliff.1, isCacheCliff: cliff.0
+                )
+                result.microsec = ev.microsec
+                result.responseKey = CodexResponseKey(ev)
+                emit(result)
+            }
+        }
+    }
 
     public static func resolveCodexLedger(
         entries: [ExternalParsedFileEntry],
         timeZone: TimeZone = .current
     ) -> [CodexResolvedEvent] {
-        guard !entries.isEmpty else { return [] }
-
-        // Group by sessionId preserving deterministic file path order
-        let sortedEntries = entries.sorted { $0.path < $1.path }
-        var sessionOrder: [String] = []
-        var sessions: [String: (cwd: String, events: [CodexRawLedgerEvent])] = [:]
-        sessions.reserveCapacity(sortedEntries.count)
-        for e in sortedEntries where e.source == .codex {
-            if var cur = sessions[e.sessionId] {
-                if cur.cwd == "unknown" && e.cwd != "unknown" { cur.cwd = e.cwd }
-                cur.events.append(contentsOf: e.codexEvents)
-                sessions[e.sessionId] = cur
-            } else {
-                sessionOrder.append(e.sessionId)
-                sessions[e.sessionId] = (cwd: e.cwd, events: e.codexEvents)
-            }
-        }
-
-        // Prefer original threads (`thread_id == session_id`) when a fork includes copied response records.
-        let orderedSessions: [(sid: String, order: Int, isOrig: Bool)] = sessionOrder.enumerated().map { idx, sid in
-            let evs = sessions[sid]!.events
-            let sidHash = nonZeroHash64(sid)
-            let isOrig = sidHash != 0 && evs.contains { $0.kind == .tokenUsageRecord && $0.threadHash == sidHash }
-            return (sid, idx, isOrig)
-        }.sorted { a, b in
-            if a.isOrig != b.isOrig { return a.isOrig && !b.isOrig }
-            return a.order < b.order
-        }
-
-        let tzCache = ExternalDayBracketCache(timeZone: timeZone)
-        var ldS = -1, ldE = -1, ldKey = ""
-        @inline(__always) func dayKeyFor(_ ep: Int) -> String {
-            if !(ldS <= ep && ep < ldE) {
-                let br = tzCache.bracket(forEpoch: ep)
-                ldS = br.startUTC
-                ldE = br.endUTC
-                ldKey = br.dayKey
-            }
-            return ldKey
-        }
-
-        struct RespHash128: Hashable {
-            let lo: UInt64
-            let hi: UInt64
-        }
-
-        var globalResponseIds = Set<RespHash128>()
         var ledger: [CodexResolvedEvent] = []
-        ledger.reserveCapacity(min(1024, entries.count &* 8))
-
-        for item in orderedSessions {
-            let sid = item.sid
-            let sess = sessions[sid]!
-            guard !sess.events.isEmpty else { continue }
-
-            var recordTurns = Set<UInt64>()
-            for ev in sess.events where ev.kind == .tokenUsageRecord {
-                if (ev.respHashLo != 0 || ev.respHashHi != 0), ev.usage != nil {
-                    recordTurns.insert(ev.turnHash)
-                }
-            }
-
-            let sortedEvents = sess.events.sorted { a, b in
-                if a.epochSec != b.epochSec { return a.epochSec < b.epochSec }
-                if a.microsec != b.microsec { return a.microsec < b.microsec }
-                return a.kind.rawValue < b.kind.rawValue
-            }
-
-            var model = "unknown"
-            var cwd = sess.cwd
-            var previous: CodexUsageCounts? = nil
-            var currentTurn: UInt64 = 0
-            var seenRows = Set<CodexRawLedgerEvent>()
-            seenRows.reserveCapacity(sortedEvents.count)
-            var turnModels: [UInt64: String] = [:]
-            var legacyCheckpoints = Set<CodexUsageCounts>()
-
-            // Sequential cache-cliff tracker per session
-            var prevUncached = 0
-            var prevCacheRead = 0
-            var hasPrevTurn = false
-
-            for ev in sortedEvents {
-                guard seenRows.insert(ev).inserted else { continue }
-
-                switch ev.kind {
-                case .turnContext:
-                    model = (ev.model?.isEmpty == false) ? ev.model! : "unknown"
-                    if let c = ev.cwd, !c.isEmpty { cwd = c }
-                    currentTurn = ev.turnHash
-                    if currentTurn != 0 {
-                        turnModels[currentTurn] = model
-                    }
-                    continue
-
-                case .tokenUsageRecord:
-                    guard (ev.respHashLo != 0 || ev.respHashHi != 0), let last = ev.usage else { continue }
-                    guard globalResponseIds.insert(RespHash128(lo: ev.respHashLo, hi: ev.respHashHi)).inserted else { continue }
-                    let delta = last
-                    guard !delta.isAllZero else { continue }
-                    guard delta.cachedInputTokens <= delta.inputTokens,
-                          delta.reasoningOutputTokens <= delta.outputTokens else { continue }
-
-                    let evModel = (ev.turnHash != 0 ? turnModels[ev.turnHash] : nil) ?? model
-                    let uncached = max(0, delta.inputTokens &- delta.cachedInputTokens)
-                    let cr = delta.cachedInputTokens
-                    let cw = delta.cacheWriteInputTokens
-                    let out = delta.outputTokens
-                    let (isCliff, excess): (Bool, Int) = hasPrevTurn
-                        ? NativeScannerLogic.cacheCliffExcessTokens(prevInput: prevUncached, prevCacheRead: prevCacheRead, currInput: uncached, currCacheRead: cr)
-                        : (false, 0)
-                    prevUncached = uncached
-                    prevCacheRead = cr
-                    hasPrevTurn = true
-
-                    ledger.append(CodexResolvedEvent(
-                        sessionId: sid,
-                        cwd: cwd,
-                        model: evModel,
-                        epochSec: ev.epochSec,
-                        dayKey: dayKeyFor(ev.epochSec),
-                        uncachedInputTokens: uncached,
-                        cacheReadTokens: cr,
-                        cacheWriteTokens: cw,
-                        outputTokens: out,
-                        reasoningOutputTokens: delta.reasoningOutputTokens,
-                        cliffExcessTokens: excess,
-                        isCacheCliff: isCliff
-                    ))
-
-                case .legacyTokenCount:
-                    if ev.hadInvalidTotal || ev.hadInvalidUsage { continue }
-                    let total = ev.totalUsage
-                    let last = ev.usage
-                    if total == nil && last == nil { continue }
-
-                    if let t = total {
-                        guard legacyCheckpoints.insert(t).inserted else { continue }
-                    }
-
-                    let delta: CodexUsageCounts
-                    if let t = total {
-                        if let prev = previous {
-                            if t.inputTokens < prev.inputTokens || t.outputTokens < prev.outputTokens || t.totalTokens < prev.totalTokens {
-                                delta = last ?? t
-                            } else {
-                                delta = CodexUsageCounts(
-                                    inputTokens: max(0, t.inputTokens &- prev.inputTokens),
-                                    cachedInputTokens: max(0, t.cachedInputTokens &- prev.cachedInputTokens),
-                                    cacheWriteInputTokens: max(0, t.cacheWriteInputTokens &- prev.cacheWriteInputTokens),
-                                    outputTokens: max(0, t.outputTokens &- prev.outputTokens),
-                                    reasoningOutputTokens: max(0, t.reasoningOutputTokens &- prev.reasoningOutputTokens),
-                                    totalTokens: max(0, t.totalTokens &- prev.totalTokens)
-                                )
-                            }
-                        } else {
-                            // First cumulative total may include inherited fork history; prefer `last_token_usage`.
-                            delta = last ?? t
-                        }
-                        previous = t
-                    } else {
-                        let d = last!
-                        delta = d
-                        let base = previous ?? .zero
-                        previous = CodexUsageCounts(
-                            inputTokens: base.inputTokens &+ d.inputTokens,
-                            cachedInputTokens: base.cachedInputTokens &+ d.cachedInputTokens,
-                            cacheWriteInputTokens: base.cacheWriteInputTokens &+ d.cacheWriteInputTokens,
-                            outputTokens: base.outputTokens &+ d.outputTokens,
-                            reasoningOutputTokens: base.reasoningOutputTokens &+ d.reasoningOutputTokens,
-                            totalTokens: base.totalTokens &+ d.totalTokens
-                        )
-                    }
-
-                    // Turns with valid token_usage_records supersede legacy events while keeping baselines advancing.
-                    if !recordTurns.isEmpty && (recordTurns.contains(currentTurn) || recordTurns.contains(0) || currentTurn == 0) {
-                        continue
-                    }
-                    guard !delta.isAllZero else { continue }
-                    guard delta.cachedInputTokens <= delta.inputTokens,
-                          delta.reasoningOutputTokens <= delta.outputTokens else { continue }
-
-                    let evModel = (ev.turnHash != 0 ? turnModels[ev.turnHash] : nil) ?? model
-                    let uncached = max(0, delta.inputTokens &- delta.cachedInputTokens)
-                    let cr = delta.cachedInputTokens
-                    let cw = delta.cacheWriteInputTokens
-                    let out = delta.outputTokens
-                    let (isCliff, excess): (Bool, Int) = hasPrevTurn
-                        ? NativeScannerLogic.cacheCliffExcessTokens(prevInput: prevUncached, prevCacheRead: prevCacheRead, currInput: uncached, currCacheRead: cr)
-                        : (false, 0)
-                    prevUncached = uncached
-                    prevCacheRead = cr
-                    hasPrevTurn = true
-
-                    ledger.append(CodexResolvedEvent(
-                        sessionId: sid,
-                        cwd: cwd,
-                        model: evModel,
-                        epochSec: ev.epochSec,
-                        dayKey: dayKeyFor(ev.epochSec),
-                        uncachedInputTokens: uncached,
-                        cacheReadTokens: cr,
-                        cacheWriteTokens: cw,
-                        outputTokens: out,
-                        reasoningOutputTokens: delta.reasoningOutputTokens,
-                        cliffExcessTokens: excess,
-                        isCacheCliff: isCliff
-                    ))
-                }
-            }
-        }
-
-        return ledger.sorted { $0.epochSec < $1.epochSec }
+        streamCodexLedger(entries: entries, timeZone: timeZone, hasForeign: { entries[$0].hasForeignCodexThread }, append: { i, buffer in
+            buffer.append(contentsOf: entries[i].codexEvents)
+        }) { ledger.append($0) }
+        return ledger.sorted { ($0.epochSec, $0.microsec) < ($1.epochSec, $1.microsec) }
     }
 
     // MARK: - Claude Code JSONL High-Speed Zero-Copy Byte Parser
@@ -3122,6 +4514,7 @@ public enum ExternalParsersLogic {
         let merged = mergeTimeTriples(timeTriples, gapSeconds: gapSec)
 
         var dayPieces: [String: [(start: Int, end: Int, model: String?)]] = [:]
+        var dayUTCPieces: [String: [UTCEpochInterval]] = [:]
         var dayUTCSecs: [String: Int] = [:]
         var curS = -1, curE = -1, curKey = "", curDST = true
 
@@ -3143,6 +4536,7 @@ public enum ExternalParsersLogic {
             if !curDST && curS <= sEp && eEp <= curE {
                 if inRange(curKey) {
                     dayPieces[curKey, default: []].append((sEp &- curS, eEp &- curS, mdl))
+                    dayUTCPieces[curKey, default: []].append(UTCEpochInterval(startEpoch: sEp, endEpoch: eEp, model: mdl))
                     dayUTCSecs[curKey, default: 0] &+= (eEp &- sEp)
                 }
                 continue
@@ -3150,6 +4544,7 @@ public enum ExternalParsersLogic {
             for piece in tzCache.splitEpochInterval(startEpoch: sEp, endEpoch: eEp) {
                 if inRange(piece.dayKey) {
                     dayPieces[piece.dayKey, default: []].append((piece.wallStart, piece.wallEnd, mdl))
+                    dayUTCPieces[piece.dayKey, default: []].append(UTCEpochInterval(startEpoch: piece.utcStart, endEpoch: piece.utcEnd, model: mdl))
                     dayUTCSecs[piece.dayKey, default: 0] &+= piece.duration
                 }
             }
@@ -3174,7 +4569,8 @@ public enum ExternalParsersLogic {
                 }
             }
             let clampedSecs = min(86_400, dayUTCSecs[dk] ?? 0)
-            days[dk] = DayTimeUsage(intervals: union, totalSeconds: clampedSecs)
+            let utcMerged = unionUTCEpochIntervals(dayUTCPieces[dk] ?? []).intervals
+            days[dk] = DayTimeUsage(intervals: union, totalSeconds: clampedSecs, utcIntervals: utcMerged)
         }
         return days
     }
@@ -3207,6 +4603,11 @@ public enum ExternalParsersLogic {
             addCost(other.cost)
             costComp += other.costComp
         }
+    }
+
+    private struct WorkspaceMission: Hashable, Sendable {
+        let workspace: String
+        let missionId: String
     }
 
     private struct WsAccum {
@@ -3307,13 +4708,25 @@ public enum ExternalParsersLogic {
         var totalCliffCost = 0.0, totalCliffComp = 0.0
         var wsTotals: [String: WsAccum] = [:]
         var dayWs: [String: [String: WsAccum]] = [:]
+        var wsDistinctPaths: [String: Set<String>] = [:]
+        var wsPathsByDay: [String: [String: Set<String>]] = [:]
+        func recordWsPath(_ ws: String, rawCwd: String, dayKey: String? = nil) {
+            let trimmed = CoreKit.trim(rawCwd)
+            guard !ws.isEmpty, ws != "unknown", ws != "~", !trimmed.isEmpty, trimmed != "unknown" else { return }
+            let canonical = URL(fileURLWithPath: trimmed).standardizedFileURL.path
+            wsDistinctPaths[ws, default: []].insert(canonical)
+            if let dk = dayKey, AppDate.isValidDayKey(dk) {
+                wsPathsByDay[dk, default: [:]][ws, default: []].insert(canonical)
+            }
+        }
 
         switch source {
         case .codex:
+            let tree = CodexThreadIndex(sourceEntries)
             let ledger = resolveCodexLedger(entries: sourceEntries, timeZone: timeZone)
             // Group session presence per workspace (period-wide and per-day)
-            var sessWsTotals: [String: (ws: String, cost: Double, comp: Double, tokens: Int)] = [:]
-            var daySessWs: [String: [String: (ws: String, cost: Double, comp: Double, tokens: Int)]] = [:]
+            var sessWsTotals: [WorkspaceMission: (ws: String, cost: Double, comp: Double, tokens: Int)] = [:]
+            var daySessWs: [String: [WorkspaceMission: (ws: String, cost: Double, comp: Double, tokens: Int)]] = [:]
 
             for ev in ledger where startDayKey <= ev.dayKey && ev.dayKey < endExclusiveDayKey {
                 let bucket = ExternalModelBucket.classify(ev.model, source: .codex)
@@ -3358,18 +4771,18 @@ public enum ExternalParsersLogic {
                 }
 
                 let ws = wsNameFor(ev.cwd)
-                var sw = sessWsTotals[ev.sessionId] ?? (ws, 0.0, 0.0, 0)
-                if sw.ws == "unknown" && ws != "unknown" { sw.ws = ws }
+                if evTokens > 0 || cost > 0 { recordWsPath(ws, rawCwd: ev.cwd, dayKey: ev.dayKey) }
+                let session = WorkspaceMission(workspace: ws, missionId: tree.root(ev.sessionId))
+                var sw = sessWsTotals[session] ?? (ws, 0.0, 0.0, 0)
                 neumaierAdd(&sw.cost, &sw.comp, cost)
                 sw.tokens &+= evTokens
-                sessWsTotals[ev.sessionId] = sw
+                sessWsTotals[session] = sw
 
                 var dsMap = daySessWs[ev.dayKey] ?? [:]
-                var dsw = dsMap[ev.sessionId] ?? (ws, 0.0, 0.0, 0)
-                if dsw.ws == "unknown" && ws != "unknown" { dsw.ws = ws }
+                var dsw = dsMap[session] ?? (ws, 0.0, 0.0, 0)
                 neumaierAdd(&dsw.cost, &dsw.comp, cost)
                 dsw.tokens &+= evTokens
-                dsMap[ev.sessionId] = dsw
+                dsMap[session] = dsw
                 daySessWs[ev.dayKey] = dsMap
             }
 
@@ -3446,6 +4859,7 @@ public enum ExternalParsersLogic {
                                 daySessWs[dk] = dsMap
                             }
 
+                            if toks > 0 || cost > 0 { recordWsPath(ws, rawCwd: e.cwd, dayKey: AppDate.isValidDayKey(dk) ? dk : nil) }
                             var sw = sessWsTotals[e.sessionId] ?? (ws, 0.0, 0.0, 0)
                             neumaierAdd(&sw.cost, &sw.comp, cost)
                             sw.tokens &+= toks
@@ -3545,7 +4959,9 @@ public enum ExternalParsersLogic {
             period: period,
             allDays: allDays,
             time: TimeData(gapMinutes: gapMinutes, days: timeDays),
-            hasAnyLocalData: true
+            hasAnyLocalData: true,
+            workspaceDistinctPathsByName: wsDistinctPaths,
+            workspacePathsByDay: wsPathsByDay
         )
     }
 
@@ -3555,202 +4971,9 @@ public enum ExternalParsersLogic {
         timeZone: TimeZone = .current,
         emit: (CodexResolvedEvent) -> Void
     ) {
-        guard !slots.isEmpty else { return }
-        let sortedSlots = slots.sorted { index.headers[$0].path < index.headers[$1].path }
-        var sessionOrder: [String] = []
-        var sessions: [String: (cwd: String, slots: [Int], isOrig: Bool)] = [:]
-        sessions.reserveCapacity(sortedSlots.count)
-
-        for slot in sortedSlots {
-            let h = index.headers[slot]
-            guard h.source == .codex else { continue }
-            if var cur = sessions[h.sessionId] {
-                if cur.cwd == "unknown" && h.cwd != "unknown" { cur.cwd = h.cwd }
-                if h.hasOwnCodexThread { cur.isOrig = true }
-                cur.slots.append(slot)
-                sessions[h.sessionId] = cur
-            } else {
-                sessionOrder.append(h.sessionId)
-                sessions[h.sessionId] = (cwd: h.cwd, slots: [slot], isOrig: h.hasOwnCodexThread)
-            }
-        }
-
-        let orderedSids: [String] = sessionOrder.enumerated().map { idx, sid in
-            (sid: sid, order: idx, isOrig: sessions[sid]!.isOrig)
-        }.sorted { a, b in
-            if a.isOrig != b.isOrig { return a.isOrig && !b.isOrig }
-            return a.order < b.order
-        }.map(\.sid)
-
-        let tzCache = ExternalDayBracketCache(timeZone: timeZone)
-        var ldS = -1, ldE = -1, ldKey = ""
-        @inline(__always) func dayKeyFor(_ ep: Int) -> String {
-            if !(ldS <= ep && ep < ldE) {
-                let br = tzCache.bracket(forEpoch: ep)
-                ldS = br.startUTC
-                ldE = br.endUTC
-                ldKey = br.dayKey
-            }
-            return ldKey
-        }
-
-        struct RespHash128: Hashable {
-            let lo: UInt64
-            let hi: UInt64
-        }
-
-        var globalResponseIds = Set<RespHash128>()
-        let scratchCap = min(1024, max(32, sortedSlots.count &* 48))
-        let turnCap = min(512, max(16, sortedSlots.count &* 24))
-        var evBuf: [CodexRawLedgerEvent] = []
-        evBuf.reserveCapacity(scratchCap)
-        var seenRows = Set<CodexRawLedgerEvent>(minimumCapacity: scratchCap)
-        var recordTurns = Set<UInt64>(minimumCapacity: turnCap)
-        var turnModels: [UInt64: String] = [:]
-        turnModels.reserveCapacity(turnCap)
-        var legacyCheckpoints = Set<CodexUsageCounts>(minimumCapacity: turnCap)
-
-        for sid in orderedSids {
-            let sess = sessions[sid]!
-            evBuf.removeAll(keepingCapacity: true)
-            for slot in sess.slots {
-                _ = index.appendCodexEvents(at: slot, into: &evBuf)
-            }
-            guard !evBuf.isEmpty else { continue }
-
-            recordTurns.removeAll(keepingCapacity: true)
-            for ev in evBuf where ev.kind == .tokenUsageRecord {
-                if (ev.respHashLo != 0 || ev.respHashHi != 0), ev.usage != nil {
-                    recordTurns.insert(ev.turnHash)
-                }
-            }
-
-            evBuf.sort { a, b in
-                if a.epochSec != b.epochSec { return a.epochSec < b.epochSec }
-                if a.microsec != b.microsec { return a.microsec < b.microsec }
-                return a.kind.rawValue < b.kind.rawValue
-            }
-
-            var model = "unknown"
-            var cwd = sess.cwd
-            var previous: CodexUsageCounts? = nil
-            var currentTurn: UInt64 = 0
-            seenRows.removeAll(keepingCapacity: true)
-            turnModels.removeAll(keepingCapacity: true)
-            legacyCheckpoints.removeAll(keepingCapacity: true)
-
-            var prevUncached = 0
-            var prevCacheRead = 0
-            var hasPrevTurn = false
-
-            for ev in evBuf {
-                guard seenRows.insert(ev).inserted else { continue }
-
-                switch ev.kind {
-                case .turnContext:
-                    model = (ev.model?.isEmpty == false) ? ev.model! : "unknown"
-                    if let c = ev.cwd, !c.isEmpty { cwd = c }
-                    currentTurn = ev.turnHash
-                    if currentTurn != 0 { turnModels[currentTurn] = model }
-                    continue
-
-                case .tokenUsageRecord:
-                    guard (ev.respHashLo != 0 || ev.respHashHi != 0), let last = ev.usage else { continue }
-                    guard globalResponseIds.insert(RespHash128(lo: ev.respHashLo, hi: ev.respHashHi)).inserted else { continue }
-                    let delta = last
-                    guard !delta.isAllZero,
-                          delta.cachedInputTokens <= delta.inputTokens,
-                          delta.reasoningOutputTokens <= delta.outputTokens else { continue }
-
-                    let evModel = (ev.turnHash != 0 ? turnModels[ev.turnHash] : nil) ?? model
-                    let uncached = max(0, delta.inputTokens &- delta.cachedInputTokens)
-                    let cr = delta.cachedInputTokens
-                    let cw = delta.cacheWriteInputTokens
-                    let out = delta.outputTokens
-                    let (isCliff, excess): (Bool, Int) = hasPrevTurn
-                        ? NativeScannerLogic.cacheCliffExcessTokens(prevInput: prevUncached, prevCacheRead: prevCacheRead, currInput: uncached, currCacheRead: cr)
-                        : (false, 0)
-                    prevUncached = uncached
-                    prevCacheRead = cr
-                    hasPrevTurn = true
-
-                    emit(CodexResolvedEvent(
-                        sessionId: sid, cwd: cwd, model: evModel, epochSec: ev.epochSec, dayKey: dayKeyFor(ev.epochSec),
-                        uncachedInputTokens: uncached, cacheReadTokens: cr, cacheWriteTokens: cw,
-                        outputTokens: out, reasoningOutputTokens: delta.reasoningOutputTokens,
-                        cliffExcessTokens: excess, isCacheCliff: isCliff
-                    ))
-
-                case .legacyTokenCount:
-                    if ev.hadInvalidTotal || ev.hadInvalidUsage { continue }
-                    let total = ev.totalUsage
-                    let last = ev.usage
-                    if total == nil && last == nil { continue }
-                    if let t = total {
-                        guard legacyCheckpoints.insert(t).inserted else { continue }
-                    }
-
-                    let delta: CodexUsageCounts
-                    if let t = total {
-                        if let prev = previous {
-                            if t.inputTokens < prev.inputTokens || t.outputTokens < prev.outputTokens || t.totalTokens < prev.totalTokens {
-                                delta = last ?? t
-                            } else {
-                                delta = CodexUsageCounts(
-                                    inputTokens: max(0, t.inputTokens &- prev.inputTokens),
-                                    cachedInputTokens: max(0, t.cachedInputTokens &- prev.cachedInputTokens),
-                                    cacheWriteInputTokens: max(0, t.cacheWriteInputTokens &- prev.cacheWriteInputTokens),
-                                    outputTokens: max(0, t.outputTokens &- prev.outputTokens),
-                                    reasoningOutputTokens: max(0, t.reasoningOutputTokens &- prev.reasoningOutputTokens),
-                                    totalTokens: max(0, t.totalTokens &- prev.totalTokens)
-                                )
-                            }
-                        } else {
-                            delta = last ?? t
-                        }
-                        previous = t
-                    } else {
-                        let d = last!
-                        delta = d
-                        let base = previous ?? .zero
-                        previous = CodexUsageCounts(
-                            inputTokens: base.inputTokens &+ d.inputTokens,
-                            cachedInputTokens: base.cachedInputTokens &+ d.cachedInputTokens,
-                            cacheWriteInputTokens: base.cacheWriteInputTokens &+ d.cacheWriteInputTokens,
-                            outputTokens: base.outputTokens &+ d.outputTokens,
-                            reasoningOutputTokens: base.reasoningOutputTokens &+ d.reasoningOutputTokens,
-                            totalTokens: base.totalTokens &+ d.totalTokens
-                        )
-                    }
-
-                    if !recordTurns.isEmpty && (recordTurns.contains(currentTurn) || recordTurns.contains(0) || currentTurn == 0) {
-                        continue
-                    }
-                    guard !delta.isAllZero,
-                          delta.cachedInputTokens <= delta.inputTokens,
-                          delta.reasoningOutputTokens <= delta.outputTokens else { continue }
-
-                    let evModel = (ev.turnHash != 0 ? turnModels[ev.turnHash] : nil) ?? model
-                    let uncached = max(0, delta.inputTokens &- delta.cachedInputTokens)
-                    let cr = delta.cachedInputTokens
-                    let cw = delta.cacheWriteInputTokens
-                    let out = delta.outputTokens
-                    let (isCliff, excess): (Bool, Int) = hasPrevTurn
-                        ? NativeScannerLogic.cacheCliffExcessTokens(prevInput: prevUncached, prevCacheRead: prevCacheRead, currInput: uncached, currCacheRead: cr)
-                        : (false, 0)
-                    prevUncached = uncached
-                    prevCacheRead = cr
-                    hasPrevTurn = true
-
-                    emit(CodexResolvedEvent(
-                        sessionId: sid, cwd: cwd, model: evModel, epochSec: ev.epochSec, dayKey: dayKeyFor(ev.epochSec),
-                        uncachedInputTokens: uncached, cacheReadTokens: cr, cacheWriteTokens: cw,
-                        outputTokens: out, reasoningOutputTokens: delta.reasoningOutputTokens,
-                        cliffExcessTokens: excess, isCacheCliff: isCliff
-                    ))
-                }
-            }
-        }
+        streamCodexLedger(entries: slots.map { index.decodeHeaderOnly(at: $0) }, timeZone: timeZone,
+            hasForeign: { index.headers[slots[$0]].hasForeignCodexThread },
+            append: { i, buffer in _ = index.appendCodexEvents(at: slots[i], into: &buffer) }, emit: emit)
     }
 
     public static func aggregateFromMappedCache(
@@ -3805,9 +5028,12 @@ public enum ExternalParsersLogic {
         var totalCliffCost = 0.0, totalCliffComp = 0.0
         var wsTotals: [String: WsAccum] = [:]
         var dayWs: [String: [String: WsAccum]] = [:]
-        var sessWsTotals: [String: (ws: String, cost: Double, comp: Double, tokens: Int)] = [:]
-        var daySessWs: [String: [String: (ws: String, cost: Double, comp: Double, tokens: Int)]] = [:]
+        var wsDistinctPaths: [String: Set<String>] = [:]
+        var wsPathsByDay: [String: [String: Set<String>]] = [:]
+        var sessWsTotals: [WorkspaceMission: (ws: String, cost: Double, comp: Double, tokens: Int)] = [:]
+        var daySessWs: [String: [WorkspaceMission: (ws: String, cost: Double, comp: Double, tokens: Int)]] = [:]
 
+        let tree = CodexThreadIndex(index.headers.indices.map { index.decodeHeaderOnly(at: $0) })
         streamCodexLedgerFromMapped(index: index, slots: targetSlots, timeZone: timeZone) { ev in
             guard startDayKey <= ev.dayKey && ev.dayKey < endExclusiveDayKey else { return }
             let bucket = ExternalModelBucket.classify(ev.model, source: .codex)
@@ -3850,18 +5076,27 @@ public enum ExternalParsersLogic {
             }
 
             let ws = wsNameFor(ev.cwd)
-            var sw = sessWsTotals[ev.sessionId] ?? (ws, 0.0, 0.0, 0)
-            if sw.ws == "unknown" && ws != "unknown" { sw.ws = ws }
+            if evTokens > 0 || cost > 0 {
+                let trimmed = CoreKit.trim(ev.cwd)
+                if !ws.isEmpty && ws != "unknown" && ws != "~" && !trimmed.isEmpty && trimmed != "unknown" {
+                    let canonical = URL(fileURLWithPath: trimmed).standardizedFileURL.path
+                    wsDistinctPaths[ws, default: []].insert(canonical)
+                    if AppDate.isValidDayKey(ev.dayKey) {
+                        wsPathsByDay[ev.dayKey, default: [:]][ws, default: []].insert(canonical)
+                    }
+                }
+            }
+            let session = WorkspaceMission(workspace: ws, missionId: tree.root(ev.sessionId))
+            var sw = sessWsTotals[session] ?? (ws, 0.0, 0.0, 0)
             neumaierAdd(&sw.cost, &sw.comp, cost)
             sw.tokens &+= evTokens
-            sessWsTotals[ev.sessionId] = sw
+            sessWsTotals[session] = sw
 
             var dsMap = daySessWs[ev.dayKey] ?? [:]
-            var dsw = dsMap[ev.sessionId] ?? (ws, 0.0, 0.0, 0)
-            if dsw.ws == "unknown" && ws != "unknown" { dsw.ws = ws }
+            var dsw = dsMap[session] ?? (ws, 0.0, 0.0, 0)
             neumaierAdd(&dsw.cost, &dsw.comp, cost)
             dsw.tokens &+= evTokens
-            dsMap[ev.sessionId] = dsw
+            dsMap[session] = dsw
             daySessWs[ev.dayKey] = dsMap
         }
 
@@ -3923,7 +5158,9 @@ public enum ExternalParsersLogic {
 
         return ExternalSourceScanReport(
             source: .codex, period: period, allDays: allDays,
-            time: TimeData(gapMinutes: gapMinutes, days: timeDays), hasAnyLocalData: true
+            time: TimeData(gapMinutes: gapMinutes, days: timeDays), hasAnyLocalData: true,
+            workspaceDistinctPathsByName: wsDistinctPaths,
+            workspacePathsByDay: wsPathsByDay
         )
     }
 
@@ -3966,11 +5203,7 @@ public enum ExternalParsersLogic {
 
     public static func namespacedMissionId(source: AgentSource, rawSessionId: String) -> String {
         let cleanRaw = sanitizeRawSessionId(rawSessionId)
-        switch source {
-        case .codex:       return "cdx:\(cleanRaw)"
-        case .claudeCode:  return "cc:\(cleanRaw)"
-        case .antigravity: return cleanRaw
-        }
+        return ReplayLogic.replaySessionKey(source: source, sessionId: cleanRaw)
     }
 
     public static func parseNamespacedMissionId(_ missionId: String) -> (source: AgentSource, rawSessionId: String)? {
@@ -4011,16 +5244,22 @@ public enum ExternalParsersLogic {
         let sourceEntries = entries.filter { $0.source == source }
         guard !sourceEntries.isEmpty else { return [] }
 
+        let tree = CodexThreadIndex(sourceEntries)
         var metaBySid: [String: (cwd: String, title: String, firstTs: Int, lastTs: Int, subagentCount: Int, timeIvs: [NativeTimeIntervalTriple])] = [:]
         for e in sourceEntries {
-            var cur = metaBySid[e.sessionId] ?? (e.cwd, "", Int.max, 0, 0, [])
+            let sid = tree.root(e.sessionId)
+            var cur = metaBySid[sid] ?? (e.cwd, "", Int.max, 0, 0, [])
             if cur.cwd == "unknown" && e.cwd != "unknown" { cur.cwd = e.cwd }
             if cur.title.isEmpty && !e.firstMsg.isEmpty { cur.title = e.firstMsg }
             if let f = e.firstTsEpoch, f < cur.firstTs { cur.firstTs = f }
             if let l = e.lastTsEpoch, l > cur.lastTs { cur.lastTs = l }
+            if e.sessionId == sid {
+                if e.cwd != "unknown" { cur.cwd = e.cwd }
+                if !e.firstMsg.isEmpty { cur.title = e.firstMsg }
+            }
             if e.isSubagent { cur.subagentCount &+= 1 }
             cur.timeIvs.append(contentsOf: e.time)
-            metaBySid[e.sessionId] = cur
+            metaBySid[sid] = cur
         }
 
         var rateCache: [String: ExternalTokenRates] = [:]
@@ -4062,13 +5301,13 @@ public enum ExternalParsersLogic {
                     cacheWrite: ev.cacheWriteTokens, cacheRead: ev.cacheReadTokens
                 )
                 let toks = ev.uncachedInputTokens &+ ev.outputTokens &+ ev.cacheWriteTokens &+ ev.cacheReadTokens
-                var acc = accBySid[ev.sessionId] ?? SessAccum()
+                var acc = accBySid[tree.root(ev.sessionId)] ?? SessAccum()
                 neumaierAdd(&acc.cost, &acc.comp, cost)
                 acc.tokens &+= toks
                 acc.bucketTokens[b, default: 0] &+= toks
                 if ev.epochSec < acc.minEpoch { acc.minEpoch = ev.epochSec }
                 if ev.epochSec > acc.maxEpoch { acc.maxEpoch = ev.epochSec }
-                accBySid[ev.sessionId] = acc
+                accBySid[tree.root(ev.sessionId)] = acc
             }
 
         case .claudeCode:
@@ -4163,7 +5402,7 @@ public enum ExternalParsersLogic {
                 totalTokens: acc.tokens,
                 startedAt: startSec,
                 isPlayable: true,
-                isLive: liveSessionIds.contains(nsId) || liveSessionIds.contains(sid),
+                isLive: liveSessionIds.contains(nsId),
                 source: source
             ))
         }
@@ -4216,6 +5455,7 @@ public enum ExternalParsersLogic {
         var accBySid: [String: SessAccum] = [:]
         var wsNameCache: [String: String] = [:]
 
+        let tree = CodexThreadIndex(index.headers.indices.map { index.decodeHeaderOnly(at: $0) })
         streamCodexLedgerFromMapped(index: index, slots: targetSlots, timeZone: timeZone) { ev in
             let matches: Bool
             switch filter {
@@ -4241,13 +5481,13 @@ public enum ExternalParsersLogic {
                 cacheWrite: ev.cacheWriteTokens, cacheRead: ev.cacheReadTokens
             )
             let toks = ev.uncachedInputTokens &+ ev.outputTokens &+ ev.cacheWriteTokens &+ ev.cacheReadTokens
-            var acc = accBySid[ev.sessionId] ?? SessAccum()
+            var acc = accBySid[tree.root(ev.sessionId)] ?? SessAccum()
             neumaierAdd(&acc.cost, &acc.comp, cost)
             acc.tokens &+= toks
             acc.bucketTokens[b, default: 0] &+= toks
             if ev.epochSec < acc.minEpoch { acc.minEpoch = ev.epochSec }
             if ev.epochSec > acc.maxEpoch { acc.maxEpoch = ev.epochSec }
-            accBySid[ev.sessionId] = acc
+            accBySid[tree.root(ev.sessionId)] = acc
         }
 
         guard !accBySid.isEmpty else { return [] }
@@ -4256,15 +5496,20 @@ public enum ExternalParsersLogic {
         let sortedSlots = targetSlots.sorted { index.headers[$0].path < index.headers[$1].path }
         for slot in sortedSlots {
             let h = index.headers[slot]
-            guard h.source == .codex, accBySid[h.sessionId] != nil else { continue }
-            var cur = metaBySid[h.sessionId] ?? (h.cwd, "", Int.max, 0, 0, [])
+            let sid = tree.root(h.sessionId)
+            guard h.source == .codex, accBySid[sid] != nil else { continue }
+            var cur = metaBySid[sid] ?? (h.cwd, "", Int.max, 0, 0, [])
             if cur.cwd == "unknown" && h.cwd != "unknown" { cur.cwd = h.cwd }
             if cur.title.isEmpty && !h.firstMsg.isEmpty { cur.title = h.firstMsg }
             if let f = h.firstTsEpoch, f < cur.firstTs { cur.firstTs = f }
             if let l = h.lastTsEpoch, l > cur.lastTs { cur.lastTs = l }
+            if h.sessionId == sid {
+                if h.cwd != "unknown" { cur.cwd = h.cwd }
+                if !h.firstMsg.isEmpty { cur.title = h.firstMsg }
+            }
             if h.isSubagent { cur.subagentCount &+= 1 }
             cur.slots.append(slot)
-            metaBySid[h.sessionId] = cur
+            metaBySid[sid] = cur
         }
 
         let sortedSids = accBySid.keys.filter {
@@ -4327,7 +5572,7 @@ public enum ExternalParsersLogic {
                 totalTokens: acc.tokens,
                 startedAt: startSec,
                 isPlayable: true,
-                isLive: liveSessionIds.contains(nsId) || liveSessionIds.contains(sid),
+                isLive: liveSessionIds.contains(nsId),
                 source: .codex
             ))
         }
@@ -4351,19 +5596,41 @@ public enum ExternalParsersLogic {
         let sourceEntries = entries.filter { $0.source == source }
         guard !sourceEntries.isEmpty else { return [] }
 
+        let tree = CodexThreadIndex(sourceEntries)
+        var childIds = Set<String>()
+        var liveRoots = Set<String>()
+        // The lightweight Codex index counts unique responses. Loaded timelines also
+        // include user and tool steps. Episodes remain a presentation-only fold.
+        let hasEvents = source == .codex && sourceEntries.contains { !$0.codexEvents.isEmpty }
+        var responses: [String: Int] = [:]
+        if hasEvents {
+            for event in resolveCodexLedger(entries: sourceEntries) {
+                responses[tree.root(event.sessionId), default: 0] += 1
+            }
+        }
         var bySid: [String: (cwd: String, title: String, startTs: Double, lastTs: Double, steps: Int, subagents: Int)] = [:]
         for e in sourceEntries {
             let mtimeSec = Double(e.mtimeNs) * 1e-9
             let start = e.firstTsEpoch.map(Double.init) ?? mtimeSec
             let end = e.lastTsEpoch.map(Double.init) ?? mtimeSec
-            var cur = bySid[e.sessionId] ?? (e.cwd, "", start, end, 0, 0)
+            let sid = tree.root(e.sessionId)
+            var cur = bySid[sid] ?? (e.cwd, "", start, end, 0, 0)
+            if source == .codex, e.sessionId == sid {
+                if e.cwd != "unknown" { cur.cwd = e.cwd }
+                if !e.firstMsg.isEmpty { cur.title = e.firstMsg }
+            }
+            if liveSessionIds.contains(namespacedMissionId(source: source, rawSessionId: e.sessionId)) {
+                liveRoots.insert(sid)
+            }
             if cur.cwd == "unknown" && e.cwd != "unknown" { cur.cwd = e.cwd }
             if cur.title.isEmpty && !e.firstMsg.isEmpty { cur.title = e.firstMsg }
             if start > 0 && (cur.startTs == 0 || start < cur.startTs) { cur.startTs = start }
             if end > cur.lastTs { cur.lastTs = end }
             cur.steps &+= e.stepCount
-            if e.isSubagent { cur.subagents &+= 1 }
-            bySid[e.sessionId] = cur
+            if source == .codex {
+                if sid != e.sessionId, childIds.insert(e.sessionId).inserted { cur.subagents += 1 }
+            } else if e.isSubagent { cur.subagents += 1 }
+            bySid[sid] = cur
         }
 
         var out: [ReplayMissionSummary] = []
@@ -4382,8 +5649,8 @@ public enum ExternalParsersLogic {
                 lastActiveAt: m.lastTs,
                 durationSec: max(0, m.lastTs - m.startTs),
                 trackCount: 1 + m.subagents,
-                stepCount: max(1, m.steps),
-                isLive: liveSessionIds.contains(nsId) || liveSessionIds.contains(sid),
+                stepCount: hasEvents ? (responses[sid] ?? 0) : (source == .codex ? m.steps : max(1, m.steps)),
+                isLive: liveRoots.contains(sid),
                 source: source
             ))
         }
@@ -4399,7 +5666,7 @@ public enum ExternalParsersLogic {
     private static let claudeEditTools: Set<String> = ["Edit", "Write", "MultiEdit", "NotebookEdit", "edit_file", "write_file"]
     private static let claudeReadTools: Set<String> = ["Read", "Glob", "Grep", "LS", "read_file", "view_file"]
 
-    private static func forEachJSONLObject(_ data: Data, _ body: ([String: Any]) -> Void) {
+    private static func forEachJSONLObject(_ data: Data, maxLineBytes: Int = .max, _ body: ([String: Any]) -> Void) {
         data.withUnsafeBytes { raw in
             guard let base = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
             let total = raw.count
@@ -4414,10 +5681,10 @@ public enum ExternalParsersLogic {
                 lineStart = lineEnd &+ 1
                 while s < e && base[s] <= 0x20 { s &+= 1 }
                 while e > s && base[e &- 1] <= 0x20 { e &-= 1 }
-                if e > s && base[s] == 0x7B && base[e &- 1] == 0x7D {
+                if e > s && e - s <= maxLineBytes && base[s] == 0x7B && base[e &- 1] == 0x7D {
                     let slice = Data(bytesNoCopy: UnsafeMutableRawPointer(mutating: base.advanced(by: s)), count: e &- s, deallocator: .none)
-                    if let obj = CoreKit.jsonDict(slice) {
-                        body(obj)
+                    autoreleasepool {
+                        if let obj = CoreKit.jsonDict(slice) { body(obj) }
                     }
                 }
             }
@@ -4434,18 +5701,80 @@ public enum ExternalParsersLogic {
         workspacePath: String? = nil,
         homeDir: String? = nil
     ) -> (steps: [ReplayRawStep], cwd: String, title: String) {
+        let entry = parseCodexData(data, homeDir: homeDir)
+        let steps = codexReplaySteps(entries: [entry], workspacePath: workspacePath, homeDir: homeDir) { _ in data }
+        return (steps[entry.sessionId] ?? [], workspacePath ?? entry.cwd, entry.firstMsg)
+    }
+
+    /// Read one mapped rollout at a time. Only compact ledger rows and sanitized
+    /// operations survive a file boundary. All tracks share one response-ID set.
+    public static func codexReplaySteps(
+        entries: [ExternalParsedFileEntry], workspacePath: String? = nil, homeDir: String? = nil,
+        read: (ExternalParsedFileEntry) -> Data?
+    ) -> [String: [ReplayRawStep]] {
+        var files: [ExternalParsedFileEntry] = []
+        var operations: [String: [ReplayRawStep]] = [:]
+        for entry in entries.sorted(by: { $0.path < $1.path }) where entry.source == .codex {
+            guard let data = read(entry) else { continue }
+            let file = entry.codexEvents.isEmpty ? parseCodexData(data, path: entry.path, homeDir: homeDir) : entry
+            files.append(file)
+            let cwd = workspacePath ?? (file.cwd == "unknown" ? nil : file.cwd)
+            operations[file.sessionId, default: []].append(contentsOf: codexOperations(data, workspacePath: cwd, homeDir: homeDir))
+        }
+        var result: [String: [ReplayRawStep]] = [:]
+        for (id, steps) in operations {
+            var starts: [UInt64: Int] = [:]
+            var unique = Set<ReplayRawStep>()
+            var paired: [ReplayRawStep] = []
+            for var step in steps.sorted(by: { $0.timestamp < $1.timestamp }) {
+                if step.type == "CALL_OUTPUT" {
+                    if let key = step.callKey, let index = starts.removeValue(forKey: key) {
+                        paired[index].status = "DONE"
+                        paired[index].toolSec = max(0, step.timestamp - paired[index].timestamp)
+                    }
+                    continue
+                }
+                // The local step ordinal distinguishes identical sibling operations.
+                guard unique.insert(step).inserted else { continue }
+                if step.type == "TOOL_CALL", let key = step.callKey {
+                    if starts[key] != nil { continue }
+                    starts[key] = paired.count
+                }
+                step.stepIndex = paired.count
+                paired.append(step)
+            }
+            result[id] = paired
+        }
+        for ev in resolveCodexLedger(entries: files) {
+            var step = ReplayRawStep(
+                stepIndex: result[ev.sessionId]?.count ?? 0,
+                timestamp: Double(ev.epochSec) + Double(ev.microsec) / 1_000_000,
+                type: "PLANNER_RESPONSE", status: "DONE", model: ev.model,
+                inputTokens: ev.uncachedInputTokens, cacheReadTokens: ev.cacheReadTokens,
+                cacheWriteTokens: ev.cacheWriteTokens, outputTokens: ev.outputTokens,
+                thinkingTokens: ev.reasoningOutputTokens, responseTokens: ev.outputTokens - ev.reasoningOutputTokens
+            )
+            step.responseKey = ev.responseKey
+            result[ev.sessionId, default: []].append(step)
+        }
+        return result.mapValues { steps in
+            var sorted = steps.sorted { $0.timestamp < $1.timestamp }
+            for i in sorted.indices { sorted[i].stepIndex = i }
+            return sorted
+        }
+    }
+
+    private static func codexOperations(_ data: Data, workspacePath: String?, homeDir: String?) -> [ReplayRawStep] {
         var steps: [ReplayRawStep] = []
         var cwd = workspacePath ?? ""
-        var title = ""
-        var currentModel: String? = nil
-        var turnModels: [String: String] = [:]
-        var seenResponseIds = Set<String>()
+        var currentModel: String?
         var stepIdx = 0
 
-        forEachJSONLObject(data) { obj in
+        // Bound Foundation's JSON object allocations for large image/world-state
+        // payloads. The byte ledger above scans every line without this display cap.
+        forEachJSONLObject(data, maxLineBytes: 4 * 1024 * 1024) { obj in
             guard let type = obj["type"] as? String, let pl = obj["payload"] as? [String: Any] else { return }
             if type == "session_meta" {
-                if let c = CoreKit.nonEmpty(pl["cwd"] as? String), cwd.isEmpty { cwd = c }
                 return
             }
             guard let tsStr = obj["timestamp"] as? String,
@@ -4456,48 +5785,24 @@ public enum ExternalParsersLogic {
             case "turn_context":
                 if let m = CoreKit.nonEmpty(pl["model"] as? String) { currentModel = m }
                 if let c = CoreKit.nonEmpty(pl["cwd"] as? String) { cwd = c }
-                if let tid = CoreKit.nonEmpty(pl["turn_id"] as? String), let m = currentModel { turnModels[tid] = m }
-
-            case "token_usage_record":
-                guard let rid = CoreKit.nonEmpty(pl["response_id"] as? String), seenResponseIds.insert(rid).inserted,
-                      let u = pl["usage"] as? [String: Any] else { return }
-                let inpRaw = max(0, u["input_tokens"] as? Int ?? 0)
-                let cr = max(0, u["cached_input_tokens"] as? Int ?? 0)
-                let cw = max(0, u["cache_write_input_tokens"] as? Int ?? 0)
-                let out = max(0, u["output_tokens"] as? Int ?? 0)
-                let reason = max(0, u["reasoning_output_tokens"] as? Int ?? 0)
-                let uncached = max(0, inpRaw - cr)
-                let tid = pl["turn_id"] as? String
-                let mdl = tid.flatMap { turnModels[$0] } ?? currentModel
-                steps.append(ReplayRawStep(
-                    stepIndex: stepIdx, timestamp: ts, type: "PLANNER_RESPONSE", status: "DONE", model: mdl,
-                    inputTokens: uncached, cacheReadTokens: cr, cacheWriteTokens: cw, outputTokens: out,
-                    thinkingTokens: reason, responseTokens: max(0, out - reason)
-                ))
-                stepIdx += 1
 
             case "event_msg":
                 guard let et = pl["type"] as? String else { return }
                 switch et {
                 case "user_message":
-                    if title.isEmpty, let msg = pl["message"] as? String, !isCodexBoilerplateText(msg) {
-                        title = cleanTitleSnippet(msg, homeDir: homeDir, maxLen: 64)
-                    }
                     steps.append(ReplayRawStep(stepIndex: stepIdx, timestamp: ts, type: "USER_INPUT", status: "DONE"))
                     stepIdx += 1
 
                 case "item_completed":
                     guard let item = pl["item"] as? [String: Any], let itype = item["type"] as? String else { return }
+                    let key = CoreKit.nonEmptyStr(item, "call_id", "callId")
+                        ?? CoreKit.nonEmptyStr(pl, "call_id", "callId") ?? CoreKit.nonEmpty(item["id"] as? String)
+                    let before = steps.count
+                    defer {
+                        if steps.count > before, let key { steps[before].callKey = nonZeroHash64(key) }
+                    }
                     switch itype {
                     case "UserMessage":
-                        if title.isEmpty, let content = item["content"] as? [[String: Any]] {
-                            for part in content {
-                                if let txt = part["text"] as? String, !isCodexBoilerplateText(txt) {
-                                    title = cleanTitleSnippet(txt, homeDir: homeDir, maxLen: 64)
-                                    break
-                                }
-                            }
-                        }
                         steps.append(ReplayRawStep(stepIndex: stepIdx, timestamp: ts, type: "USER_INPUT", status: "DONE"))
                         stepIdx += 1
 
@@ -4520,31 +5825,45 @@ public enum ExternalParsersLogic {
                                 appendUniqueSanitized(ReplayLogic.sanitizeCommandHead(str), to: &cmds, seen: &seen, limit: 8)
                             }
                         }
-                        let exitCode = item["exit_code"] as? Int ?? 0
-                        let isErr = exitCode != 0
+                        let exitCode = (item["exit_code"] ?? item["exitCode"]) as? Int
+                        let nonzero = (exitCode ?? 0) != 0
+                        if nonzero, let exitCode {
+                            let head = cmds.first ?? "run_command"
+                            if cmds.isEmpty { cmds.append(head) }
+                            cmds[0] = "\(head) · exit \(exitCode)"
+                        }
                         var dur = 0.0
                         if let d = item["duration"] as? [String: Any] {
                             dur = Double(max(0, d["secs"] as? Int ?? 0)) + Double(max(0, d["nanos"] as? Int ?? 0)) * 1e-9
                         }
                         steps.append(ReplayRawStep(
-                            stepIndex: stepIdx, timestamp: ts, type: "GENERIC", status: isErr ? "ERROR" : "DONE",
-                            model: currentModel, toolNames: ["run_command"], toolSec: dur, hasErrorDetails: isErr,
-                            commands: cmds, errorCategory: isErr ? "EXIT_ERROR" : nil
+                            stepIndex: stepIdx, timestamp: ts, type: "GENERIC", status: nonzero ? "NONZERO_EXIT" : "DONE",
+                            model: currentModel, toolNames: ["run_command"], toolSec: dur, commands: cmds
                         ))
+                        steps[steps.count - 1].commandExitCode = exitCode
                         stepIdx += 1
 
                     case "FileChange":
                         var edited: [String] = []
                         var seen = Set<String>()
-                        if let changes = item["changes"] as? [String: Any] {
-                            for rawPath in changes.keys.sorted() {
-                                appendUniqueSanitized(ReplayLogic.sanitizeFilePath(rawPath, workspacePath: effWorkspace, homeDir: homeDir), to: &edited, seen: &seen, limit: 12)
-                            }
+                        let changes = item["changes"] as? [String: Any]
+                        let rows = item["changes"] as? [[String: Any]] ?? []
+                        let paths = changes?.keys.sorted() ?? rows.compactMap { CoreKit.nonEmptyStr($0, "path", "file_path") }
+                        for rawPath in paths {
+                            appendUniqueSanitized(ReplayLogic.sanitizeFilePath(rawPath, workspacePath: effWorkspace, homeDir: homeDir), to: &edited, seen: &seen, limit: 12)
                         }
                         steps.append(ReplayRawStep(
                             stepIndex: stepIdx, timestamp: ts, type: "GENERIC", status: "DONE",
                             model: currentModel, toolNames: ["edit_file"], editedFiles: edited
                         ))
+                        stepIdx += 1
+
+                    case "SubAgentActivity", "ImageView", "Extension":
+                        // Allowlisted summaries only. Exclude prompts, extension data,
+                        // image URLs, world_state, and encrypted reasoning.
+                        let tool = itype == "SubAgentActivity" ? "subagent_activity" : (itype == "ImageView" ? "view_image" : "extension")
+                        steps.append(ReplayRawStep(stepIndex: stepIdx, timestamp: ts, type: "GENERIC",
+                            status: "DONE", model: currentModel, toolNames: [tool]))
                         stepIdx += 1
 
                     case "McpToolCall":
@@ -4561,7 +5880,7 @@ public enum ExternalParsersLogic {
                         break
                     }
 
-                case "turn_aborted", "error":
+                case "turn_aborted", "turn_failed", "task_failed", "error":
                     let reason = CoreKit.nonEmptyStr(pl, "reason", "message", "error")
                     steps.append(ReplayRawStep(
                         stepIndex: stepIdx, timestamp: ts, type: "ERROR_MESSAGE", status: "ERROR",
@@ -4584,15 +5903,13 @@ public enum ExternalParsersLogic {
 
             case "response_item":
                 guard let rt = pl["type"] as? String else { return }
-                if rt == "message", (pl["role"] as? String) == "user" {
-                    if title.isEmpty, let content = pl["content"] as? [[String: Any]] {
-                        for part in content {
-                            if let txt = part["text"] as? String, !isCodexBoilerplateText(txt) {
-                                title = cleanTitleSnippet(txt, homeDir: homeDir, maxLen: 64)
-                                break
-                            }
-                        }
-                    }
+                let key = CoreKit.nonEmpty(pl["call_id"] as? String).map { nonZeroHash64($0) }
+                if rt == "function_call_output" || rt == "custom_tool_call_output" {
+                    guard let key else { return }
+                    var output = ReplayRawStep(stepIndex: stepIdx, timestamp: ts, type: "CALL_OUTPUT", status: "DONE")
+                    output.callKey = key
+                    steps.append(output)
+                    stepIdx += 1
                 } else if rt == "function_call" || rt == "custom_tool_call" {
                     guard let name = CoreKit.nonEmpty(pl["name"] as? String) else { return }
                     var cmds: [String] = [], edited: [String] = [], read: [String] = []
@@ -4620,10 +5937,11 @@ public enum ExternalParsersLogic {
                         }
                     }
                     steps.append(ReplayRawStep(
-                        stepIndex: stepIdx, timestamp: ts, type: "GENERIC", status: "DONE",
+                        stepIndex: stepIdx, timestamp: ts, type: "TOOL_CALL", status: key == nil ? "DONE" : "RUNNING",
                         model: currentModel, toolNames: [name],
                         editedFiles: edited, readFiles: read, commands: cmds
                     ))
+                    steps[steps.count - 1].callKey = key
                     stepIdx += 1
                 }
 
@@ -4631,7 +5949,7 @@ public enum ExternalParsersLogic {
                 break
             }
         }
-        return (steps, cwd, title)
+        return steps
     }
 
     public static func parseClaudeReplaySteps(
@@ -4757,9 +6075,10 @@ public enum ExternalParsersLogic {
         workspacePath: String,
         homeDir: String,
         steps: [ReplayRawStep],
+        children: [ReplayChildInput] = [],
         pricing: NativePricingCatalog = .fallback
     ) -> ReplayTimeline? {
-        guard !steps.isEmpty else { return nil }
+        guard !steps.isEmpty || children.contains(where: { !$0.steps.isEmpty }) else { return nil }
         let wsLabel = ReplayLogic.resolveWorkspaceDisplayName(workspacePath, homeDir: homeDir)
         let cleanTitle = cleanTitleSnippet(title, homeDir: homeDir, maxLen: 64)
         let meta = ReplayMissionMeta(
@@ -4767,55 +6086,8 @@ public enum ExternalParsersLogic {
             title: cleanTitle.isEmpty ? "\(source.displayName) \(missionId.prefix(12))" : cleanTitle,
             workspaceLabel: wsLabel
         )
-        let base = ReplayLogic.buildTimeline(meta: meta, rootSteps: steps, children: [], boardEvents: [])
-        guard !base.tracks.isEmpty else { return nil }
-
-        // Recompute exact external cost across steps using calibrated external pricing
-        var exactCost = 0.0, exactComp = 0.0
-        var dominantBucketCounts: [ExternalModelBucket: Int] = [:]
-        for s in steps {
-            if let m = s.model, !m.isEmpty {
-                let b = ExternalModelBucket.classify(m, source: source)
-                let toks = max(0, s.inputTokens) + max(0, s.cacheReadTokens) + max(0, s.cacheWriteTokens) + max(0, s.outputTokens)
-                dominantBucketCounts[b, default: 0] += max(1, toks)
-                let rates = lookupRates(for: m, source: source, pricing: pricing)
-                neumaierAdd(&exactCost, &exactComp, rates.costUSD(
-                    input: s.inputTokens, output: s.outputTokens, cacheWrite: s.cacheWriteTokens, cacheRead: s.cacheReadTokens
-                ))
-            }
-        }
-        let bestBucket = dominantBucketCounts.max(by: { $0.value < $1.value })?.key ?? .externalOther
-        let totalCostUSD = NativeScannerLogic.safeCost(exactCost + exactComp)
-        let scale = base.totalCostUSD > 0 ? (totalCostUSD / base.totalCostUSD) : 0.0
-        let retryWasteUSD = base.totalCostUSD > 0 ? NativeScannerLogic.safeCost(base.retryWasteUSD * scale) : 0.0
-        let retryPct = totalCostUSD > 0 ? min(100, max(0, Int((retryWasteUSD / totalCostUSD * 100.0).rounded()))) : 0
-
-        let adjustedTracks: [ReplayTrack] = base.tracks.map { t in
-            let segs = t.segments.map { seg in
-                ReplaySegment(
-                    id: seg.id, kind: seg.kind, startSec: seg.startSec, endSec: seg.endSec,
-                    stepCount: seg.stepCount, errorCount: seg.errorCount,
-                    estimatedCostUSD: base.totalCostUSD > 0 ? NativeScannerLogic.safeCost(seg.estimatedCostUSD * scale) : seg.estimatedCostUSD,
-                    label: seg.label, thinkingTokens: seg.thinkingTokens, ttftSec: seg.ttftSec, decodeSec: seg.decodeSec,
-                    toolName: seg.toolName, isError: seg.isError, digest: seg.digest
-                )
-            }
-            return ReplayTrack(
-                id: t.id, name: t.name, roleLabel: t.roleLabel, kind: t.kind,
-                parentTrackId: t.parentTrackId, depth: t.depth, modelClass: bestBucket.fallbackModelClass,
-                segments: segs, totalTokens: t.totalTokens, outputTokens: t.outputTokens,
-                estimatedCostUSD: totalCostUSD, retryCount: t.retryCount, retryWasteUSD: retryWasteUSD,
-                anatomy: t.anatomy
-            )
-        }
-
-        return ReplayTimeline(
-            id: base.id, title: base.title, workspaceLabel: base.workspaceLabel, topology: base.topology,
-            dateLabel: base.dateLabel, totalDurationSec: base.totalDurationSec, tracks: adjustedTracks, beams: base.beams,
-            totalCostUSD: totalCostUSD, totalTokens: base.totalTokens, retryWasteUSD: retryWasteUSD,
-            retryWastePercent: retryPct, humanWaitSec: base.humanWaitSec, humanWaitPercent: base.humanWaitPercent,
-            totalRetryLoops: base.totalRetryLoops, anatomy: base.anatomy, source: source
-        )
+        return ReplayLogic.buildTimeline(meta: meta, rootSteps: steps, children: children, boardEvents: [],
+                                         source: source, pricing: pricing)
     }
 
     // MARK: - Separate Binary Cache Codec ("AGYX" v1)
@@ -5099,6 +6371,8 @@ public enum ExternalParsersLogic {
         body.writeInt64LE(e.mtimeNs)
         body.writeInt64LE(e.size)
         body.writeString(e.sessionId)
+        body.writeString(e.rootSessionId ?? "")
+        body.writeString(e.parentSessionId ?? "")
         body.writeInterned(e.cwd, pool: &pool)
         body.writeString(e.firstMsg)
         body.writeOptionalEpoch(e.firstTsEpoch)
@@ -5134,9 +6408,9 @@ public enum ExternalParsersLogic {
                 eventsScratch.writeUInt8(ev.kind.rawValue)
                 eventsScratch.writeInt64LE(Int64(ev.epochSec))
                 eventsScratch.writeNonNegInt(ev.microsec)
+                eventsScratch.writeOptionalInterned(ev.model, pool: &pool)
                 switch ev.kind {
                 case .turnContext:
-                    eventsScratch.writeOptionalInterned(ev.model, pool: &pool)
                     eventsScratch.writeOptionalInterned(ev.cwd, pool: &pool)
                     var tFlags: UInt8 = 0
                     if ev.turnHash != 0 { tFlags |= 1 }
@@ -5353,6 +6627,7 @@ public enum ExternalParsersLogic {
                       let mtimeNs = r.readInt64LE(),
                       let size = r.readInt64LE(),
                       let sessionId = r.readString(), !sessionId.isEmpty,
+                      let root = r.readString(), let parent = r.readString(),
                       let cwd = r.readInterned(pool),
                       let firstMsg = r.readString() else { return nil }
                 let fTs = r.readOptionalEpoch(); guard fTs.ok else { return nil }
@@ -5392,6 +6667,7 @@ public enum ExternalParsersLogic {
                     firstMsg: firstMsg,
                     firstTsEpoch: fTs.value,
                     lastTsEpoch: lTs.value,
+                    rootSessionId: CoreKit.nonEmpty(root), parentSessionId: CoreKit.nonEmpty(parent),
                     isSubagent: (flags & 1) != 0,
                     hasForeignCodexThread: (flags & 2) != 0,
                     hasOwnCodexThread: (flags & 4) != 0,
@@ -5474,9 +6750,9 @@ public enum ExternalParsersLogic {
             for _ in 0..<evCount {
                 guard let kRaw = r.readUInt8(), let kind = CodexRawEventKind(rawValue: kRaw),
                       let ep64 = r.readInt64LE(), let usec = r.readNonNegInt() else { return false }
+                let mdl = r.readOptionalInterned(pool); guard mdl.ok else { return false }
                 switch kind {
                 case .turnContext:
-                    let mdl = r.readOptionalInterned(pool); guard mdl.ok else { return false }
                     let c = r.readOptionalInterned(pool); guard c.ok else { return false }
                     guard let tFlags = r.readUInt8(), (tFlags & ~0x1) == 0 else { return false }
                     var tHash: UInt64 = 0
@@ -5514,7 +6790,7 @@ public enum ExternalParsersLogic {
                         t = parsed
                     }
                     codexEvents.append(CodexRawLedgerEvent(
-                        epochSec: Int(ep64), microsec: usec, kind: .tokenUsageRecord,
+                        epochSec: Int(ep64), microsec: usec, kind: .tokenUsageRecord, model: mdl.value,
                         turnHash: tHash, respHashLo: rLo, respHashHi: rHi, threadHash: threadHash, usage: u, totalUsage: t
                     ))
                 case .legacyTokenCount:
@@ -5530,7 +6806,7 @@ public enum ExternalParsersLogic {
                         t = parsed
                     }
                     codexEvents.append(CodexRawLedgerEvent(
-                        epochSec: Int(ep64), microsec: usec, kind: .legacyTokenCount,
+                        epochSec: Int(ep64), microsec: usec, kind: .legacyTokenCount, model: mdl.value,
                         usage: u, totalUsage: t,
                         hadInvalidUsage: (flags & 4) != 0,
                         hadInvalidTotal: (flags & 8) != 0
@@ -5566,9 +6842,9 @@ public enum ExternalParsersLogic {
                 for _ in 0..<evCount {
                     guard let kRaw = r.readUInt8(), let kind = CodexRawEventKind(rawValue: kRaw),
                           let ep64 = r.readInt64LE(), let usec = r.readNonNegInt() else { return nil }
+                    let mdl = r.readOptionalInterned(pool); guard mdl.ok else { return nil }
                     switch kind {
                     case .turnContext:
-                        let mdl = r.readOptionalInterned(pool); guard mdl.ok else { return nil }
                         let c = r.readOptionalInterned(pool); guard c.ok else { return nil }
                         guard let tFlags = r.readUInt8(), (tFlags & ~0x1) == 0 else { return nil }
                         var tHash: UInt64 = 0
@@ -5606,7 +6882,7 @@ public enum ExternalParsersLogic {
                             t = parsed
                         }
                         codexEvents.append(CodexRawLedgerEvent(
-                            epochSec: Int(ep64), microsec: usec, kind: .tokenUsageRecord,
+                            epochSec: Int(ep64), microsec: usec, kind: .tokenUsageRecord, model: mdl.value,
                             turnHash: tHash, respHashLo: rLo, respHashHi: rHi, threadHash: threadHash, usage: u, totalUsage: t
                         ))
                     case .legacyTokenCount:
@@ -5622,7 +6898,7 @@ public enum ExternalParsersLogic {
                             t = parsed
                         }
                         codexEvents.append(CodexRawLedgerEvent(
-                            epochSec: Int(ep64), microsec: usec, kind: .legacyTokenCount,
+                            epochSec: Int(ep64), microsec: usec, kind: .legacyTokenCount, model: mdl.value,
                             usage: u, totalUsage: t,
                             hadInvalidUsage: (flags & 4) != 0,
                             hadInvalidTotal: (flags & 8) != 0
@@ -5652,6 +6928,7 @@ public enum ExternalParsersLogic {
                 firstMsg: header.firstMsg,
                 firstTsEpoch: header.firstTsEpoch,
                 lastTsEpoch: header.lastTsEpoch,
+                rootSessionId: header.rootSessionId, parentSessionId: header.parentSessionId,
                 isSubagent: header.isSubagent,
                 stepCount: header.stepCount,
                 time: timeIvs,

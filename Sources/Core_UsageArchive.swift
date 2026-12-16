@@ -1,11 +1,10 @@
 import Foundation
 
-// Durable, monotonic per-source per-day usage archive (Schema v5).
-// Never lowers tokens, messages, cost, cache cliffs, workspaces, or non-empty intervals;
-// isolates Antigravity, Codex, and Claude Code into independent source buckets so toggling external
-// sources on/off produces zero drift, losslessly migrates Schema v2/v3/v4 archives, and provides
-// pure multi-device aggregation (`MultiDeviceArchiveLogic`) where cross-device metrics are SUMMED
-// and active-time intervals are UNIONED without ever persisting combined totals back into local shards.
+// Schema v7. Same-device watermarks are monotonic within a pricing/bucket revision & timezone.
+// A covering rescan replaces obsolete buckets atomically, independently per source and day.
+// Archived time days record `timeZoneId` (v7) so timezone changes rebuild rescanable local days
+// cleanly without unioning cross-timezone wall-clock intervals, while legacy v2–v6 days stay intact.
+// Cross-device projections sum usage and union intervals, never writing totals to local shards.
 
 public struct ArchivedModel: Codable, Equatable, Sendable {
     public var inputTokens, outputTokens, cacheRead, cacheWrite, messages: Int
@@ -41,38 +40,109 @@ public struct ArchivedWorkspace: Codable, Equatable, Sendable {
     }
 }
 
+/// Preserved secondary time layer on an `ArchivedDay` when two distinct timezone frames or
+/// blocked cross-month / collision-protected records coexist on the same `YYYY-MM-DD` key (P0-01/P0-02/P0-03/R6 M1-M3).
+/// Omitted (`nil`) from JSON when empty so wire format remains 100% backwards-compatible.
+public struct ArchivedTimeLayer: Codable, Equatable, Sendable {
+    public var timeSeconds: Int
+    public var timeIntervals: [ActiveInterval]?
+    public var utcIntervals: [UTCEpochInterval]?
+    public var timeZoneId: String?
+    public var timeIsEstimated: Bool?
+
+    public init(
+        timeSeconds: Int = 0,
+        timeIntervals: [ActiveInterval]? = nil,
+        utcIntervals: [UTCEpochInterval]? = nil,
+        timeZoneId: String? = nil,
+        timeIsEstimated: Bool? = nil
+    ) {
+        self.timeSeconds = min(86_400, max(0, timeSeconds))
+        self.timeIntervals = timeIntervals.flatMap { $0.isEmpty ? nil : $0 }
+        self.utcIntervals = utcIntervals.flatMap { $0.isEmpty ? nil : $0 }
+        self.timeZoneId = timeZoneId.flatMap(CoreKit.nonEmpty)
+        self.timeIsEstimated = (timeIsEstimated == true) ? true : nil
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case timeSeconds, timeIntervals, utcIntervals, timeZoneId, timeIsEstimated
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        timeSeconds = min(86_400, max(0, try c.decodeIfPresent(Int.self, forKey: .timeSeconds) ?? 0))
+        let rawIvs = try c.decodeIfPresent([ActiveInterval].self, forKey: .timeIntervals)
+        timeIntervals = rawIvs.flatMap { $0.isEmpty ? nil : $0 }
+        let rawUTC = try c.decodeIfPresent([UTCEpochInterval].self, forKey: .utcIntervals)
+        utcIntervals = rawUTC.flatMap { $0.isEmpty ? nil : $0 }
+        timeZoneId = try c.decodeIfPresent(String.self, forKey: .timeZoneId).flatMap(CoreKit.nonEmpty)
+        let rawEst = try c.decodeIfPresent(Bool.self, forKey: .timeIsEstimated)
+        timeIsEstimated = (rawEst == true) ? true : nil
+    }
+}
+
 public struct ArchivedDay: Codable, Equatable, Sendable {
+    // One month may contain both rebuilt days and retained days whose logs are gone.
+    public var pricingRevision: Int
     public var models: [String: ArchivedModel]
     public var timeSeconds: Int
     public var timeIntervals: [ActiveInterval]?
+    public var utcIntervals: [UTCEpochInterval]?
+    public var timeZoneId: String?
+    public var timeIsEstimated: Bool?
+    public var extraTimeLayers: [ArchivedTimeLayer]?
     public var cacheCliffs: Int
     public var cacheCliffCost: Double
     public var workspaces: [String: ArchivedWorkspace]?
     public var totalCost: Double { models.values.reduce(0) { $0 + $1.cost } }
     public var totalTokens: Int { models.values.reduce(0) { $0 + $1.totalTokens } }
+    public var hasPrimaryTimeData: Bool {
+        timeSeconds > 0 || !(timeIntervals?.isEmpty ?? true) || !(utcIntervals?.isEmpty ?? true)
+    }
+    public var hasAnyTimeData: Bool {
+        hasPrimaryTimeData || !(extraTimeLayers?.isEmpty ?? true)
+    }
 
     public init(
         models: [String: ArchivedModel] = [:],
         timeSeconds: Int = 0,
         timeIntervals: [ActiveInterval]? = nil,
+        utcIntervals: [UTCEpochInterval]? = nil,
+        timeZoneId: String? = nil,
+        timeIsEstimated: Bool? = nil,
+        extraTimeLayers: [ArchivedTimeLayer]? = nil,
         cacheCliffs: Int = 0,
         cacheCliffCost: Double = 0.0,
-        workspaces: [String: ArchivedWorkspace]? = nil
+        workspaces: [String: ArchivedWorkspace]? = nil,
+        pricingRevision: Int = UsageArchiveData.currentPricingRevision
     ) {
+        self.pricingRevision = pricingRevision
         (self.models, self.timeSeconds, self.timeIntervals) = (models, timeSeconds, timeIntervals)
+        self.utcIntervals = utcIntervals.flatMap { $0.isEmpty ? nil : $0 }
+        self.timeZoneId = timeZoneId.flatMap(CoreKit.nonEmpty)
+        self.timeIsEstimated = (timeIsEstimated == true) ? true : nil
+        self.extraTimeLayers = extraTimeLayers.flatMap { $0.isEmpty ? nil : $0 }
         (self.cacheCliffs, self.cacheCliffCost) = (cacheCliffs, cacheCliffCost)
         self.workspaces = workspaces.flatMap { $0.isEmpty ? nil : $0 }
     }
 
     enum CodingKeys: String, CodingKey {
-        case models, timeSeconds, timeIntervals, cacheCliffs, cacheCliffCost, workspaces
+        case pricingRevision, models, timeSeconds, timeIntervals, utcIntervals, timeZoneId, timeIsEstimated, extraTimeLayers, cacheCliffs, cacheCliffCost, workspaces
     }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
+        pricingRevision = try c.decodeIfPresent(Int.self, forKey: .pricingRevision) ?? 0
         models = try c.decodeIfPresent([String: ArchivedModel].self, forKey: .models) ?? [:]
         timeSeconds = try c.decodeIfPresent(Int.self, forKey: .timeSeconds) ?? 0
         timeIntervals = try c.decodeIfPresent([ActiveInterval].self, forKey: .timeIntervals)
+        let rawUTC = try c.decodeIfPresent([UTCEpochInterval].self, forKey: .utcIntervals)
+        utcIntervals = rawUTC.flatMap { $0.isEmpty ? nil : $0 }
+        timeZoneId = try c.decodeIfPresent(String.self, forKey: .timeZoneId).flatMap(CoreKit.nonEmpty)
+        let rawEst = try c.decodeIfPresent(Bool.self, forKey: .timeIsEstimated)
+        timeIsEstimated = (rawEst == true) ? true : nil
+        let rawExtra = try c.decodeIfPresent([ArchivedTimeLayer].self, forKey: .extraTimeLayers)
+        extraTimeLayers = rawExtra.flatMap { $0.isEmpty ? nil : $0 }
         cacheCliffs = try c.decodeIfPresent(Int.self, forKey: .cacheCliffs) ?? 0
         cacheCliffCost = try c.decodeIfPresent(Double.self, forKey: .cacheCliffCost) ?? 0.0
         let rawWS = try c.decodeIfPresent([String: ArchivedWorkspace].self, forKey: .workspaces)
@@ -80,10 +150,50 @@ public struct ArchivedDay: Codable, Equatable, Sendable {
     }
 }
 
+public struct ArchivedDayTimeEntry: Equatable, Sendable {
+    public let usage: DayTimeUsage
+    public let timeZoneId: String?
+    public let isEstimated: Bool
+    public let extraLayers: [ArchivedTimeLayer]
+
+    public init(
+        usage: DayTimeUsage,
+        timeZoneId: String?,
+        isEstimated: Bool = false,
+        extraLayers: [ArchivedTimeLayer] = []
+    ) {
+        self.usage = usage
+        self.timeZoneId = timeZoneId
+        self.isEstimated = isEstimated
+        self.extraLayers = extraLayers
+    }
+}
+
 public struct UsageArchiveData: Codable, Equatable, Sendable {
-    public static let currentSchema = 5
+    public static let currentSchema = 7
+    /// Increment on pricing corrections or model reclassification. Revision 1 splits TER/LUN.
+    public static let currentPricingRevision = 1
     public var schemaVersion: Int
     public var sources: [AgentSource: [String: ArchivedDay]]
+
+    public func earliestRebuildDay(for source: AgentSource) -> String? {
+        sources[source]?.compactMap { key, day in
+            day.pricingRevision < Self.currentPricingRevision && !day.models.isEmpty
+                && AppDate.isValidDayKey(key) ? key : nil
+        }.min()
+    }
+
+    public func monthShard(_ month: String, sources allowed: Set<AgentSource>) -> UsageArchiveData {
+        guard AppDate.isValidMonthKey(month) else { return UsageArchiveData() }
+        let prefix = month + "-"
+        var result = UsageArchiveData()
+        for src in allowed {
+            guard let days = sources[src] else { continue }
+            let filtered = days.filter { $0.key.hasPrefix(prefix) && AppDate.isValidDayKey($0.key) }
+            if !filtered.isEmpty { result.sources[src] = filtered }
+        }
+        return result
+    }
 
     /// Backward-compatible projection & mutator for the primary `.antigravity` source bucket.
     public var days: [String: ArchivedDay] {
@@ -142,15 +252,15 @@ public struct UsageArchiveData: Codable, Equatable, Sendable {
         let rawVersion = try c.decodeIfPresent(Int.self, forKey: .schemaVersion) ?? 0
 
         if rawVersion == 2 || rawVersion == 3 {
-            // Lossless migration from flat v2/v3 shard (`days`) into Schema v5 `sources[.antigravity]`.
+            // Lossless migration from flat v2/v3 shard (`days`) into current `sources[.antigravity]`.
             let legacyDays = try c.decodeIfPresent([String: ArchivedDay].self, forKey: .days) ?? [:]
             self.schemaVersion = Self.currentSchema
             self.sources = legacyDays.isEmpty ? [:] : [.antigravity: legacyDays]
             return
         }
 
-        if rawVersion == 4 || rawVersion == Self.currentSchema {
-            // Lossless migration from v4 (multi-source without workspaces) and native v5 (with workspaces).
+        if (4...Self.currentSchema).contains(rawVersion) {
+            // v4 introduced sources, v5 workspaces. Missing per-day revisions remain legacy until rescanned.
             self.schemaVersion = Self.currentSchema
             self.sources = try Self.decodeSourcesMap(from: c)
             return
@@ -189,10 +299,32 @@ public enum UsageArchiveLogic {
     }
 
     @discardableResult
-    public static func mergeDay(_ day: DailyUsage, into data: inout UsageArchiveData, for source: AgentSource = .antigravity) -> Bool {
+    public static func mergeDay(
+        _ day: DailyUsage, into data: inout UsageArchiveData, for source: AgentSource = .antigravity,
+        pricingRevision: Int = UsageArchiveData.currentPricingRevision
+    ) -> Bool {
         guard AppDate.isValidDayKey(day.dateString) else { return false }
-        var stored = data.sources[source]?[day.dateString] ?? ArchivedDay()
+        var stored = data.sources[source]?[day.dateString] ?? ArchivedDay(pricingRevision: pricingRevision)
         var changed = false
+        if stored.pricingRevision != pricingRevision {
+            // Never mix buckets from incompatible scanners. A truncated rescan must not
+            // erase history or add reclassified tokens alongside the old aggregate.
+            guard !day.models.isEmpty, stored.models.isEmpty || (
+                pricingRevision > stored.pricingRevision &&
+                day.models.reduce(0, { $0 + $1.totalTokens }) >= stored.totalTokens &&
+                day.models.reduce(0, { $0 + $1.messages }) >= stored.models.values.reduce(0, { $0 + $1.messages })
+            ) else { return false }
+            stored = ArchivedDay(
+                timeSeconds: stored.timeSeconds,
+                timeIntervals: stored.timeIntervals,
+                utcIntervals: stored.utcIntervals,
+                timeZoneId: stored.timeZoneId,
+                timeIsEstimated: stored.timeIsEstimated,
+                extraTimeLayers: stored.extraTimeLayers,
+                pricingRevision: pricingRevision
+            )
+            changed = true
+        }
         for m in day.models {
             let key = canonicalModelKey(m.id, for: source)
             let inc = ArchivedModel(
@@ -261,20 +393,1055 @@ public enum UsageArchiveLogic {
         return Set(daily.filter { mergeDay($0, into: &data, for: source) }.map(\.dateString))
     }
 
+    /// Migrates any known-timezone archived time days in `source`'s bucket whose `timeZoneId != targetTimeZoneId`
+    /// onto the `targetTimeZoneId` calendar frame via the DST-exact unified UTC timeline (M1 + M2 + M3 + P0-01 + P0-02).
+    /// NEVER deletes an old day unless conversion is unambiguous, duration-reconciled, fits completely within `targetDayFilter`,
+    /// and does not collide with an unmigrated/unknown-TZ target day!
+    /// Enriches a `DayTimeUsage` with resolved `utcIntervals` ONLY when its peer carries `utcIntervals`
+    /// so same-TZ unions never discard persisted UTC evidence (R6 M1).
+    private static func enrichUTCIfNeeded(
+        _ usage: DayTimeUsage,
+        dayKey: String,
+        timeZoneId: String?
+    ) -> DayTimeUsage {
+        guard usage.utcIntervals.isEmpty,
+              let tz = timeZoneId.flatMap(CoreKit.nonEmpty),
+              !usage.intervals.isEmpty,
+              let resolved = ExternalParsersLogic.resolveWallIntervalsToUTC(
+                  dayKey: dayKey,
+                  intervals: usage.intervals,
+                  timeZoneId: tz
+              ), !resolved.isEmpty else {
+            return usage
+        }
+        return DayTimeUsage(intervals: usage.intervals, totalSeconds: usage.totalSeconds, utcIntervals: resolved)
+    }
+
+    private static func normalizedPersistedUTC(_ utcIntervals: [UTCEpochInterval]) -> [UTCEpochInterval]? {
+        guard !utcIntervals.isEmpty else { return nil }
+        let u = ExternalParsersLogic.unionUTCEpochIntervals(utcIntervals).intervals
+        return u.isEmpty ? nil : u
+    }
+
+    /// Merges a known-TZ or unknown-TZ secondary layer into `stored.extraTimeLayers` idempotently (P0-02 + P0-03 + R6 M1/M3).
     @discardableResult
-    public static func mergeTime(_ time: TimeData?, into data: inout UsageArchiveData, for source: AgentSource = .antigravity) -> Set<String> {
-        guard let time else { return [] }
+    private static func upsertExtraTimeLayer(
+        dayKey: String,
+        usage: DayTimeUsage,
+        timeZoneId: String?,
+        isEstimated: Bool,
+        dayStatus: SourceScanStatus = .complete,
+        into stored: inout ArchivedDay
+    ) -> Bool {
+        let normTZ = timeZoneId.flatMap(CoreKit.nonEmpty)
+        let normUsage = ExternalParsersLogic.selectAuthoritativeLocalDayTime(scanned: usage, archived: nil) ?? usage
+        let secs = min(86_400, max(0, normUsage.totalSeconds))
+        guard secs > 0 || !normUsage.intervals.isEmpty || !normUsage.utcIntervals.isEmpty else { return false }
+        let incomingUTC = normalizedPersistedUTC(normUsage.utcIntervals)
+        let incomingWallSecs = normUsage.intervals.isEmpty ? 0 : ExternalParsersLogic.unionDayIntervals(normUsage.intervals).totalSeconds
+        let incomingUTCSecs = incomingUTC.map { ExternalParsersLogic.unionUTCEpochIntervals($0).totalSeconds } ?? 0
+        let incomingExactSecs = max(incomingWallSecs, incomingUTCSecs)
+        let incomingLayer = ArchivedTimeLayer(
+            timeSeconds: secs,
+            timeIntervals: normUsage.intervals,
+            utcIntervals: incomingUTC,
+            timeZoneId: normTZ,
+            timeIsEstimated: isEstimated || (normUsage.intervals.isEmpty && incomingUTC == nil && secs > 0) || incomingExactSecs < secs
+        )
+        var layers = stored.extraTimeLayers ?? []
+        if let tz = normTZ, let idx = layers.firstIndex(where: { $0.timeZoneId == tz }) {
+            let prev = layers[idx]
+            var prevUsage = DayTimeUsage(intervals: prev.timeIntervals ?? [], totalSeconds: prev.timeSeconds, utcIntervals: prev.utcIntervals ?? [])
+            var incUsage = normUsage
+            if !incUsage.utcIntervals.isEmpty && prevUsage.utcIntervals.isEmpty {
+                prevUsage = enrichUTCIfNeeded(prevUsage, dayKey: dayKey, timeZoneId: tz)
+            } else if incUsage.utcIntervals.isEmpty && !prevUsage.utcIntervals.isEmpty {
+                incUsage = enrichUTCIfNeeded(incUsage, dayKey: dayKey, timeZoneId: tz)
+            }
+            let merged = ExternalParsersLogic.selectAuthoritativeLocalDayTime(scanned: incUsage, archived: prevUsage) ?? incUsage
+            let prevEstKept: Bool = {
+                guard prev.timeIsEstimated == true else { return false }
+                if isEstimated { return true }
+                return !ExternalParsersLogic.measuredScanCoversArchivedDay(scanned: incUsage, archived: prevUsage, scanStatus: dayStatus)
+            }()
+            let mergedWallSecs = merged.intervals.isEmpty ? 0 : ExternalParsersLogic.unionDayIntervals(merged.intervals).totalSeconds
+            let mergedUTCSecs = merged.utcIntervals.isEmpty ? 0 : ExternalParsersLogic.unionUTCEpochIntervals(merged.utcIntervals).totalSeconds
+            let mergedExactSecs = max(mergedWallSecs, mergedUTCSecs)
+            let mergedEst = isEstimated
+                || prevEstKept
+                || (merged.intervals.isEmpty && merged.utcIntervals.isEmpty)
+                || mergedExactSecs < merged.totalSeconds
+            let nextLayer = ArchivedTimeLayer(
+                timeSeconds: merged.totalSeconds,
+                timeIntervals: merged.intervals,
+                utcIntervals: normalizedPersistedUTC(merged.utcIntervals),
+                timeZoneId: tz,
+                timeIsEstimated: mergedEst
+            )
+            if layers[idx] != nextLayer {
+                layers[idx] = nextLayer
+                stored.extraTimeLayers = layers
+                return true
+            }
+            return false
+        }
+        if layers.contains(incomingLayer) { return false }
+        layers.append(incomingLayer)
+        stored.extraTimeLayers = layers
+        return true
+    }
+
+    private static func promoteExtraLayerIfPrimaryEmpty(_ day: inout ArchivedDay, preferredTimeZoneId: String?) {
+        guard !day.hasPrimaryTimeData,
+              var layers = day.extraTimeLayers, !layers.isEmpty else { return }
+        let idx = preferredTimeZoneId.flatMap { tz in layers.firstIndex(where: { $0.timeZoneId == tz }) } ?? 0
+        let chosen = layers.remove(at: idx)
+        day.timeSeconds = chosen.timeSeconds
+        day.timeIntervals = chosen.timeIntervals
+        day.utcIntervals = chosen.utcIntervals
+        day.timeZoneId = chosen.timeZoneId
+        day.timeIsEstimated = chosen.timeIsEstimated
+        day.extraTimeLayers = layers.isEmpty ? nil : layers
+    }
+
+    private static func resolveExactStoredUTCIntervals(
+        dayKey: String,
+        usage: DayTimeUsage,
+        timeZoneId: String?
+    ) -> [UTCEpochInterval]? {
+        let secs = min(86_400, max(0, usage.totalSeconds))
+        if !usage.utcIntervals.isEmpty {
+            let u = ExternalParsersLogic.unionUTCEpochIntervals(usage.utcIntervals)
+            if !u.intervals.isEmpty && u.totalSeconds >= secs {
+                return u.intervals
+            }
+        }
+        guard let tz = timeZoneId.flatMap(CoreKit.nonEmpty),
+              !usage.intervals.isEmpty else { return nil }
+        let u = ExternalParsersLogic.unionDayIntervals(usage.intervals)
+        guard u.totalSeconds >= secs else { return nil }
+        return ExternalParsersLogic.resolveWallIntervalsToUTC(dayKey: dayKey, intervals: u.intervals, timeZoneId: tz)
+    }
+
+    private static func resolveExactIncomingUTCIntervals(
+        dayKey: String,
+        usage: DayTimeUsage,
+        timeZoneId: String
+    ) -> [UTCEpochInterval]? {
+        let secs = min(86_400, max(0, usage.totalSeconds))
+        if !usage.utcIntervals.isEmpty {
+            let u = ExternalParsersLogic.unionUTCEpochIntervals(usage.utcIntervals)
+            if !u.intervals.isEmpty && u.totalSeconds >= secs { return u.intervals }
+        }
+        guard !usage.intervals.isEmpty else { return nil }
+        let w = ExternalParsersLogic.unionDayIntervals(usage.intervals)
+        guard w.totalSeconds >= secs else { return nil }
+        return ExternalParsersLogic.resolveWallIntervalsToUTC(dayKey: dayKey, intervals: w.intervals, timeZoneId: timeZoneId)
+    }
+
+    /// Checks whether `targetUTC` is ALREADY 100% covered by existing exact UTC intervals in `bucket`
+    /// across `[dayKey - 2d ... dayKey + 2d]` (prevents mixed-TZ repeated sync pushes from re-inserting migrated days; R6 S1).
+    private static func isUTCCoveredInNearbyBucket(
+        _ targetUTC: [UTCEpochInterval],
+        aroundDayKey dayKey: String,
+        in bucket: [String: ArchivedDay]
+    ) -> Bool {
+        let tgt = ExternalParsersLogic.unionUTCEpochIntervals(targetUTC).intervals
+        guard !tgt.isEmpty else { return false }
+        var nearbyUTC: [UTCEpochInterval] = []
+        for delta in -2...2 {
+            guard let nk = (delta == 0) ? dayKey : ExternalParsersLogic.offsetDayKey(dayKey, byDays: delta),
+                  let day = bucket[nk] else { continue }
+            if day.hasPrimaryTimeData {
+                let pUsage = DayTimeUsage(
+                    intervals: day.timeIntervals ?? [],
+                    totalSeconds: day.timeSeconds,
+                    utcIntervals: day.utcIntervals ?? []
+                )
+                if let pUTC = resolveExactStoredUTCIntervals(dayKey: nk, usage: pUsage, timeZoneId: day.timeZoneId) {
+                    nearbyUTC.append(contentsOf: pUTC)
+                }
+            }
+            for layer in day.extraTimeLayers ?? [] {
+                let lUsage = DayTimeUsage(
+                    intervals: layer.timeIntervals ?? [],
+                    totalSeconds: layer.timeSeconds,
+                    utcIntervals: layer.utcIntervals ?? []
+                )
+                if let lUTC = resolveExactStoredUTCIntervals(dayKey: nk, usage: lUsage, timeZoneId: layer.timeZoneId) {
+                    nearbyUTC.append(contentsOf: lUTC)
+                }
+            }
+        }
+        guard !nearbyUTC.isEmpty else { return false }
+        return ExternalParsersLogic.utcIntervalsCover(nearbyUTC, target: tgt)
+    }
+
+    /// Verifies that storing `wallIntervals` under `(dayKey, targetTimeZoneId)` is an exact lossless UTC bijection
+    /// with `expectedUTCIntervals` (rejects DST fall-back repeated hours, spring-forward gaps, wall-clock collapse, and >24h totals; P0-01).
+    private static func isLosslessWallRepresentation(
+        dayKey: String,
+        wallIntervals: [ActiveInterval],
+        expectedUTCIntervals: [UTCEpochInterval],
+        targetTimeZoneId: String
+    ) -> Bool {
+        let wallU = ExternalParsersLogic.unionDayIntervals(wallIntervals)
+        let utcU = ExternalParsersLogic.unionUTCEpochIntervals(expectedUTCIntervals)
+        guard wallU.totalSeconds == utcU.totalSeconds, utcU.totalSeconds <= 86_400 else {
+            return false
+        }
+        guard let roundTripUTC = ExternalParsersLogic.resolveWallIntervalsToUTC(
+            dayKey: dayKey,
+            intervals: wallU.intervals,
+            timeZoneId: targetTimeZoneId
+        ) else {
+            return false
+        }
+        return ExternalParsersLogic.utcIntervalsCover(roundTripUTC, target: utcU.intervals)
+            && ExternalParsersLogic.utcIntervalsCover(utcU.intervals, target: roundTripUTC)
+    }
+
+    private struct MigrationLayerRef: Hashable {
+        let srcDayKey: String
+        /// `-1` for primary slot; `0..<N` for `extraTimeLayers[extraIndex]`.
+        let extraIndex: Int
+    }
+
+    private struct MigrationCandidate {
+        let single: ExternalParsersLogic.SingleEntryRebucketResult
+        let hadPersistedUTC: Bool
+    }
+
+    @discardableResult
+    public static func migrateKnownTimeZoneDays(
+        in data: inout UsageArchiveData,
+        for source: AgentSource,
+        toTimeZoneId targetTimeZoneId: String,
+        withinPaddedRange range: (start: String, end: String)? = nil,
+        skipSourceDayKeys: Set<String> = [],
+        sourceDayFilter: ((String) -> Bool)? = nil,
+        targetDayFilter: ((String) -> Bool)? = nil
+    ) -> Set<String> {
+        guard var bucket = data.sources[source], !bucket.isEmpty else { return [] }
+        guard ExternalParsersLogic.resolveTimeZone(fromStamp: targetTimeZoneId) != nil else { return [] }
+
+        // Stage 1 (M1 + M3 + R6 M2 + R6 M4): Extract & convert ALL candidate layers (primary AND every extraTimeLayer)
+        // BEFORE mutating `bucket` — never prematurely promote an extra layer during primary iteration!
+        var candidates: [MigrationLayerRef: MigrationCandidate] = [:]
+        for (dk, day) in bucket where AppDate.isValidDayKey(dk) {
+            if let r = range, dk < r.start || dk > r.end { continue }
+            if skipSourceDayKeys.contains(dk) { continue }
+            if let sf = sourceDayFilter, !sf(dk) { continue }
+
+            // Primary layer candidate (`extraIndex == -1`)
+            if let srcTZ = day.timeZoneId.flatMap(CoreKit.nonEmpty),
+               srcTZ != targetTimeZoneId,
+               day.hasPrimaryTimeData {
+                let ivs = day.timeIntervals ?? []
+                let utcIvs = day.utcIntervals ?? []
+                let entry = ArchivedDayTimeEntry(
+                    usage: DayTimeUsage(intervals: ivs, totalSeconds: min(86_400, max(0, day.timeSeconds)), utcIntervals: utcIvs),
+                    timeZoneId: srcTZ,
+                    isEstimated: day.timeIsEstimated == true
+                )
+                let single = ExternalParsersLogic.rebucketSingleEntry(
+                    srcDayKey: dk,
+                    entry: entry,
+                    intoTimeZoneId: targetTimeZoneId
+                )
+                if single.convertedCleanly,
+                   !single.hasTargetFallBackWallOverlap,
+                   !single.intervalsByDay.isEmpty,
+                   !(targetDayFilter.map { f in single.intervalsByDay.keys.contains(where: { !f($0) }) } ?? false) {
+                    candidates[MigrationLayerRef(srcDayKey: dk, extraIndex: -1)] = MigrationCandidate(
+                        single: single,
+                        hadPersistedUTC: !utcIvs.isEmpty
+                    )
+                }
+            }
+
+            // Extra layer candidates (`extraIndex == 0..<N`)
+            if let layers = day.extraTimeLayers, !layers.isEmpty {
+                for (idx, layer) in layers.enumerated() {
+                    guard let lTZ = layer.timeZoneId.flatMap(CoreKit.nonEmpty) else { continue }
+                    let lIvs = layer.timeIntervals ?? []
+                    let lUTCIvs = layer.utcIntervals ?? []
+                    guard layer.timeSeconds > 0 || !lIvs.isEmpty || !lUTCIvs.isEmpty else { continue }
+                    let lUsage = DayTimeUsage(intervals: lIvs, totalSeconds: min(86_400, max(0, layer.timeSeconds)), utcIntervals: lUTCIvs)
+                    let lEst = layer.timeIsEstimated == true
+                    if lTZ == targetTimeZoneId {
+                        // Already in target TZ: eligible to fold into `dk` primary if `dk` is allowed & UTC-exact!
+                        if let tf = targetDayFilter, !tf(dk) { continue }
+                        guard !lIvs.isEmpty,
+                              let lUTC = resolveExactStoredUTCIntervals(dayKey: dk, usage: lUsage, timeZoneId: lTZ) else {
+                            continue
+                        }
+                        let utcTotal = ExternalParsersLogic.unionUTCEpochIntervals(lUTC).totalSeconds
+                        let single = ExternalParsersLogic.SingleEntryRebucketResult(
+                            convertedCleanly: true,
+                            intervalsByDay: [dk: lIvs],
+                            utcIntervalsByDay: [dk: lUTC],
+                            utcDurationByDay: [dk: utcTotal],
+                            hasTargetFallBackWallOverlap: false,
+                            estimatedDayKeys: lEst ? [dk] : []
+                        )
+                        candidates[MigrationLayerRef(srcDayKey: dk, extraIndex: idx)] = MigrationCandidate(
+                            single: single,
+                            hadPersistedUTC: !lUTCIvs.isEmpty
+                        )
+                    } else {
+                        let entry = ArchivedDayTimeEntry(usage: lUsage, timeZoneId: lTZ, isEstimated: lEst)
+                        let single = ExternalParsersLogic.rebucketSingleEntry(
+                            srcDayKey: dk,
+                            entry: entry,
+                            intoTimeZoneId: targetTimeZoneId
+                        )
+                        if single.convertedCleanly,
+                           !single.hasTargetFallBackWallOverlap,
+                           !single.intervalsByDay.isEmpty,
+                           !(targetDayFilter.map { f in single.intervalsByDay.keys.contains(where: { !f($0) }) } ?? false) {
+                            candidates[MigrationLayerRef(srcDayKey: dk, extraIndex: idx)] = MigrationCandidate(
+                                single: single,
+                                hadPersistedUTC: !lUTCIvs.isEmpty
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        // Stage 2 (M2 + P0-01 + R6 M2): Fixed-point pruning across ALL candidate layers simultaneously!
+        var migrating = Set(candidates.keys)
+        var pruned = true
+        while pruned {
+            pruned = false
+            // (a) Collision with an unmigrated non-target-TZ primary slot at `dstKey`
+            for ref in Array(migrating) {
+                guard let cand = candidates[ref] else { continue }
+                let hasCollision = cand.single.intervalsByDay.keys.contains { dstKey in
+                    guard let existingDst = bucket[dstKey], existingDst.hasPrimaryTimeData else { return false }
+                    let dstTZ = existingDst.timeZoneId.flatMap(CoreKit.nonEmpty)
+                    if dstTZ == targetTimeZoneId { return false }
+                    return !migrating.contains(MigrationLayerRef(srcDayKey: dstKey, extraIndex: -1))
+                }
+                if hasCollision {
+                    migrating.remove(ref)
+                    pruned = true
+                }
+            }
+            // (b) P0-01 lossless UTC bijection check per destination day across ALL migrating layers + unmigrated target-TZ primary
+            var dstToRefs: [String: [MigrationLayerRef]] = [:]
+            for ref in migrating {
+                guard let cand = candidates[ref] else { continue }
+                for dstKey in cand.single.intervalsByDay.keys {
+                    dstToRefs[dstKey, default: []].append(ref)
+                }
+            }
+            for (dstKey, refs) in dstToRefs {
+                var allWall: [ActiveInterval] = []
+                var allUTC: [UTCEpochInterval] = []
+                var lossless = true
+                for ref in refs {
+                    guard let cand = candidates[ref] else { continue }
+                    allWall.append(contentsOf: cand.single.intervalsByDay[dstKey] ?? [])
+                    allUTC.append(contentsOf: cand.single.utcIntervalsByDay[dstKey] ?? [])
+                }
+                let dstPrimaryRef = MigrationLayerRef(srcDayKey: dstKey, extraIndex: -1)
+                if let existingDst = bucket[dstKey],
+                   !migrating.contains(dstPrimaryRef),
+                   existingDst.timeZoneId.flatMap(CoreKit.nonEmpty) == targetTimeZoneId,
+                   existingDst.hasPrimaryTimeData {
+                    let eUsage = DayTimeUsage(
+                        intervals: existingDst.timeIntervals ?? [],
+                        totalSeconds: existingDst.timeSeconds,
+                        utcIntervals: existingDst.utcIntervals ?? []
+                    )
+                    if let existingUTC = resolveExactStoredUTCIntervals(dayKey: dstKey, usage: eUsage, timeZoneId: targetTimeZoneId) {
+                        allWall.append(contentsOf: eUsage.intervals)
+                        allUTC.append(contentsOf: existingUTC)
+                    } else {
+                        lossless = false
+                    }
+                }
+                if lossless {
+                    if !isLosslessWallRepresentation(
+                        dayKey: dstKey,
+                        wallIntervals: allWall,
+                        expectedUTCIntervals: allUTC,
+                        targetTimeZoneId: targetTimeZoneId
+                    ) {
+                        lossless = false
+                    }
+                }
+                if !lossless {
+                    for ref in refs {
+                        if migrating.remove(ref) != nil { pruned = true }
+                    }
+                }
+            }
+        }
+
+        guard !migrating.isEmpty else { return [] }
+
+        // Aggregate verified target payloads BEFORE mutating any slot!
+        var aggregatedWallByDay: [String: [ActiveInterval]] = [:]
+        var aggregatedUTCByDay: [String: [UTCEpochInterval]] = [:]
+        var aggregatedEstKeys = Set<String>()
+        var aggregatedPreserveUTCKeys = Set<String>()
+        var migratingIndicesByDay: [String: Set<Int>] = [:]
+        for ref in migrating {
+            migratingIndicesByDay[ref.srcDayKey, default: []].insert(ref.extraIndex)
+            guard let cand = candidates[ref] else { continue }
+            for (dstKey, dayIvs) in cand.single.intervalsByDay {
+                aggregatedWallByDay[dstKey, default: []].append(contentsOf: dayIvs)
+                aggregatedUTCByDay[dstKey, default: []].append(contentsOf: cand.single.utcIntervalsByDay[dstKey] ?? [])
+                if cand.hadPersistedUTC {
+                    aggregatedPreserveUTCKeys.insert(dstKey)
+                }
+            }
+            aggregatedEstKeys.formUnion(cand.single.estimatedDayKeys)
+        }
+
+        var changed = Set<String>()
+        var touchedKeys = Set<String>()
+
+        // Stage 3 (R6 M2): Clear ONLY verified migrating slots — DO NOT promote extraTimeLayers yet!
+        for (srcKey, indices) in migratingIndicesByDay {
+            guard var day = bucket[srcKey] else { continue }
+            if indices.contains(-1) {
+                day.timeSeconds = 0
+                day.timeIntervals = nil
+                day.utcIntervals = nil
+                day.timeZoneId = nil
+                day.timeIsEstimated = nil
+            }
+            if let layers = day.extraTimeLayers, !layers.isEmpty {
+                var remaining: [ArchivedTimeLayer] = []
+                remaining.reserveCapacity(layers.count)
+                for (idx, layer) in layers.enumerated() where !indices.contains(idx) {
+                    remaining.append(layer)
+                }
+                day.extraTimeLayers = remaining.isEmpty ? nil : remaining
+            }
+            bucket[srcKey] = day
+            touchedKeys.insert(srcKey)
+            changed.insert(srcKey)
+        }
+
+        // Stage 4: Write ALL migrated payloads cleanly into destination primary slots (preserving any remaining extraTimeLayers)!
+        for (dstKey, dayIvs) in aggregatedWallByDay where AppDate.isValidDayKey(dstKey) && !dayIvs.isEmpty {
+            let wallU = ExternalParsersLogic.unionDayIntervals(dayIvs)
+            let utcU = ExternalParsersLogic.unionUTCEpochIntervals(aggregatedUTCByDay[dstKey] ?? [])
+            guard wallU.totalSeconds > 0 || !wallU.intervals.isEmpty else { continue }
+            var stored = bucket[dstKey] ?? ArchivedDay()
+            let existingHadUTC = !(stored.utcIntervals?.isEmpty ?? true)
+            let keepPersistedUTC = aggregatedPreserveUTCKeys.contains(dstKey) || existingHadUTC
+            let dtu = DayTimeUsage(
+                intervals: wallU.intervals,
+                totalSeconds: max(wallU.totalSeconds, utcU.totalSeconds),
+                utcIntervals: keepPersistedUTC ? utcU.intervals : []
+            )
+            if stored.hasPrimaryTimeData, stored.timeZoneId == targetTimeZoneId {
+                var existing = DayTimeUsage(
+                    intervals: stored.timeIntervals ?? [],
+                    totalSeconds: stored.timeSeconds,
+                    utcIntervals: stored.utcIntervals ?? []
+                )
+                if keepPersistedUTC && existing.utcIntervals.isEmpty {
+                    existing = enrichUTCIfNeeded(existing, dayKey: dstKey, timeZoneId: targetTimeZoneId)
+                }
+                let merged = ExternalParsersLogic.selectAuthoritativeLocalDayTime(scanned: dtu, archived: existing) ?? dtu
+                stored.timeSeconds = merged.totalSeconds
+                stored.timeIntervals = merged.intervals.isEmpty ? nil : merged.intervals
+                stored.utcIntervals = keepPersistedUTC ? normalizedPersistedUTC(merged.utcIntervals) : nil
+                stored.timeZoneId = targetTimeZoneId
+                if aggregatedEstKeys.contains(dstKey) || stored.timeIsEstimated == true {
+                    stored.timeIsEstimated = true
+                }
+            } else {
+                stored.timeSeconds = dtu.totalSeconds
+                stored.timeIntervals = dtu.intervals.isEmpty ? nil : dtu.intervals
+                stored.utcIntervals = keepPersistedUTC ? normalizedPersistedUTC(dtu.utcIntervals) : nil
+                stored.timeZoneId = targetTimeZoneId
+                stored.timeIsEstimated = aggregatedEstKeys.contains(dstKey) ? true : nil
+            }
+            bucket[dstKey] = stored
+            touchedKeys.insert(dstKey)
+            changed.insert(dstKey)
+        }
+
+        // Stage 5: ONLY after all writes complete, promote remaining extraTimeLayers on emptied days and prune truly empty days!
+        for dk in touchedKeys {
+            guard var day = bucket[dk] else { continue }
+            promoteExtraLayerIfPrimaryEmpty(&day, preferredTimeZoneId: targetTimeZoneId)
+            if !day.hasAnyTimeData && day.models.isEmpty && (day.workspaces?.isEmpty ?? true) && day.cacheCliffs == 0 && day.cacheCliffCost == 0 {
+                bucket.removeValue(forKey: dk)
+            } else {
+                bucket[dk] = day
+            }
+        }
+
+        if !changed.isEmpty { data.sources[source] = bucket }
+        return changed
+    }
+
+    @discardableResult
+    public static func mergeTime(
+        _ time: TimeData?,
+        into data: inout UsageArchiveData,
+        for source: AgentSource = .antigravity,
+        timeZoneId: String? = nil,
+        scanStatus: SourceScanStatus = .complete,
+        coveredRange: (start: String, end: String)? = nil,
+        partialDayKeys: Set<String> = []
+    ) -> Set<String> {
+        let normTZ = timeZoneId.flatMap(CoreKit.nonEmpty)
         var changed: Set<String> = []
+
+        // Cross-day / cross-year / date-line TZ migration: ±2 days padded window (S1 + M1 + M2)!
+        if let tz = normTZ, scanStatus == .complete {
+            let migrateWindow: (start: String, end: String)? = {
+                if let cr = coveredRange, AppDate.isValidDayKey(cr.start), AppDate.isValidDayKey(cr.end) {
+                    let ps = ExternalParsersLogic.offsetDayKey(cr.start, byDays: -2) ?? cr.start
+                    let pe = ExternalParsersLogic.offsetDayKey(cr.end, byDays: 2) ?? cr.end
+                    return (ps, pe)
+                }
+                if let days = time?.days, !days.isEmpty {
+                    let validKeys = days.keys.filter { AppDate.isValidDayKey($0) && !partialDayKeys.contains($0) }
+                    if let lo = validKeys.min(), let hi = validKeys.max() {
+                        let ps = ExternalParsersLogic.offsetDayKey(lo, byDays: -2) ?? lo
+                        let pe = ExternalParsersLogic.offsetDayKey(hi, byDays: 2) ?? hi
+                        return (ps, pe)
+                    }
+                }
+                return nil
+            }()
+            if let win = migrateWindow {
+                changed.formUnion(migrateKnownTimeZoneDays(
+                    in: &data,
+                    for: source,
+                    toTimeZoneId: tz,
+                    withinPaddedRange: win,
+                    skipSourceDayKeys: partialDayKeys
+                ))
+            }
+        }
+
+        guard let time else { return changed }
         var bucket = data.sources[source] ?? [:]
-        for (key, dtu) in time.days where AppDate.isValidDayKey(key) && dtu.totalSeconds >= 0 && (dtu.totalSeconds > 0 || !dtu.intervals.isEmpty) {
+        for (key, dtu) in time.days where AppDate.isValidDayKey(key) && dtu.totalSeconds >= 0 && (dtu.totalSeconds > 0 || !dtu.intervals.isEmpty || !dtu.utcIntervals.isEmpty) {
+            let dayStatus: SourceScanStatus = (scanStatus != .complete || partialDayKeys.contains(key)) ? .partial : .complete
             var stored = bucket[key] ?? ArchivedDay()
-            if dtu.totalSeconds >= stored.timeSeconds {
-                let nextIntervals = (!dtu.intervals.isEmpty || stored.timeIntervals?.isEmpty != false) ? dtu.intervals : stored.timeIntervals
-                if stored.timeSeconds != dtu.totalSeconds || stored.timeIntervals != nextIntervals {
-                    (stored.timeSeconds, stored.timeIntervals) = (dtu.totalSeconds, nextIntervals)
+            var existing: DayTimeUsage? = stored.hasPrimaryTimeData
+                ? DayTimeUsage(intervals: stored.timeIntervals ?? [], totalSeconds: stored.timeSeconds, utcIntervals: stored.utcIntervals ?? [])
+                : nil
+
+            // M2 + P0-02 + R6 M1/M3 unified protection for any remaining non-target-TZ day:
+            if let existingVal = existing, let tz = normTZ, stored.timeZoneId != tz {
+                let dtuWallSecs = ExternalParsersLogic.unionDayIntervals(dtu.intervals).totalSeconds
+                let dtuUTCSecs = ExternalParsersLogic.unionUTCEpochIntervals(dtu.utcIntervals).totalSeconds
+                let dtuHasCompleteIntervals = (!dtu.intervals.isEmpty || !dtu.utcIntervals.isEmpty) && max(dtuWallSecs, dtuUTCSecs) >= min(86_400, dtu.totalSeconds)
+                if let storedTZ = stored.timeZoneId.flatMap(CoreKit.nonEmpty) {
+                    // P0-02: Known DIFFERENT timezone whose migration was blocked (collision, DST ambiguity, or cross-month guard)!
+                    // ONLY replace if `dayStatus == .complete` AND scanned absolute UTC intervals PROVE 100% coverage over `stored`'s exact UTC intervals!
+                    let storedUTC = resolveExactStoredUTCIntervals(dayKey: key, usage: existingVal, timeZoneId: storedTZ)
+                    let scannedUTC = (dayStatus == .complete) ? resolveExactIncomingUTCIntervals(dayKey: key, usage: dtu, timeZoneId: tz) : nil
+                    let provenUTCCovered: Bool = {
+                        guard let sUTC = storedUTC, let nUTC = scannedUTC, !sUTC.isEmpty else { return false }
+                        return ExternalParsersLogic.utcIntervalsCover(nUTC, target: sUTC)
+                    }()
+                    if !provenUTCCovered {
+                        if storedUTC != nil {
+                            // Preserve original unmigrated `stored` intact in primary slot AND store incoming `dtu` in `extraTimeLayers` (zero loss, idempotent)!
+                            if upsertExtraTimeLayer(dayKey: key, usage: dtu, timeZoneId: tz, isEstimated: dayStatus != .complete || !dtuHasCompleteIntervals, dayStatus: dayStatus, into: &stored) {
+                                bucket[key] = stored
+                                changed.insert(key)
+                            }
+                        } else {
+                            // R6 M3: Unconvertible shortfall / interval-less / DST-ambiguous `stored`:
+                            // Keep `stored` primary intact as estimated AND preserve any locatable incoming layer in `extraTimeLayers`!
+                            var didModify = false
+                            if stored.timeIsEstimated != true {
+                                stored.timeIsEstimated = true
+                                didModify = true
+                            }
+                            if !dtu.intervals.isEmpty || !dtu.utcIntervals.isEmpty {
+                                let resolvedInUTC = resolveExactIncomingUTCIntervals(dayKey: key, usage: dtu, timeZoneId: tz) ?? dtu.utcIntervals
+                                let locatableDTU = DayTimeUsage(intervals: dtu.intervals, totalSeconds: dtu.totalSeconds, utcIntervals: resolvedInUTC)
+                                if upsertExtraTimeLayer(dayKey: key, usage: locatableDTU, timeZoneId: tz, isEstimated: dayStatus != .complete || !dtuHasCompleteIntervals, dayStatus: dayStatus, into: &stored) {
+                                    didModify = true
+                                }
+                            } else {
+                                let nextSecs = min(86_400, max(stored.timeSeconds, dtu.totalSeconds))
+                                if stored.timeSeconds != nextSecs {
+                                    stored.timeSeconds = nextSecs
+                                    didModify = true
+                                }
+                            }
+                            if didModify {
+                                bucket[key] = stored
+                                changed.insert(key)
+                            }
+                        }
+                        continue
+                    }
+                } else {
+                    // v6 unknown-TZ (`stored.timeZoneId == nil`): ONLY replace when complete scan with complete intervals covers >= stored duration!
+                    let canReplaceUnknownTZ = (dayStatus == .complete) && dtuHasCompleteIntervals && (dtu.totalSeconds >= existingVal.totalSeconds)
+                    if !canReplaceUnknownTZ {
+                        let nextSecs = min(86_400, max(stored.timeSeconds, dtu.totalSeconds))
+                        if stored.timeSeconds != nextSecs || stored.timeIsEstimated != true {
+                            stored.timeSeconds = nextSecs
+                            stored.timeIsEstimated = true
+                            bucket[key] = stored
+                            changed.insert(key)
+                        }
+                        continue
+                    }
+                }
+            }
+
+            // R7/R8 P0-1 (symmetric): Even when `stored.timeZoneId == tz` (SAME timezone!), whenever EXACTLY ONE side
+            // is uniquely invertible to full-duration exact UTC and the other side is uninvertible (legacy fall-back
+            // ambiguity, shortfall, or interval-less), canonically keep the uninvertible record in primary with
+            // `timeIsEstimated = true` and preserve the exact-UTC record(s) in `extraTimeLayers` (idempotent across repeats & restarts)!
+            if let tz = normTZ, stored.timeZoneId == tz, let existingVal = existing {
+                let storedUTC = resolveExactStoredUTCIntervals(dayKey: key, usage: existingVal, timeZoneId: tz)
+                let incomingLocUTC = resolveExactIncomingUTCIntervals(dayKey: key, usage: dtu, timeZoneId: tz)
+                if storedUTC == nil, let inUTC = incomingLocUTC {
+                    let dtuWallSecs = ExternalParsersLogic.unionDayIntervals(dtu.intervals).totalSeconds
+                    let dtuUTCSecs = ExternalParsersLogic.unionUTCEpochIntervals(inUTC).totalSeconds
+                    let dtuComplete = (!dtu.intervals.isEmpty || !inUTC.isEmpty) && max(dtuWallSecs, dtuUTCSecs) >= min(86_400, dtu.totalSeconds)
+                    var didModify = false
+                    if stored.timeIsEstimated != true {
+                        stored.timeIsEstimated = true
+                        didModify = true
+                    }
+                    let locatableDTU = DayTimeUsage(intervals: dtu.intervals, totalSeconds: dtu.totalSeconds, utcIntervals: inUTC)
+                    if upsertExtraTimeLayer(dayKey: key, usage: locatableDTU, timeZoneId: tz, isEstimated: dayStatus != .complete || !dtuComplete, dayStatus: dayStatus, into: &stored) {
+                        didModify = true
+                    }
+                    if didModify {
+                        bucket[key] = stored
+                        changed.insert(key)
+                    }
+                    continue
+                } else if let sUTC = storedUTC, incomingLocUTC == nil {
+                    // R8 P0-1 reverse symmetry: `stored` is exact-UTC, incoming `dtu` is uninvertible same-TZ!
+                    let locatableStored = DayTimeUsage(intervals: existingVal.intervals, totalSeconds: existingVal.totalSeconds, utcIntervals: sUTC)
+                    _ = upsertExtraTimeLayer(dayKey: key, usage: locatableStored, timeZoneId: tz, isEstimated: stored.timeIsEstimated == true, into: &stored)
+                    let inIvs = dtu.intervals.isEmpty ? nil : ExternalParsersLogic.unionDayIntervals(dtu.intervals).intervals
+                    stored.timeSeconds = min(86_400, max(0, dtu.totalSeconds))
+                    stored.timeIntervals = inIvs
+                    stored.utcIntervals = nil
+                    stored.timeZoneId = tz
+                    stored.timeIsEstimated = true
                     bucket[key] = stored
                     changed.insert(key)
+                    continue
                 }
+            }
+
+            var incomingForMerge = dtu
+            if let tz = normTZ, stored.timeZoneId == tz, let ex = existing {
+                if !incomingForMerge.utcIntervals.isEmpty && ex.utcIntervals.isEmpty {
+                    existing = enrichUTCIfNeeded(ex, dayKey: key, timeZoneId: tz)
+                } else if incomingForMerge.utcIntervals.isEmpty && !ex.utcIntervals.isEmpty {
+                    incomingForMerge = enrichUTCIfNeeded(incomingForMerge, dayKey: key, timeZoneId: tz)
+                }
+            }
+
+            let nextUsage: DayTimeUsage
+            let nextTZ: String?
+            let nextEst: Bool?
+            if let tz = normTZ {
+                guard let auth = ExternalParsersLogic.selectAuthoritativeLocalDayTime(
+                    scanned: incomingForMerge,
+                    archived: existing,
+                    archivedTimeZoneId: stored.timeZoneId,
+                    currentTimeZoneId: tz
+                ) else { continue }
+                nextUsage = auth.usage
+                nextTZ = auth.timeZoneId ?? tz
+                // S2 + R8 P0-1: Preserve `timeIsEstimated` on same-TZ v7 archive until a complete, UTC-invertible measured scan covers 100% of retained intervals!
+                let prevEstSameTZ: Bool = {
+                    guard stored.timeZoneId == tz, stored.timeIsEstimated == true else { return false }
+                    guard let existing else { return false }
+                    guard resolveExactIncomingUTCIntervals(dayKey: key, usage: incomingForMerge, timeZoneId: tz) != nil else { return true }
+                    return !ExternalParsersLogic.measuredScanCoversArchivedDay(scanned: incomingForMerge, archived: existing, scanStatus: dayStatus)
+                }()
+                nextEst = (auth.isEstimated || prevEstSameTZ) ? true : nil
+            } else {
+                guard let chosen = ExternalParsersLogic.selectAuthoritativeLocalDayTime(scanned: incomingForMerge, archived: existing) else { continue }
+                nextUsage = chosen
+                nextTZ = stored.timeZoneId
+                nextEst = stored.timeIsEstimated
+            }
+            let nextIntervals: [ActiveInterval]? = nextUsage.intervals.isEmpty
+                ? ((normTZ != nil && stored.timeZoneId != normTZ) ? nil : ((stored.timeIntervals?.isEmpty ?? true) ? (dtu.intervals.isEmpty ? nil : dtu.intervals) : stored.timeIntervals))
+                : nextUsage.intervals
+            let nextUTCIntervals: [UTCEpochInterval]? = normalizedPersistedUTC(nextUsage.utcIntervals)
+            if stored.timeSeconds != nextUsage.totalSeconds
+                || stored.timeIntervals != nextIntervals
+                || stored.utcIntervals != nextUTCIntervals
+                || stored.timeZoneId != nextTZ
+                || stored.timeIsEstimated != nextEst {
+                stored.timeSeconds = nextUsage.totalSeconds
+                stored.timeIntervals = nextIntervals
+                stored.utcIntervals = nextUTCIntervals
+                stored.timeZoneId = nextTZ
+                stored.timeIsEstimated = nextEst
+                bucket[key] = stored
+                changed.insert(key)
+            }
+        }
+        if !changed.isEmpty { data.sources[source] = bucket }
+        return changed
+    }
+
+    /// Merges per-day v7 archived time entries (preserving `timeZoneId`, `utcIntervals`, `timeIsEstimated`, and `extraTimeLayers`,
+    /// applying safe UTC-timeline re-bucketing on timezone switch without cascading into unloaded months or duplicating mixed-TZ records)
+    /// (M2 + M3 + P0-02 + R6 M1/M3/M4/S1).
+    @discardableResult
+    public static func mergeArchivedDayTimeEntries(
+        from incoming: UsageArchiveData,
+        into data: inout UsageArchiveData,
+        for source: AgentSource,
+        monthPrefix: String? = nil,
+        sourceDayFilter: ((String) -> Bool)? = nil,
+        targetDayFilter: ((String) -> Bool)? = nil
+    ) -> Set<String> {
+        guard let inBucket = incoming.sources[source], !inBucket.isEmpty else { return [] }
+        var changed = Set<String>()
+
+        // Detect dominant incoming v7 timezone and safely migrate ONLY eligible source days whose entire converted
+        // result stays inside `effectiveTargetFilter` (M3 + R6 M4 + R6 S1)!
+        let dominantTZ: String? = inBucket
+            .filter { AppDate.isValidDayKey($0.key) && $0.value.hasPrimaryTimeData }
+            .sorted { $0.key > $1.key }
+            .compactMap { $0.value.timeZoneId.flatMap(CoreKit.nonEmpty) }
+            .first
+        if let tz = dominantTZ {
+            let effectiveTargetFilter: ((String) -> Bool)? = {
+                if let tf = targetDayFilter, let p = monthPrefix {
+                    return { $0.hasPrefix(p) && tf($0) }
+                }
+                if let tf = targetDayFilter { return tf }
+                return monthPrefix.map { p in { $0.hasPrefix(p) } }
+            }()
+            // R6 S1: Never migrate an existing day away from its TZ when `incoming` itself still carries that same `(dayKey, timeZoneId)`!
+            var skipKeys = Set<String>()
+            if let existingBucket = data.sources[source] {
+                for (dk, inDay) in inBucket where AppDate.isValidDayKey(dk) && inDay.hasPrimaryTimeData {
+                    if let inTZ = inDay.timeZoneId.flatMap(CoreKit.nonEmpty),
+                       let exTZ = existingBucket[dk]?.timeZoneId.flatMap(CoreKit.nonEmpty),
+                       inTZ == exTZ {
+                        skipKeys.insert(dk)
+                    }
+                }
+            }
+            changed.formUnion(migrateKnownTimeZoneDays(
+                in: &data,
+                for: source,
+                toTimeZoneId: tz,
+                withinPaddedRange: nil,
+                skipSourceDayKeys: skipKeys,
+                sourceDayFilter: sourceDayFilter,
+                targetDayFilter: effectiveTargetFilter
+            ))
+        }
+
+        var bucket = data.sources[source] ?? [:]
+        for (key, inDay) in inBucket where AppDate.isValidDayKey(key) {
+            if let p = monthPrefix, !key.hasPrefix(p) { continue }
+            let inIvs = inDay.timeIntervals ?? []
+            let inUTCIvs = inDay.utcIntervals ?? []
+            let inHasPrimary = inDay.hasPrimaryTimeData
+            let inExtraLayers = inDay.extraTimeLayers ?? []
+            guard inHasPrimary || !inExtraLayers.isEmpty else { continue }
+
+            var stored = bucket[key] ?? ArchivedDay()
+            if inHasPrimary {
+                let inUsage = DayTimeUsage(intervals: inIvs, totalSeconds: min(86_400, max(0, inDay.timeSeconds)), utcIntervals: inUTCIvs)
+                let inTZ = inDay.timeZoneId.flatMap(CoreKit.nonEmpty)
+                let inEst = (inDay.timeIsEstimated == true) || (inIvs.isEmpty && inUTCIvs.isEmpty && inDay.timeSeconds > 0)
+                var existing: DayTimeUsage? = stored.hasPrimaryTimeData
+                    ? DayTimeUsage(intervals: stored.timeIntervals ?? [], totalSeconds: stored.timeSeconds, utcIntervals: stored.utcIntervals ?? [])
+                    : nil
+
+                var didHandlePrimary = false
+                if let tz = inTZ {
+                    let inWallSecs = ExternalParsersLogic.unionDayIntervals(inUsage.intervals).totalSeconds
+                    let inUTCSecs = ExternalParsersLogic.unionUTCEpochIntervals(inUsage.utcIntervals).totalSeconds
+                    let inComplete = (!inUsage.intervals.isEmpty || !inUsage.utcIntervals.isEmpty) && max(inWallSecs, inUTCSecs) >= inUsage.totalSeconds
+                    let inUTC = (!inEst && inComplete) ? resolveExactIncomingUTCIntervals(dayKey: key, usage: inUsage, timeZoneId: tz) : nil
+
+                    // R6 S1: If `stored` does NOT already own `tz` and `inUsage`'s exact UTC intervals are ALREADY 100% covered
+                    // by previously migrated days in `bucket[key - 2d ... key + 2d]`, do not re-create a duplicate old-TZ day!
+                    if stored.timeZoneId != tz, let u = inUTC, isUTCCoveredInNearbyBucket(u, aroundDayKey: key, in: bucket) {
+                        didHandlePrimary = true
+                    } else if let existingVal = existing, stored.timeZoneId != tz {
+                        if let storedTZ = stored.timeZoneId.flatMap(CoreKit.nonEmpty) {
+                            // P0-02 + P0-03 + R6 M1/M3: Two DIFFERENT known TZs on same day key!
+                            let storedUTC = resolveExactStoredUTCIntervals(dayKey: key, usage: existingVal, timeZoneId: storedTZ)
+                            let provenUTCCovered: Bool = {
+                                guard let sUTC = storedUTC, let nUTC = inUTC, !sUTC.isEmpty else { return false }
+                                return ExternalParsersLogic.utcIntervalsCover(nUTC, target: sUTC)
+                            }()
+                            if provenUTCCovered {
+                                stored.timeSeconds = inUsage.totalSeconds
+                                stored.timeIntervals = inUsage.intervals.isEmpty ? nil : inUsage.intervals
+                                stored.utcIntervals = normalizedPersistedUTC(inUsage.utcIntervals)
+                                stored.timeZoneId = tz
+                                stored.timeIsEstimated = nil
+                                changed.insert(key)
+                            } else if storedUTC != nil {
+                                // Keep existing unmigrated primary intact AND store incoming TZ layer losslessly in `extraTimeLayers`!
+                                if upsertExtraTimeLayer(dayKey: key, usage: inUsage, timeZoneId: tz, isEstimated: inEst, into: &stored) {
+                                    changed.insert(key)
+                                }
+                            } else {
+                                // R6 M3: Unconvertible/shortfall/ambiguous known-TZ stored record:
+                                // Preserve primary as estimated AND retain locatable incoming layer in `extraTimeLayers`!
+                                if stored.timeIsEstimated != true {
+                                    stored.timeIsEstimated = true
+                                    changed.insert(key)
+                                }
+                                if !inUsage.intervals.isEmpty || !inUsage.utcIntervals.isEmpty {
+                                    let resolvedInUTC = resolveExactIncomingUTCIntervals(dayKey: key, usage: inUsage, timeZoneId: tz) ?? inUsage.utcIntervals
+                                    let locatableIn = DayTimeUsage(intervals: inUsage.intervals, totalSeconds: inUsage.totalSeconds, utcIntervals: resolvedInUTC)
+                                    if upsertExtraTimeLayer(dayKey: key, usage: locatableIn, timeZoneId: tz, isEstimated: inEst, into: &stored) {
+                                        changed.insert(key)
+                                    }
+                                } else {
+                                    let bounded = min(86_400, max(stored.timeSeconds, inUsage.totalSeconds))
+                                    if stored.timeSeconds != bounded {
+                                        stored.timeSeconds = bounded
+                                        changed.insert(key)
+                                    }
+                                }
+                            }
+                            didHandlePrimary = true
+                        } else {
+                            // Unknown-TZ (v6) existing vs known-TZ incoming: replace only when complete incoming >= existing!
+                            if !inEst && inComplete && inUsage.totalSeconds >= existingVal.totalSeconds {
+                                stored.timeSeconds = inUsage.totalSeconds
+                                stored.timeIntervals = inUsage.intervals.isEmpty ? nil : inUsage.intervals
+                                stored.utcIntervals = normalizedPersistedUTC(inUsage.utcIntervals)
+                                stored.timeZoneId = tz
+                                stored.timeIsEstimated = nil
+                                changed.insert(key)
+                            } else {
+                                let bounded = min(86_400, max(stored.timeSeconds, inUsage.totalSeconds))
+                                if stored.timeSeconds != bounded || stored.timeIsEstimated != true {
+                                    stored.timeSeconds = bounded
+                                    stored.timeIsEstimated = true
+                                    changed.insert(key)
+                                }
+                            }
+                            didHandlePrimary = true
+                        }
+                    } else {
+                        // R7/R8 P0-1 (symmetric): Same-TZ where exactly one side is exact-UTC and the other is uninvertible!
+                        // Canonically place the uninvertible record in primary (`timeIsEstimated = true`) and union exact-UTC record(s) in `extraTimeLayers`!
+                        let sameTZStoredUTC: [UTCEpochInterval]? = (stored.timeZoneId == tz)
+                            ? existing.flatMap { resolveExactStoredUTCIntervals(dayKey: key, usage: $0, timeZoneId: tz) }
+                            : nil
+                        let sameTZIncomingUTC: [UTCEpochInterval]? = (stored.timeZoneId == tz)
+                            ? resolveExactIncomingUTCIntervals(dayKey: key, usage: inUsage, timeZoneId: tz)
+                            : nil
+                        if stored.timeZoneId == tz,
+                           existing != nil,
+                           sameTZStoredUTC == nil,
+                           let inLocUTC = sameTZIncomingUTC {
+                            if stored.timeIsEstimated != true {
+                                stored.timeIsEstimated = true
+                                changed.insert(key)
+                            }
+                            let locatableIn = DayTimeUsage(intervals: inUsage.intervals, totalSeconds: inUsage.totalSeconds, utcIntervals: inLocUTC)
+                            if upsertExtraTimeLayer(dayKey: key, usage: locatableIn, timeZoneId: tz, isEstimated: inEst, into: &stored) {
+                                changed.insert(key)
+                            }
+                            didHandlePrimary = true
+                        } else if stored.timeZoneId == tz,
+                                  let existingVal = existing,
+                                  let sUTC = sameTZStoredUTC,
+                                  sameTZIncomingUTC == nil {
+                            // R8 P0-1 reverse symmetry: existing primary is exact-UTC, incoming primary is uninvertible same-TZ!
+                            let locatableStored = DayTimeUsage(intervals: existingVal.intervals, totalSeconds: existingVal.totalSeconds, utcIntervals: sUTC)
+                            _ = upsertExtraTimeLayer(dayKey: key, usage: locatableStored, timeZoneId: tz, isEstimated: stored.timeIsEstimated == true, into: &stored)
+                            let inIvsNorm = inUsage.intervals.isEmpty ? nil : ExternalParsersLogic.unionDayIntervals(inUsage.intervals).intervals
+                            stored.timeSeconds = inUsage.totalSeconds
+                            stored.timeIntervals = inIvsNorm
+                            stored.utcIntervals = nil
+                            stored.timeZoneId = tz
+                            stored.timeIsEstimated = true
+                            changed.insert(key)
+                            didHandlePrimary = true
+                        } else {
+                            var inForMerge = inUsage
+                            if stored.timeZoneId == tz, let ex = existing {
+                                if !inForMerge.utcIntervals.isEmpty && ex.utcIntervals.isEmpty {
+                                    existing = enrichUTCIfNeeded(ex, dayKey: key, timeZoneId: tz)
+                                } else if inForMerge.utcIntervals.isEmpty && !ex.utcIntervals.isEmpty {
+                                    inForMerge = enrichUTCIfNeeded(inForMerge, dayKey: key, timeZoneId: tz)
+                                }
+                            }
+                            if let auth = ExternalParsersLogic.selectAuthoritativeLocalDayTime(
+                                scanned: inForMerge,
+                                archived: existing,
+                                archivedTimeZoneId: stored.timeZoneId,
+                                currentTimeZoneId: tz
+                            ) {
+                                let nextTZ = auth.timeZoneId ?? tz
+                                let prevEstKept: Bool = {
+                                    guard stored.timeZoneId == tz, stored.timeIsEstimated == true, let existing else { return false }
+                                    if inEst { return true }
+                                    guard resolveExactIncomingUTCIntervals(dayKey: key, usage: inForMerge, timeZoneId: tz) != nil else { return true }
+                                    return !ExternalParsersLogic.measuredScanCoversArchivedDay(scanned: inForMerge, archived: existing, scanStatus: .complete)
+                                }()
+                                let nextEst: Bool? = (auth.isEstimated || inEst || prevEstKept) ? true : nil
+                                let nextIntervals: [ActiveInterval]? = auth.usage.intervals.isEmpty ? nil : auth.usage.intervals
+                                let nextUTC: [UTCEpochInterval]? = normalizedPersistedUTC(auth.usage.utcIntervals)
+                                if stored.timeSeconds != auth.usage.totalSeconds
+                                    || stored.timeIntervals != nextIntervals
+                                    || stored.utcIntervals != nextUTC
+                                    || stored.timeZoneId != nextTZ
+                                    || stored.timeIsEstimated != nextEst {
+                                    stored.timeSeconds = auth.usage.totalSeconds
+                                    stored.timeIntervals = nextIntervals
+                                    stored.utcIntervals = nextUTC
+                                    stored.timeZoneId = nextTZ
+                                    stored.timeIsEstimated = nextEst
+                                    changed.insert(key)
+                                }
+                                didHandlePrimary = true
+                            }
+                        }
+                    }
+                } else {
+                    // Incoming unknown-TZ (v6 `inTZ == nil`):
+                    if let existing {
+                        if stored.timeZoneId != nil {
+                            // Known-TZ existing vs unknown-TZ incoming (M3)
+                            if inUsage.totalSeconds > existing.totalSeconds {
+                                stored.timeSeconds = min(86_400, inUsage.totalSeconds)
+                                stored.timeIntervals = inUsage.intervals.isEmpty ? nil : inUsage.intervals
+                                stored.utcIntervals = nil
+                                stored.timeZoneId = nil
+                                stored.timeIsEstimated = true
+                                changed.insert(key)
+                            } else if stored.timeIsEstimated != true {
+                                stored.timeIsEstimated = true
+                                changed.insert(key)
+                            }
+                        } else {
+                            // P1-01: Unknown-TZ vs Unknown-TZ — NEVER blindly union differing wall-clock frames!
+                            // Preserve exact equality if identical; otherwise take conservative max keeping dominant record's traceable intervals & timeIsEstimated = true!
+                            let sameIvs = existing.intervals == inUsage.intervals
+                            let sameSecs = existing.totalSeconds == inUsage.totalSeconds
+                            if !(sameIvs && sameSecs) {
+                                if inUsage.totalSeconds > existing.totalSeconds {
+                                    stored.timeSeconds = min(86_400, inUsage.totalSeconds)
+                                    stored.timeIntervals = inUsage.intervals.isEmpty ? nil : inUsage.intervals
+                                    stored.utcIntervals = nil
+                                    stored.timeZoneId = nil
+                                    stored.timeIsEstimated = true
+                                    changed.insert(key)
+                                } else if stored.timeIsEstimated != true {
+                                    stored.timeIsEstimated = true
+                                    changed.insert(key)
+                                }
+                            } else if inEst && stored.timeIsEstimated != true {
+                                stored.timeIsEstimated = true
+                                changed.insert(key)
+                            }
+                        }
+                    } else {
+                        stored.timeSeconds = inUsage.totalSeconds
+                        stored.timeIntervals = inUsage.intervals.isEmpty ? nil : inUsage.intervals
+                        stored.utcIntervals = nil
+                        stored.timeZoneId = nil
+                        stored.timeIsEstimated = inEst ? true : nil
+                        changed.insert(key)
+                    }
+                    didHandlePrimary = true
+                }
+                _ = didHandlePrimary
+            }
+
+            // Preserve any incoming `extraTimeLayers` idempotently (deduping against primary & nearby migrated days)!
+            for layer in inExtraLayers {
+                let lUsage = DayTimeUsage(intervals: layer.timeIntervals ?? [], totalSeconds: layer.timeSeconds, utcIntervals: layer.utcIntervals ?? [])
+                let lTZ = layer.timeZoneId.flatMap(CoreKit.nonEmpty)
+                let lEst = (layer.timeIsEstimated == true) || ((layer.timeIntervals?.isEmpty ?? true) && (layer.utcIntervals?.isEmpty ?? true) && layer.timeSeconds > 0)
+                if let tz = lTZ,
+                   !lEst,
+                   stored.timeZoneId != tz,
+                   let lUTC = resolveExactIncomingUTCIntervals(dayKey: key, usage: lUsage, timeZoneId: tz),
+                   isUTCCoveredInNearbyBucket(lUTC, aroundDayKey: key, in: bucket) {
+                    continue
+                }
+                if let tz = lTZ, stored.timeZoneId == tz {
+                    var existing = DayTimeUsage(intervals: stored.timeIntervals ?? [], totalSeconds: stored.timeSeconds, utcIntervals: stored.utcIntervals ?? [])
+                    let storedUTC = resolveExactStoredUTCIntervals(dayKey: key, usage: existing, timeZoneId: tz)
+                    let layerLocUTC = resolveExactIncomingUTCIntervals(dayKey: key, usage: lUsage, timeZoneId: tz)
+                    if storedUTC == nil, let lUTC = layerLocUTC {
+                        // R7 P0-1: Do NOT fold an exact-UTC extra layer back into an uninvertible same-TZ primary!
+                        if stored.timeIsEstimated != true {
+                            stored.timeIsEstimated = true
+                            changed.insert(key)
+                        }
+                        let locatableLayer = DayTimeUsage(intervals: lUsage.intervals, totalSeconds: lUsage.totalSeconds, utcIntervals: lUTC)
+                        if upsertExtraTimeLayer(dayKey: key, usage: locatableLayer, timeZoneId: tz, isEstimated: lEst, into: &stored) {
+                            changed.insert(key)
+                        }
+                    } else if let sUTC = storedUTC, layerLocUTC == nil {
+                        // R8 P0-1 reverse symmetry on `inExtraLayers`: do NOT fold an uninvertible extra layer into an exact-UTC primary!
+                        let locatableStored = DayTimeUsage(intervals: existing.intervals, totalSeconds: existing.totalSeconds, utcIntervals: sUTC)
+                        _ = upsertExtraTimeLayer(dayKey: key, usage: locatableStored, timeZoneId: tz, isEstimated: stored.timeIsEstimated == true, into: &stored)
+                        let lIvsNorm = lUsage.intervals.isEmpty ? nil : ExternalParsersLogic.unionDayIntervals(lUsage.intervals).intervals
+                        stored.timeSeconds = lUsage.totalSeconds
+                        stored.timeIntervals = lIvsNorm
+                        stored.utcIntervals = nil
+                        stored.timeZoneId = tz
+                        stored.timeIsEstimated = true
+                        changed.insert(key)
+                    } else {
+                        var lForMerge = lUsage
+                        if !lForMerge.utcIntervals.isEmpty && existing.utcIntervals.isEmpty {
+                            existing = enrichUTCIfNeeded(existing, dayKey: key, timeZoneId: tz)
+                        } else if lForMerge.utcIntervals.isEmpty && !existing.utcIntervals.isEmpty {
+                            lForMerge = enrichUTCIfNeeded(lForMerge, dayKey: key, timeZoneId: tz)
+                        }
+                        if let merged = ExternalParsersLogic.selectAuthoritativeLocalDayTime(scanned: lForMerge, archived: existing) {
+                            let nextIvs: [ActiveInterval]? = merged.intervals.isEmpty ? nil : merged.intervals
+                            let nextUTC: [UTCEpochInterval]? = normalizedPersistedUTC(merged.utcIntervals)
+                            let nextEst: Bool? = (lEst || stored.timeIsEstimated == true) ? true : nil
+                            if stored.timeSeconds != merged.totalSeconds || stored.timeIntervals != nextIvs || stored.utcIntervals != nextUTC || stored.timeIsEstimated != nextEst {
+                                stored.timeSeconds = merged.totalSeconds
+                                stored.timeIntervals = nextIvs
+                                stored.utcIntervals = nextUTC
+                                stored.timeIsEstimated = nextEst
+                                changed.insert(key)
+                            }
+                        }
+                    }
+                } else if !stored.hasAnyTimeData {
+                    stored.timeSeconds = layer.timeSeconds
+                    stored.timeIntervals = layer.timeIntervals
+                    stored.utcIntervals = layer.utcIntervals
+                    stored.timeZoneId = lTZ
+                    stored.timeIsEstimated = lEst ? true : nil
+                    changed.insert(key)
+                } else {
+                    if upsertExtraTimeLayer(dayKey: key, usage: lUsage, timeZoneId: lTZ, isEstimated: lEst, into: &stored) {
+                        changed.insert(key)
+                    }
+                }
+            }
+            if stored.hasAnyTimeData || !stored.models.isEmpty || !(stored.workspaces?.isEmpty ?? true) || stored.cacheCliffs > 0 || stored.cacheCliffCost > 0 {
+                bucket[key] = stored
             }
         }
         if !changed.isEmpty { data.sources[source] = bucket }
@@ -421,6 +1588,126 @@ public enum UsageArchiveLogic {
             }
         }
         return out
+    }
+
+    public static func timeDaysInRange(
+        _ data: UsageArchiveData,
+        startDayKey: String,
+        endDayKey: String,
+        source: AgentSource
+    ) -> [String: DayTimeUsage] {
+        guard AppDate.isValidDayKey(startDayKey), AppDate.isValidDayKey(endDayKey), startDayKey <= endDayKey else { return [:] }
+        var out: [String: DayTimeUsage] = [:]
+        for (key, day) in data.sources[source] ?? [:]
+        where AppDate.isValidDayKey(key) && key >= startDayKey && key <= endDayKey {
+            let ivs = day.timeIntervals ?? []
+            let utcIvs = day.utcIntervals ?? []
+            if day.timeSeconds > 0 || !ivs.isEmpty || !utcIvs.isEmpty {
+                out[key] = DayTimeUsage(intervals: ivs, totalSeconds: min(86_400, max(0, day.timeSeconds)), utcIntervals: utcIvs)
+            }
+        }
+        return out
+    }
+
+    public static func yearTimeDays(_ data: UsageArchiveData, year: Int, source: AgentSource) -> [String: DayTimeUsage] {
+        guard (1970...9998).contains(year) else { return [:] }
+        let prefix = String(format: "%04d-", year)
+        var out: [String: DayTimeUsage] = [:]
+        for (key, day) in data.sources[source] ?? [:] where key.hasPrefix(prefix) && AppDate.isValidDayKey(key) {
+            let ivs = day.timeIntervals ?? []
+            let utcIvs = day.utcIntervals ?? []
+            if day.timeSeconds > 0 || !ivs.isEmpty || !utcIvs.isEmpty {
+                out[key] = DayTimeUsage(intervals: ivs, totalSeconds: min(86_400, max(0, day.timeSeconds)), utcIntervals: utcIvs)
+            }
+        }
+        return out
+    }
+
+    /// Extracts ALL detailed time entries (primary + `extraTimeLayers`, including persisted `utcIntervals`) for `source` across every valid day in `data`.
+    public static func archivedDayTimeEntries(
+        _ data: UsageArchiveData,
+        source: AgentSource
+    ) -> [String: ArchivedDayTimeEntry] {
+        var out: [String: ArchivedDayTimeEntry] = [:]
+        for (key, day) in data.sources[source] ?? [:] where AppDate.isValidDayKey(key) && day.hasAnyTimeData {
+            let ivs = day.timeIntervals ?? []
+            let utcIvs = day.utcIntervals ?? []
+            let usage = DayTimeUsage(intervals: ivs, totalSeconds: min(86_400, max(0, day.timeSeconds)), utcIntervals: utcIvs)
+            out[key] = ArchivedDayTimeEntry(
+                usage: usage,
+                timeZoneId: day.timeZoneId,
+                isEstimated: (day.timeIsEstimated == true) || (ivs.isEmpty && utcIvs.isEmpty && day.timeSeconds > 0),
+                extraLayers: day.extraTimeLayers ?? []
+            )
+        }
+        return out
+    }
+
+    public static func timeDaysDetailedInRange(
+        _ data: UsageArchiveData,
+        startDayKey: String,
+        endDayKey: String,
+        source: AgentSource
+    ) -> [String: ArchivedDayTimeEntry] {
+        guard AppDate.isValidDayKey(startDayKey), AppDate.isValidDayKey(endDayKey), startDayKey <= endDayKey else { return [:] }
+        var out: [String: ArchivedDayTimeEntry] = [:]
+        for (key, day) in data.sources[source] ?? [:]
+        where AppDate.isValidDayKey(key) && key >= startDayKey && key <= endDayKey && day.hasAnyTimeData {
+            let ivs = day.timeIntervals ?? []
+            let utcIvs = day.utcIntervals ?? []
+            let usage = DayTimeUsage(intervals: ivs, totalSeconds: min(86_400, max(0, day.timeSeconds)), utcIntervals: utcIvs)
+            out[key] = ArchivedDayTimeEntry(
+                usage: usage,
+                timeZoneId: day.timeZoneId,
+                isEstimated: (day.timeIsEstimated == true) || (ivs.isEmpty && utcIvs.isEmpty && day.timeSeconds > 0),
+                extraLayers: day.extraTimeLayers ?? []
+            )
+        }
+        return out
+    }
+
+    public static func yearTimeDaysDetailed(_ data: UsageArchiveData, year: Int, source: AgentSource) -> [String: ArchivedDayTimeEntry] {
+        guard (1970...9998).contains(year) else { return [:] }
+        let prefix = String(format: "%04d-", year)
+        var out: [String: ArchivedDayTimeEntry] = [:]
+        for (key, day) in data.sources[source] ?? [:] where key.hasPrefix(prefix) && AppDate.isValidDayKey(key) && day.hasAnyTimeData {
+            let ivs = day.timeIntervals ?? []
+            let utcIvs = day.utcIntervals ?? []
+            let usage = DayTimeUsage(intervals: ivs, totalSeconds: min(86_400, max(0, day.timeSeconds)), utcIntervals: utcIvs)
+            out[key] = ArchivedDayTimeEntry(
+                usage: usage,
+                timeZoneId: day.timeZoneId,
+                isEstimated: (day.timeIsEstimated == true) || (ivs.isEmpty && utcIvs.isEmpty && day.timeSeconds > 0),
+                extraLayers: day.extraTimeLayers ?? []
+            )
+        }
+        return out
+    }
+
+    /// Reads detailed time entries across a ±2-day padded window `[start-2d ... end+2d]`
+    /// so cross-midnight, cross-year, and International Date Line (`UTC-11` ↔ `UTC+14`) timezone re-bucketing sees all boundary intervals (P0-01 + S1).
+    public static func timeDaysDetailedPadded(
+        _ data: UsageArchiveData,
+        startDayKey: String,
+        endDayKey: String,
+        source: AgentSource
+    ) -> [String: ArchivedDayTimeEntry] {
+        guard AppDate.isValidDayKey(startDayKey), AppDate.isValidDayKey(endDayKey), startDayKey <= endDayKey else { return [:] }
+        let ps = ExternalParsersLogic.offsetDayKey(startDayKey, byDays: -2) ?? startDayKey
+        let pe = ExternalParsersLogic.offsetDayKey(endDayKey, byDays: 2) ?? endDayKey
+        return timeDaysDetailedInRange(data, startDayKey: ps, endDayKey: pe, source: source)
+    }
+
+    /// Reads detailed time entries across `[(year-1)-12-30 ... (year+1)-01-02]` for cross-year & date-line TZ re-bucketing (P0-01 + S1).
+    public static func yearTimeDaysDetailedPadded(
+        _ data: UsageArchiveData,
+        year: Int,
+        source: AgentSource
+    ) -> [String: ArchivedDayTimeEntry] {
+        guard (1970...9998).contains(year) else { return [:] }
+        let startKey = String(format: "%04d-01-01", year)
+        let endKey = String(format: "%04d-12-31", year)
+        return timeDaysDetailedPadded(data, startDayKey: startKey, endDayKey: endKey, source: source)
     }
 
     public static func yearSeconds(_ data: UsageArchiveData, year: Int, sources: Set<AgentSource> = [.antigravity]) -> [String: Int] {
@@ -841,6 +2128,146 @@ public enum MultiDeviceArchiveLogic {
             }
         }
         return UsageArchiveData(schemaVersion: UsageArchiveData.currentSchema, sources: combinedSources)
+    }
+
+    // MARK: Scoped Remote Device Provenance & Workspace Truncation Evidence
+
+    private static func archivedDayHasUsage(_ d: ArchivedDay) -> Bool {
+        d.models.values.contains { $0.totalTokens > 0 || $0.messages > 0 || CoreKit.nonNeg($0.cost) > 0 }
+    }
+
+    private static func archivedDayHasTime(_ d: ArchivedDay) -> Bool {
+        d.timeSeconds > 0 || !(d.timeIntervals?.isEmpty ?? true)
+    }
+
+    /// Returns the exact set of non-excluded remote device IDs that contributed usage OR time data
+    /// for `sources` matching `dayFilter`.
+    public static func contributingRemoteDeviceIds(
+        remoteDevices: [String: UsageArchiveData],
+        sources: Set<AgentSource>,
+        excludingDeviceIds: Set<String> = [],
+        includeTime: Bool = true,
+        includeUsage: Bool = true,
+        dayFilter: (String) -> Bool
+    ) -> Set<String> {
+        guard !sources.isEmpty else { return [] }
+        var ids = Set<String>()
+        for (deviceId, shard) in remoteDevices where !excludingDeviceIds.contains(deviceId) && !shard.isEmpty {
+            var matched = false
+            for src in sources where !matched {
+                for (key, day) in shard.sources[src] ?? [:] where AppDate.isValidDayKey(key) && dayFilter(key) {
+                    if (includeUsage && archivedDayHasUsage(day)) || (includeTime && archivedDayHasTime(day)) {
+                        matched = true
+                        break
+                    }
+                }
+            }
+            if matched { ids.insert(deviceId) }
+        }
+        return ids
+    }
+
+    public static func contributingRemoteDeviceIdsForMonth(
+        remoteDevices: [String: UsageArchiveData],
+        yearMonth: String,
+        sources: Set<AgentSource>,
+        excludingDeviceIds: Set<String> = []
+    ) -> Set<String> {
+        guard AppDate.isValidMonthKey(yearMonth) else { return [] }
+        let prefix = yearMonth + "-"
+        return contributingRemoteDeviceIds(
+            remoteDevices: remoteDevices,
+            sources: sources,
+            excludingDeviceIds: excludingDeviceIds,
+            includeTime: true,
+            includeUsage: true,
+            dayFilter: { $0.hasPrefix(prefix) }
+        )
+    }
+
+    public static func contributingRemoteDeviceIdsInRange(
+        remoteDevices: [String: UsageArchiveData],
+        startDayKey: String,
+        endDayKey: String,
+        sources: Set<AgentSource>,
+        excludingDeviceIds: Set<String> = [],
+        includeTime: Bool = false
+    ) -> Set<String> {
+        guard AppDate.isValidDayKey(startDayKey), AppDate.isValidDayKey(endDayKey), startDayKey <= endDayKey else { return [] }
+        return contributingRemoteDeviceIds(
+            remoteDevices: remoteDevices,
+            sources: sources,
+            excludingDeviceIds: excludingDeviceIds,
+            includeTime: includeTime,
+            includeUsage: true,
+            dayFilter: { $0 >= startDayKey && $0 <= endDayKey }
+        )
+    }
+
+    public static func contributingRemoteDeviceIdsForYearTime(
+        remoteDevices: [String: UsageArchiveData],
+        year: Int,
+        sources: Set<AgentSource>,
+        excludingDeviceIds: Set<String> = []
+    ) -> Set<String> {
+        guard (1970...9998).contains(year) else { return [] }
+        let prefix = String(format: "%04d-", year)
+        return contributingRemoteDeviceIds(
+            remoteDevices: remoteDevices,
+            sources: sources,
+            excludingDeviceIds: excludingDeviceIds,
+            includeTime: true,
+            includeUsage: false,
+            dayFilter: { $0.hasPrefix(prefix) }
+        )
+    }
+
+    /// Inspects remote device shards for one source & day predicate to report:
+    /// - unique contributing remote device IDs (usage),
+    /// - whether any remote device had >= 5 workspaces (top-5 truncated),
+    /// - whether any remote device contributed cost without workspace attribution (e.g. legacy v4 shard).
+    public static func remoteWorkspaceCoverage(
+        remoteDevices: [String: UsageArchiveData],
+        source: AgentSource,
+        excludingDeviceIds: Set<String> = [],
+        dayFilter: (String) -> Bool
+    ) -> (deviceIds: Set<String>, hasTruncatedWorkspaces: Bool, hasUnattributedCost: Bool) {
+        var deviceIds = Set<String>()
+        var truncated = false
+        var unattributed = false
+        for (deviceId, shard) in remoteDevices where !excludingDeviceIds.contains(deviceId) && !shard.isEmpty {
+            guard let srcDays = shard.sources[source], !srcDays.isEmpty else { continue }
+            var devCost = 0.0
+            var devHasUsage = false
+            var devWsNames = Set<String>()
+            var devWsCost = 0.0
+            for (key, day) in srcDays where AppDate.isValidDayKey(key) && dayFilter(key) {
+                if archivedDayHasUsage(day) {
+                    devHasUsage = true
+                    let dayCost = CoreKit.nonNeg(day.totalCost)
+                    devCost += dayCost
+                    if let wsMap = day.workspaces, !wsMap.isEmpty {
+                        if wsMap.count >= 5 { truncated = true }
+                        var dayWsSum = 0.0
+                        for (name, w) in wsMap where CoreKit.nonEmpty(name) != nil {
+                            devWsNames.insert(name)
+                            dayWsSum += CoreKit.nonNeg(w.cost)
+                        }
+                        devWsCost += dayWsSum
+                        // Detect BOTH zero workspace attribution AND partial positive unattributed cost (M6, allowing $0.002 quantization tolerance).
+                        if dayCost > 0.002 && (dayWsSum + 0.002) < dayCost { unattributed = true }
+                    } else if dayCost > 0.002 {
+                        unattributed = true
+                    }
+                }
+            }
+            if devHasUsage {
+                deviceIds.insert(deviceId)
+                if devWsNames.count >= 5 { truncated = true }
+                if devCost > 0.002 && (devWsCost + 0.002) < devCost { unattributed = true }
+            }
+        }
+        return (deviceIds, truncated, unattributed)
     }
 
     // MARK: Remote-Only Queries

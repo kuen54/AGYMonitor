@@ -80,13 +80,15 @@ public struct ReplaySegment: Equatable, Identifiable, Sendable {
     public let decodeSec: Double
     public let toolName: String?
     public let isError: Bool
+    public let isSyntheticManifestOnly: Bool
     public let digest: ReplayStepDigest?
     public var durationSec: Double { max(0, endSec - startSec) }
     public init(
         id: String, kind: ReplaySegmentKind, startSec: Double, endSec: Double, stepCount: Int,
         errorCount: Int = 0, estimatedCostUSD: Double = 0, label: String? = nil,
         thinkingTokens: Int = 0, ttftSec: Double = 0, decodeSec: Double = 0,
-        toolName: String? = nil, isError: Bool = false, digest: ReplayStepDigest? = nil
+        toolName: String? = nil, isError: Bool = false, isSyntheticManifestOnly: Bool = false,
+        digest: ReplayStepDigest? = nil
     ) {
         (self.id, self.kind, self.startSec, self.endSec, self.stepCount, self.errorCount, self.estimatedCostUSD, self.label) =
             (id, kind, startSec, endSec, stepCount, errorCount, estimatedCostUSD, label)
@@ -95,6 +97,7 @@ public struct ReplaySegment: Equatable, Identifiable, Sendable {
         self.decodeSec = CoreKit.nonNeg(decodeSec)
         self.toolName = CoreKit.nonEmpty(toolName)
         self.isError = isError
+        self.isSyntheticManifestOnly = isSyntheticManifestOnly
         self.digest = digest
     }
 }
@@ -105,8 +108,116 @@ public struct ReplayBeamEvent: Equatable, Identifiable, Sendable {
     public let fromTrackId, toTrackId: String
     public let kind: ReplayBeamKind
     public let summary: String
-    public init(id: String, timestampSec: Double, fromTrackId: String, toTrackId: String, kind: ReplayBeamKind, summary: String) {
+    public let delegationChildSource: AgentSource?
+    public let delegationJobId: String?
+    public let delegationRound: Int?
+    public let hasVerifiableRoundDispatch: Bool
+
+    public init(
+        id: String,
+        timestampSec: Double,
+        fromTrackId: String,
+        toTrackId: String,
+        kind: ReplayBeamKind,
+        summary: String,
+        delegationChildSource: AgentSource? = nil,
+        delegationJobId: String? = nil,
+        delegationRound: Int? = nil,
+        hasVerifiableRoundDispatch: Bool = true
+    ) {
         (self.id, self.timestampSec, self.fromTrackId, self.toTrackId, self.kind, self.summary) = (id, timestampSec, fromTrackId, toTrackId, kind, summary)
+        self.delegationChildSource = delegationChildSource
+        self.delegationJobId = delegationJobId.flatMap(CoreKit.nonEmpty)
+        self.delegationRound = delegationRound.flatMap { $0 > 0 ? $0 : nil }
+        self.hasVerifiableRoundDispatch = hasVerifiableRoundDispatch
+    }
+}
+
+/// Source-qualified identity for a live/indexed session across harnesses.
+/// Never colon-joins or splits generic raw IDs (valid session tokens may contain `:`).
+public struct SessionKey: Codable, Hashable, Equatable, Sendable {
+    public let source: AgentSource
+    public let rawId: String
+
+    public init(source: AgentSource, rawId: String) {
+        self.source = source
+        self.rawId = rawId
+    }
+
+    /// Canonical Black Box Replay mission ID at the Replay boundary (`bare`, `cdx:`, `cc:`).
+    public var replayMissionId: String {
+        ReplayLogic.replaySessionKey(source: source, sessionId: rawId)
+    }
+}
+
+/// Stable cross-harness identity for a single delegation round (excludes pid, title, rank, temp threadId).
+public struct DelegationKey: Codable, Hashable, Equatable, Sendable {
+    public let childSource: AgentSource
+    public let jobId: String
+    public let round: Int
+
+    public init(childSource: AgentSource, jobId: String, round: Int) {
+        self.childSource = childSource
+        self.jobId = CoreKit.trim(jobId)
+        self.round = max(1, round)
+    }
+}
+
+public struct ReplayDelegationTarget: Equatable, Hashable, Sendable {
+    public let delegationKey: DelegationKey
+    public let primaryMissionId: String?
+    public let fallbackMissionId: String?
+    public let standaloneChildMissionId: String?
+
+    public var jobId: String { delegationKey.jobId }
+    public var expectedRound: Int { delegationKey.round }
+    public var childSource: AgentSource { delegationKey.childSource }
+
+    public init(
+        delegationKey: DelegationKey,
+        primaryMissionId: String?,
+        fallbackMissionId: String? = nil,
+        standaloneChildMissionId: String? = nil
+    ) {
+        self.delegationKey = delegationKey
+        self.primaryMissionId = primaryMissionId.flatMap(CoreKit.nonEmpty)
+        self.fallbackMissionId = fallbackMissionId.flatMap(CoreKit.nonEmpty)
+        self.standaloneChildMissionId = standaloneChildMissionId.flatMap(CoreKit.nonEmpty)
+    }
+
+    public var candidateMissionIds: [String] {
+        var out: [String] = []
+        if let p = primaryMissionId { out.append(p) }
+        if let f = fallbackMissionId, !out.contains(f) { out.append(f) }
+        return out
+    }
+}
+
+public struct ReplayDelegationFocusResolution: Equatable, Sendable {
+    public let delegationKey: DelegationKey
+    public let trackId: String
+    public let beamId: String
+    public let timestampSec: Double
+    public let progress: Double
+
+    public init(delegationKey: DelegationKey, trackId: String, beamId: String, timestampSec: Double, progress: Double) {
+        self.delegationKey = delegationKey
+        self.trackId = trackId
+        self.beamId = beamId
+        self.timestampSec = CoreKit.nonNeg(timestampSec)
+        self.progress = CoreKit.clamp01(progress)
+    }
+}
+
+public enum ReplayTargetNotice: Equatable, Sendable {
+    case targetUnavailable(delegationKey: DelegationKey)
+    case rootUnavailable(delegationKey: DelegationKey)
+
+    public var localizationKey: String {
+        switch self {
+        case .targetUnavailable: return "replayTargetUnavailable"
+        case .rootUnavailable:   return "replayRootUnavailable"
+        }
     }
 }
 
@@ -122,14 +233,21 @@ public struct ReplayTrack: Equatable, Identifiable, Sendable {
     public let retryCount: Int
     public let retryWasteUSD: Double
     public let anatomy: ReplayPhaseAnatomy?
+    public let source: AgentSource
+    public let isSyntheticManifestOnly: Bool
+    public var hasMeasuredTelemetry: Bool { !isSyntheticManifestOnly }
     public init(
         id: String, name: String, roleLabel: String, kind: ReplayTrackKind, parentTrackId: String?, depth: Int,
         modelClass: ModelClass, segments: [ReplaySegment], totalTokens: Int, outputTokens: Int,
-        estimatedCostUSD: Double, retryCount: Int, retryWasteUSD: Double, anatomy: ReplayPhaseAnatomy? = nil
+        estimatedCostUSD: Double, retryCount: Int, retryWasteUSD: Double, anatomy: ReplayPhaseAnatomy? = nil,
+        source: AgentSource = .antigravity,
+        isSyntheticManifestOnly: Bool = false
     ) {
         (self.id, self.name, self.roleLabel, self.kind, self.parentTrackId, self.depth, self.modelClass) = (id, name, roleLabel, kind, parentTrackId, depth, modelClass)
         (self.segments, self.totalTokens, self.outputTokens, self.estimatedCostUSD, self.retryCount, self.retryWasteUSD, self.anatomy) =
             (segments, totalTokens, outputTokens, estimatedCostUSD, retryCount, retryWasteUSD, anatomy)
+        self.source = source
+        self.isSyntheticManifestOnly = isSyntheticManifestOnly
     }
     public var totalStepCount: Int { segments.reduce(0) { $0 + max(0, $1.stepCount) } }
     public var shouldSuggestEpisodeFolding: Bool { segments.count >= 10 || totalStepCount >= 28 }
@@ -244,9 +362,14 @@ public struct ReplayRadarNode: Equatable, Identifiable, Sendable {
     public let parentId: String?
     public let estimatedCostUSD: Double
     public let modelClass: ModelClass
-    public init(id: String, name: String, kind: ReplayTrackKind, depth: Int, normX: Double, normY: Double, parentId: String?, estimatedCostUSD: Double, modelClass: ModelClass) {
+    public let source: AgentSource
+    public init(
+        id: String, name: String, kind: ReplayTrackKind, depth: Int, normX: Double, normY: Double,
+        parentId: String?, estimatedCostUSD: Double, modelClass: ModelClass, source: AgentSource = .antigravity
+    ) {
         (self.id, self.name, self.kind, self.depth, self.normX, self.normY, self.parentId, self.estimatedCostUSD, self.modelClass) =
             (id, name, kind, depth, normX, normY, parentId, estimatedCostUSD, modelClass)
+        self.source = source
     }
 }
 
@@ -291,15 +414,26 @@ public struct ReplayKeyEvent: Equatable, Identifiable, Sendable {
     }
 }
 
-public struct ReplayRawStep: Equatable, Sendable {
-    public let stepIndex: Int
+/// Response identifiers are persisted only as the ledger's pair of opaque hashes.
+public struct CodexResponseKey: Hashable, Sendable {
+    let lo, hi: UInt64
+}
+
+public struct ReplayRawStep: Hashable, Sendable {
+    public var responseKey: CodexResponseKey? = nil
+    public var stepIndex: Int
+    /// Opaque association only. Never retain tool output, arguments or raw call IDs.
+    public var callKey: UInt64? = nil
+    public var commandExitCode: Int? = nil
     public let timestamp: Double
-    public let type, status: String
+    public let type: String
+    public var status: String
     public let model: String?
     public let inputTokens, cacheReadTokens, cacheWriteTokens, outputTokens: Int
     public let toolNames, workflowDescriptions, subagentTargets: [String]
     public let thinkingTokens, responseTokens: Int
-    public let ttftSec, decodeSec, toolSec, gateWaitSec: Double
+    public let ttftSec, decodeSec, gateWaitSec: Double
+    public var toolSec: Double
     public let hasErrorDetails: Bool
     public let editedFiles: [String]
     public let readFiles: [String]
@@ -453,8 +587,47 @@ public struct ReplayChildInput: Equatable, Sendable {
     public let parentId: String
     public let depth: Int
     public let steps: [ReplayRawStep]
-    public init(conversationId: String, name: String, roleLabel: String, kind: ReplayTrackKind, parentId: String, depth: Int, steps: [ReplayRawStep]) {
+    public let source: AgentSource
+    public init(
+        conversationId: String, name: String, roleLabel: String, kind: ReplayTrackKind,
+        parentId: String, depth: Int, steps: [ReplayRawStep], source: AgentSource = .antigravity
+    ) {
         (self.conversationId, self.name, self.roleLabel, self.kind, self.parentId, self.depth, self.steps) = (conversationId, name, roleLabel, kind, parentId, depth, steps)
+        self.source = source
+    }
+}
+
+public struct ReplayDelegatedTrackInput: Equatable, Sendable {
+    public let manifest: DelegationManifestRecord
+    public let childTimeline: ReplayTimeline
+    public let childOriginTimestamp: Double?
+    public let parentTrackId: String?
+    public let childRawSteps: [ReplayRawStep]
+    public let descendants: [ReplayChildInput]
+    /// Explicit verifiable dispatch timestamp for `manifest.round` (required for precise seek on `round > 1`).
+    public let roundDispatchTimestamp: Double?
+
+    public init(
+        manifest: DelegationManifestRecord,
+        childTimeline: ReplayTimeline? = nil,
+        childOriginTimestamp: Double? = nil,
+        parentTrackId: String? = nil,
+        childRawSteps: [ReplayRawStep] = [],
+        descendants: [ReplayChildInput] = [],
+        roundDispatchTimestamp: Double? = nil
+    ) {
+        self.manifest = manifest
+        self.childTimeline = childTimeline ?? ReplayTimeline(
+            id: ReplayLogic.replaySessionKey(source: manifest.childSource, sessionId: manifest.childThreadId ?? manifest.jobId),
+            title: manifest.title ?? "", workspaceLabel: "", topology: .solo, dateLabel: "",
+            totalDurationSec: 0, tracks: [], beams: [], totalCostUSD: 0, totalTokens: 0,
+            retryWasteUSD: 0, retryWastePercent: 0, humanWaitSec: 0, humanWaitPercent: 0,
+            totalRetryLoops: 0, source: manifest.childSource)
+        self.childOriginTimestamp = childOriginTimestamp.flatMap { ($0.isFinite && $0 > 0) ? $0 : nil }
+        self.parentTrackId = parentTrackId.flatMap(CoreKit.nonEmpty)
+        self.childRawSteps = childRawSteps
+        self.descendants = descendants
+        self.roundDispatchTimestamp = roundDispatchTimestamp.flatMap { ($0.isFinite && $0 > 0) ? $0 : nil }
     }
 }
 
@@ -485,6 +658,103 @@ public enum ReplayLogic {
     private static let radarMinCoord = 0.14
     private static let radarMaxCoord = 0.86
     public static let targetBasePlaybackSec = 20.0
+
+    /// Canonical reversible Black Box Replay mission ID for any `(source, sessionId)` pair.
+    /// Guarantees a strict bijection across all 3 sources, including raw IDs carrying `cdx:`, `cc:`, `agy:`, or `deleg-job:` prefixes.
+    public static func replaySessionKey(source: AgentSource, sessionId: String) -> String {
+        let trimmed = CoreKit.trim(sessionId)
+        guard !trimmed.isEmpty else { return "" }
+        switch source {
+        case .antigravity:
+            if trimmed.hasPrefix("cdx:") || trimmed.hasPrefix("cc:") || trimmed.hasPrefix("agy:") || trimmed.hasPrefix("deleg-job:") {
+                return "agy:\(trimmed)"
+            }
+            return trimmed
+        case .codex:
+            return "cdx:\(trimmed)"
+        case .claudeCode:
+            return "cc:\(trimmed)"
+        }
+    }
+
+    /// Distinct track ID namespace for threadless delegated manifest jobs so `jobId == x`
+    /// NEVER collides or merges with a real thread `threadId == x` (`cdx:x` / `cc:x`).
+    public static func delegatedJobTrackKey(source: AgentSource, jobId: String) -> String {
+        let trimmed = CoreKit.trim(jobId)
+        guard !trimmed.isEmpty else { return "" }
+        return "deleg-job:\(source.rawValue):\(trimmed)"
+    }
+
+    /// Canonical track identity for a delegated manifest: real non-synthetic threads use
+    /// `replaySessionKey`, while threadless/synthetic jobs use `delegatedJobTrackKey`.
+    public static func delegatedTrackKey(source: AgentSource, childThreadId: String?, jobId: String) -> String {
+        if let rawTid = CoreKit.nonEmpty(childThreadId), !isTemporaryReplayThreadId(rawTid) {
+            return replaySessionKey(source: source, sessionId: rawTid)
+        }
+        return delegatedJobTrackKey(source: source, jobId: jobId)
+    }
+
+    private static func isTemporaryReplayThreadId(_ id: String) -> Bool {
+        id.hasPrefix("__agy_synth__\u{001F}")
+            || id.hasPrefix("proc-")
+            || id.hasPrefix("codex-proc-")
+            || id.hasPrefix("cc-proc-")
+            || id.hasPrefix("codex-job-")
+    }
+
+    /// Uniformly encodes an Antigravity root mission, its native AGY child tracks, `parentId` references,
+    /// and SQLite track map into the canonical reversible Replay track ID space (R2 P0-4).
+    public static func canonicalizeAGYTimelineInputs(
+        rawRootId: String,
+        children: [ReplayChildInput],
+        childSQLiteData: [String: ReplaySQLiteTrackData]
+    ) -> (rootMissionId: String, children: [ReplayChildInput], childSQLiteData: [String: ReplaySQLiteTrackData]) {
+        let encodedRootId = replaySessionKey(source: .antigravity, sessionId: rawRootId)
+        let encodedChildren = children.map { c -> ReplayChildInput in
+            let encId = replaySessionKey(source: c.source, sessionId: c.conversationId)
+            let encParent = c.parentId.isEmpty ? "" : replaySessionKey(source: .antigravity, sessionId: c.parentId)
+            return ReplayChildInput(
+                conversationId: encId,
+                name: c.name,
+                roleLabel: c.roleLabel,
+                kind: c.kind,
+                parentId: encParent,
+                depth: c.depth,
+                steps: c.steps,
+                source: c.source
+            )
+        }
+        var encodedSQLite: [String: ReplaySQLiteTrackData] = [:]
+        encodedSQLite.reserveCapacity(childSQLiteData.count)
+        for (rawCid, sq) in childSQLiteData {
+            let encCid = replaySessionKey(source: .antigravity, sessionId: rawCid)
+            encodedSQLite[encCid] = sq
+        }
+        return (encodedRootId, encodedChildren, encodedSQLite)
+    }
+
+    /// Exact inverse of `replaySessionKey(source:sessionId:)`.
+    public static func decodeReplayMissionKey(_ missionId: String) -> SessionKey? {
+        let trimmed = CoreKit.trim(missionId)
+        guard !trimmed.isEmpty else { return nil }
+        if trimmed.hasPrefix("cdx:") {
+            let raw = String(trimmed.dropFirst(4))
+            return raw.isEmpty ? nil : SessionKey(source: .codex, rawId: raw)
+        }
+        if trimmed.hasPrefix("cc:") {
+            let raw = String(trimmed.dropFirst(3))
+            return raw.isEmpty ? nil : SessionKey(source: .claudeCode, rawId: raw)
+        }
+        if trimmed.hasPrefix("agy:") {
+            let raw = String(trimmed.dropFirst(4))
+            return raw.isEmpty ? nil : SessionKey(source: .antigravity, rawId: raw)
+        }
+        return SessionKey(source: .antigravity, rawId: trimmed)
+    }
+
+    public static func missionSource(for missionId: String) -> AgentSource {
+        decodeReplayMissionKey(missionId)?.source ?? .antigravity
+    }
 
     private static let episodeMergeGapSec = 90.0
     private static let verifyCommandTokens: Set<String> = [
@@ -2301,7 +2571,13 @@ public enum ReplayLogic {
             let last = anchors[anchors.count - 1]
             if raw >= last.raw {
                 let extra = raw - last.raw
-                return last.warped + (extra > ReplayLogic.idleCompressionThresholdSec ? ReplayLogic.compressedIdleBreakSec : extra)
+                if extra <= ReplayLogic.idleCompressionThresholdSec {
+                    return last.warped + extra
+                }
+                // Strictly monotonic and bounded beyond threshold — never jump backwards!
+                let overflow = extra - ReplayLogic.idleCompressionThresholdSec
+                let tailCompress = ReplayLogic.compressedIdleBreakSec * (1.0 - exp(-overflow / ReplayLogic.idleCompressionThresholdSec))
+                return last.warped + ReplayLogic.idleCompressionThresholdSec + tailCompress
             }
             var (lo, hi) = (0, anchors.count - 1)
             while lo + 1 < hi {
@@ -2318,7 +2594,8 @@ public enum ReplayLogic {
 
     public static func buildTimeline(
         meta: ReplayMissionMeta, rootSteps: [ReplayRawStep], children: [ReplayChildInput], boardEvents: [ReplayBoardInput],
-        rootSQLiteData: ReplaySQLiteTrackData? = nil, childSQLiteData: [String: ReplaySQLiteTrackData] = [:]
+        rootSQLiteData: ReplaySQLiteTrackData? = nil, childSQLiteData: [String: ReplaySQLiteTrackData] = [:],
+        source: AgentSource = .antigravity, pricing: NativePricingCatalog = .fallback
     ) -> ReplayTimeline {
         let topology = classifyTopology(meta: meta, rootSteps: rootSteps, children: children, boardEvents: boardEvents)
         let sortedRoot = sortSteps(rootSteps)
@@ -2355,14 +2632,15 @@ public enum ReplayLogic {
         }
         let rootTrack = buildTrack(
             id: meta.conversationId, name: rootName, roleLabel: rootRole, kind: .root,
-            parentTrackId: nil, depth: 0, steps: sortedRoot, warp: warp, sqliteData: rootSQLiteData
+            parentTrackId: nil, depth: 0, steps: sortedRoot, warp: warp, sqliteData: rootSQLiteData, source: source, pricing: pricing
         )
         var tracks: [ReplayTrack] = [rootTrack] + preparedChildren.map { item in
             let c = item.child
             return buildTrack(
                 id: c.conversationId, name: c.name, roleLabel: c.roleLabel, kind: c.kind,
                 parentTrackId: c.parentId.isEmpty ? meta.conversationId : c.parentId,
-                depth: max(1, c.depth), steps: item.steps, warp: warp, sqliteData: childSQLiteData[c.conversationId]
+                depth: max(1, c.depth), steps: item.steps, warp: warp, sqliteData: childSQLiteData[c.conversationId],
+                source: c.source, pricing: pricing
             )
         }
 
@@ -2390,7 +2668,7 @@ public enum ReplayLogic {
         var trackById: [String: ReplayTrack] = [:]
         var idByLowerName: [String: String] = [:]
         for t in tracks {
-            trackById[t.id] = t
+            if trackById[t.id] == nil { trackById[t.id] = t }
             let low = t.name.lowercased()
             if idByLowerName[low] == nil { idByLowerName[low] = t.id }
         }
@@ -2474,7 +2752,678 @@ public enum ReplayLogic {
             retryWastePercent: totalCost > 0 ? min(100, max(0, Int((retryWaste / totalCost * 100.0).rounded()))) : 0,
             humanWaitSec: waitSec, humanWaitPercent: totalDur > 0 ? min(100, max(0, Int((waitSec / totalDur * 100.0).rounded()))) : 0,
             totalRetryLoops: tracks.reduce(0) { acc, t in acc + t.segments.reduce(0) { $0 + ($1.kind == .retryLoop ? 1 : 0) } },
-            anatomy: missionAnatomy
+            anatomy: missionAnatomy, source: source
+        )
+    }
+
+    /// Pure cross-harness Black Box Replay merge:
+    /// Merges delegated child timeline(s) (e.g. Codex rollout tracks) into a parent AGY `ReplayTimeline`,
+    /// synthesizes `AGY → CDX` dispatch and `CDX → AGY` return beams, and recomputes combined totals.
+    public static func mergeDelegatedTracks(
+        into parent: ReplayTimeline,
+        parentOriginTimestamp: Double? = nil,
+        parentRawTimestamps: [Double] = [],
+        delegatedTracks: [ReplayDelegatedTrackInput], pricing: NativePricingCatalog = .fallback
+    ) -> ReplayTimeline {
+        guard !delegatedTracks.isEmpty else { return parent }
+
+        // Deduplicate by source-qualified `(childSource, jobId)` (prefer richer child timeline if duplicates exist)
+        struct DelegJobKey: Hashable {
+            let childSource: AgentSource
+            let jobId: String
+        }
+        var byJob: [DelegJobKey: ReplayDelegatedTrackInput] = [:]
+        for item in delegatedTracks {
+            let key = DelegJobKey(childSource: item.manifest.childSource, jobId: item.manifest.jobId)
+            if let ex = byJob[key] {
+                let itemSteps = item.childRawSteps.count + item.childTimeline.tracks.reduce(0) { $0 + $1.totalStepCount }
+                let exSteps = ex.childRawSteps.count + ex.childTimeline.tracks.reduce(0) { $0 + $1.totalStepCount }
+                if itemSteps > exSteps || (itemSteps == exSteps && item.manifest.round >= ex.manifest.round) {
+                    byJob[key] = item
+                }
+            } else {
+                byJob[key] = item
+            }
+        }
+        let sortedInputs = byJob.values.sorted { a, b in
+            let at = a.roundDispatchTimestamp ?? a.manifest.startedAtEpoch ?? a.childOriginTimestamp ?? .greatestFiniteMagnitude
+            let bt = b.roundDispatchTimestamp ?? b.manifest.startedAtEpoch ?? b.childOriginTimestamp ?? .greatestFiniteMagnitude
+            if at != bt { return at < bt }
+            if a.manifest.round != b.manifest.round { return a.manifest.round < b.manifest.round }
+            if a.manifest.jobId != b.manifest.jobId { return a.manifest.jobId < b.manifest.jobId }
+            return a.manifest.childSource.rawValue < b.manifest.childSource.rawValue
+        }
+        guard !sortedInputs.isEmpty else { return parent }
+
+        // Distinct grouping identities so a threadless manifest job (`jobId == x`) NEVER merges
+        // with or inherits measured rollout telemetry from a real thread (`threadId == x`) (R2 P0-4).
+        enum DelegatedTrackGroupKey: Hashable {
+            case thread(source: AgentSource, threadId: String)
+            case threadlessJob(source: AgentSource, jobId: String)
+
+            var preferredTrackId: String {
+                switch self {
+                case .thread(let source, let threadId):
+                    return ReplayLogic.replaySessionKey(source: source, sessionId: threadId)
+                case .threadlessJob(let source, let jobId):
+                    return ReplayLogic.delegatedJobTrackKey(source: source, jobId: jobId)
+                }
+            }
+
+            var isVerifiedThread: Bool {
+                if case .thread = self { return true }
+                return false
+            }
+        }
+        func groupKey(_ input: ReplayDelegatedTrackInput) -> DelegatedTrackGroupKey {
+            let m = input.manifest
+            if let tid = CoreKit.nonEmpty(m.childThreadId), !isTemporaryReplayThreadId(tid) {
+                return .thread(source: m.childSource, threadId: tid)
+            }
+            return .threadlessJob(source: m.childSource, jobId: m.jobId)
+        }
+        let jobs = Dictionary(grouping: sortedInputs, by: groupKey)
+        // R3 P1-2: Unify ALL real threads (whether directly delegated OR nested rollout descendants)
+        // under ONE canonical `DelegatedTrackGroupKey` map so a thread T2 encountered both as a nested
+        // child of T1 and as a direct manifest ALWAYS produces a single track `cdx:T2` regardless of order.
+        func descendantThreadKey(for child: ReplayChildInput) -> DelegatedTrackGroupKey {
+            if let decoded = decodeReplayMissionKey(child.conversationId),
+               !isTemporaryReplayThreadId(decoded.rawId) {
+                return .thread(source: decoded.source, threadId: decoded.rawId)
+            }
+            return .thread(source: child.source, threadId: child.conversationId)
+        }
+        func descendantParentThreadKey(for child: ReplayChildInput, fallbackOwner: DelegatedTrackGroupKey) -> DelegatedTrackGroupKey {
+            guard !child.parentId.isEmpty else { return fallbackOwner }
+            if let decoded = decodeReplayMissionKey(child.parentId),
+               !isTemporaryReplayThreadId(decoded.rawId) {
+                return .thread(source: decoded.source, threadId: decoded.rawId)
+            }
+            return .thread(source: child.source, threadId: child.parentId)
+        }
+        struct NestedDescendantSpec {
+            let ownerGroup: DelegatedTrackGroupKey
+            let parentGroup: DelegatedTrackGroupKey
+            let childGroup: DelegatedTrackGroupKey
+            let descriptor: ReplayChildInput
+            let fallbackDispatchRaw: Double?
+        }
+        var rawByGroup: [DelegatedTrackGroupKey: [ReplayRawStep]] = [:]
+        var windowsByGroup: [DelegatedTrackGroupKey: [DelegationManifestRecord]] = [:]
+        var nestedSpecs: [NestedDescendantSpec] = []
+        var groupsWithDescendants = Set<DelegatedTrackGroupKey>()
+
+        func appendSteps(_ steps: [ReplayRawStep], for gk: DelegatedTrackGroupKey, manifest: DelegationManifestRecord) {
+            windowsByGroup[gk, default: []].append(manifest)
+            if let existing = rawByGroup[gk] {
+                if existing != steps {
+                    var seen = Set(existing)
+                    rawByGroup[gk] = existing + steps.filter { seen.insert($0).inserted }
+                }
+            } else {
+                rawByGroup[gk] = steps
+            }
+        }
+
+        for input in sortedInputs {
+            let gk = groupKey(input)
+            appendSteps(input.childRawSteps, for: gk, manifest: input.manifest)
+            // Only real verified threads can own/share nested descendant rollout sub-threads.
+            if gk.isVerifiedThread, !input.descendants.isEmpty {
+                groupsWithDescendants.insert(gk)
+                let fallbackRaw = input.manifest.startedAtEpoch ?? input.childOriginTimestamp
+                for child in input.descendants {
+                    let cKey = descendantThreadKey(for: child)
+                    let pKey = descendantParentThreadKey(for: child, fallbackOwner: gk)
+                    appendSteps(child.steps, for: cKey, manifest: input.manifest)
+                    nestedSpecs.append(NestedDescendantSpec(
+                        ownerGroup: gk,
+                        parentGroup: pKey,
+                        childGroup: cKey,
+                        descriptor: child,
+                        fallbackDispatchRaw: fallbackRaw
+                    ))
+                }
+            }
+        }
+        for (gk, rounds) in windowsByGroup where rounds.count > 1 {
+            rawByGroup[gk] = rawByGroup[gk]?.filter { step in
+                rounds.contains { round in
+                    step.timestamp >= (round.startedAtEpoch ?? 0) &&
+                    step.timestamp <= (round.endedAtEpoch ?? .greatestFiniteMagnitude)
+                }
+            }
+        }
+        var seenResponses = Set<CodexResponseKey>()
+        for gk in rawByGroup.keys.sorted(by: { $0.preferredTrackId < $1.preferredTrackId }) {
+            rawByGroup[gk] = rawByGroup[gk]?.filter { step in
+                guard let response = step.responseKey else { return true }
+                return seenResponses.insert(response).inserted
+            }
+        }
+        let delegatedTimes = rawByGroup.values.flatMap { $0.map(\.timestamp) }
+        let effectiveParentTopology: SessionTopologyKind = (parent.topology == .solo) ? .subagentTree : parent.topology
+        let baseParentTracks: [ReplayTrack] = {
+            guard parent.tracks.isEmpty else { return parent.tracks }
+            let (rootName, rootRole): (String, String) = switch effectiveParentTopology {
+            case .swarm: ("coordinator", "Coordinator")
+            case .dynamicWorkflow: ("orchestrator", "Orchestrator")
+            case .subagentTree: ("root", "Root Agent")
+            case .battle: ("arena", "Battle Arena")
+            case .solo: ("session", "Solo Agent")
+            }
+            return [ReplayTrack(
+                id: parent.id,
+                name: rootName,
+                roleLabel: rootRole,
+                kind: .root,
+                parentTrackId: nil,
+                depth: 0,
+                modelClass: .other,
+                segments: [],
+                totalTokens: 0,
+                outputTokens: 0,
+                estimatedCostUSD: 0,
+                retryCount: 0,
+                retryWasteUSD: 0,
+                anatomy: nil,
+                source: parent.source
+            )]
+        }()
+
+        let parentTrackById = Dictionary(baseParentTracks.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
+        let fallbackRootId = baseParentTracks.first(where: { $0.kind == .root })?.id ?? baseParentTracks.first?.id ?? parent.id
+
+        let validParentRaw = parentRawTimestamps.filter { $0.isFinite && $0 > 0 }
+        let earliestDelegatedTs: Double? = {
+            var minTs: Double? = nil
+            func consider(_ t: Double?) {
+                guard let v = t, v.isFinite, v > 0 else { return }
+                if let cur = minTs { if v < cur { minTs = v } } else { minTs = v }
+            }
+            for input in sortedInputs {
+                consider(input.childOriginTimestamp)
+                consider(input.manifest.startedAtEpoch)
+                consider(input.manifest.lastEventAtEpoch)
+                consider(input.manifest.endedAtEpoch)
+            }
+            for timestamp in delegatedTimes { consider(timestamp) }
+            return minTs
+        }()
+        let validOrigin: Double? = parentOriginTimestamp.flatMap { ($0.isFinite && $0 > 0) ? $0 : nil }
+            ?? validParentRaw.min()
+            ?? earliestDelegatedTs
+
+        // Extend TimeWarp ONLY with delegated raw timestamps strictly > parentMaxRaw so:
+        // 1. Every parent timestamp (<= parentMaxRaw) maps bit-identically to the parent timeline's own warp.
+        // 2. Long (>30m) delegated runs extending past parentMaxRaw get proper gap compression and global monotonicity.
+        let warp: TimeWarp? = {
+            if !validParentRaw.isEmpty {
+                let parentMaxRaw = validParentRaw.max() ?? 0.0
+                var combined = validParentRaw
+                combined.append(contentsOf: delegatedTimes.filter { $0.isFinite && $0 > parentMaxRaw })
+                for input in sortedInputs {
+                    for ts in [input.childOriginTimestamp, input.manifest.startedAtEpoch, input.manifest.lastEventAtEpoch, input.manifest.endedAtEpoch] {
+                        if let t = ts, t.isFinite, t > parentMaxRaw { combined.append(t) }
+                    }
+                }
+                return TimeWarp(rawTimestamps: combined)
+            }
+            if let orig = validOrigin {
+                var combined = [orig]
+                combined.append(contentsOf: delegatedTimes.filter { $0.isFinite && $0 > 0 })
+                for input in sortedInputs {
+                    for ts in [input.childOriginTimestamp, input.manifest.startedAtEpoch, input.manifest.lastEventAtEpoch, input.manifest.endedAtEpoch] {
+                        if let t = ts, t.isFinite, t > 0 { combined.append(t) }
+                    }
+                }
+                return combined.count > 1 ? TimeWarp(rawTimestamps: combined) : nil
+            }
+            return nil
+        }()
+        func mapEpochToSec(_ raw: Double) -> Double {
+            guard raw.isFinite, raw > 0 else { return 0 }
+            if let warp { return max(0.0, warp.map(raw)) }
+            if let orig = validOrigin { return max(0.0, raw - orig) }
+            return 0.0
+        }
+
+        var usedTrackIds = Set(baseParentTracks.map(\.id))
+        var usedNameCounts: [String: Int] = [:]
+        var mergedChildTracks: [ReplayTrack] = []
+        var synthesizedBeams: [ReplayBeamEvent] = []
+
+        func parentId(for input: ReplayDelegatedTrackInput) -> String {
+            let m = input.manifest
+            if let explicit = input.parentTrackId {
+                if parentTrackById[explicit] != nil { return explicit }
+                let encoded = replaySessionKey(source: m.parentSource, sessionId: explicit)
+                if parentTrackById[encoded] != nil { return encoded }
+            }
+            if let pId = m.parentConversationId {
+                let encoded = replaySessionKey(source: m.parentSource, sessionId: pId)
+                if parentTrackById[encoded] != nil { return encoded }
+                if parentTrackById[pId] != nil { return pId }
+            }
+            if let rId = m.rootConversationId {
+                let encoded = replaySessionKey(source: m.parentSource, sessionId: rId)
+                if parentTrackById[encoded] != nil { return encoded }
+                if parentTrackById[rId] != nil { return rId }
+            }
+            return fallbackRootId
+        }
+        // R4 P1-2: Register all existing base timeline tracks by `(source, rawThreadId)` so any direct
+        // delegation targeting an already-present thread (e.g. native AGY child track T2) reuses that
+        // exact track instead of allocating a duplicate `deleg-job:` track!
+        var trackIdsByGroup: [DelegatedTrackGroupKey: String] = [:]
+        for t in baseParentTracks {
+            if let decoded = decodeReplayMissionKey(t.id), decoded.source == t.source, !isTemporaryReplayThreadId(decoded.rawId) {
+                trackIdsByGroup[.thread(source: t.source, threadId: decoded.rawId)] = t.id
+            } else if !isTemporaryReplayThreadId(t.id) {
+                trackIdsByGroup[.thread(source: t.source, threadId: t.id)] = t.id
+            }
+        }
+        var trackDepthById: [String: Int] = Dictionary(baseParentTracks.map { ($0.id, $0.depth) }, uniquingKeysWith: { a, _ in a })
+
+        // PASS 1: Allocate tracks for ALL directly delegated groups FIRST so every directly delegated
+        // real thread claims its single canonical `cdx:<tid>`/`cc:<tid>` track regardless of arrival order!
+        for first in sortedInputs {
+            let gk = groupKey(first)
+            guard trackIdsByGroup[gk] == nil else { continue }
+            let preferredId = gk.preferredTrackId
+            let input = jobs[gk]?.max { $0.childTimeline.totalTokens < $1.childTimeline.totalTokens } ?? first
+            let m = first.manifest
+            let childSource = m.childSource
+            let resolvedParentId = parentId(for: first)
+            let parentDepth = parentTrackById[resolvedParentId]?.depth ?? 0
+
+            // Stable unique track ID (preserving distinct threadless `deleg-job:` namespace!)
+            let altId = delegatedJobTrackKey(source: childSource, jobId: m.jobId)
+            var trackId = !usedTrackIds.contains(preferredId) ? preferredId : altId
+            if usedTrackIds.contains(trackId) {
+                var n = 2
+                while usedTrackIds.contains("\(altId)#\(n)") { n += 1 }
+                trackId = "\(altId)#\(n)"
+            }
+            usedTrackIds.insert(trackId)
+            trackIdsByGroup[gk] = trackId
+
+            // Clean track label, e.g. `CDX · R1`, `CDX · R1–R2`, or `CDX · R1 ×2` when multiple jobs share a track
+            let sharedJobs = jobs[gk] ?? [first]
+            let sharedRounds = sharedJobs.map(\.manifest.round)
+            let minRound = sharedRounds.min() ?? m.round
+            let maxRound = sharedRounds.max() ?? m.round
+            let roundBadge: String = {
+                if sharedJobs.count > 1 {
+                    if minRound != maxRound { return "R\(minRound)–R\(maxRound)" }
+                    return "R\(minRound) ×\(sharedJobs.count)"
+                }
+                return "R\(m.round)"
+            }()
+            let baseName = "\(childSource.badgeCode) · \(roundBadge)"
+            let seenCount = usedNameCounts[baseName, default: 0] + 1
+            usedNameCounts[baseName] = seenCount
+            let trackName = seenCount == 1 ? baseName : "\(baseName) #\(seenCount)"
+
+            let roleParts: [String] = {
+                var parts = [childSource.displayName]
+                if let mdl = m.model { parts.append(mdl) }
+                parts.append(roundBadge)
+                return parts
+            }()
+            let roleLabel = m.title.map { "\(roleParts.joined(separator: " · ")) — \(shortLabel($0, maxLen: 48))" }
+                ?? roleParts.joined(separator: " · ")
+
+            let rawDispatch = m.startedAtEpoch ?? input.childOriginTimestamp ?? validOrigin
+            let dispatchSec = rawDispatch.map(mapEpochToSec) ?? 0.0
+            let rawChildStart = input.childOriginTimestamp ?? m.startedAtEpoch ?? validOrigin
+            let childOffsetSec = max(0.0, rawChildStart.map(mapEpochToSec) ?? dispatchSec)
+
+            // Rebuild directly in parent time with the same catalog as standalone
+            // replay. A thread can be empty after clipping to the union of job windows.
+            if let warp, !input.childRawSteps.isEmpty || groupsWithDescendants.contains(gk) || rawByGroup[gk]?.isEmpty == false {
+                let direct = buildTrack(id: trackId, name: trackName, roleLabel: roleLabel, kind: .subagent,
+                    parentTrackId: resolvedParentId, depth: parentDepth + 1,
+                    steps: sortSteps(rawByGroup[gk] ?? []), warp: warp, source: childSource, pricing: pricing)
+                mergedChildTracks.append(direct)
+                trackDepthById[trackId] = direct.depth
+                continue
+            }
+
+            // Timeline-only inputs (older callers) have no raw steps to reprice.
+            let srcTracks: [ReplayTrack] = input.childTimeline.tracks
+            let calibratedTokens: Int = {
+                let fromTracks = srcTracks.reduce(0) { acc, t in
+                    acc.addingReportingOverflow(max(0, t.totalTokens)).overflow ? Int.max : (acc + max(0, t.totalTokens))
+                }
+                return fromTracks > 0 ? fromTracks : max(0, input.childTimeline.totalTokens)
+            }()
+            let calibratedOutputTokens = srcTracks.reduce(0) { acc, t in
+                acc.addingReportingOverflow(max(0, t.outputTokens)).overflow ? Int.max : (acc + max(0, t.outputTokens))
+            }
+            let calibratedCost: Double = {
+                let fromTracks = srcTracks.reduce(0.0) { $0 + CoreKit.nonNeg($1.estimatedCostUSD) }
+                return fromTracks > 0 ? fromTracks : CoreKit.nonNeg(input.childTimeline.totalCostUSD)
+            }()
+            let calibratedRetryCount = srcTracks.reduce(0) { $0 + max(0, $1.retryCount) }
+            let calibratedRetryWaste = srcTracks.reduce(0.0) { $0 + CoreKit.nonNeg($1.retryWasteUSD) }
+            let calibratedModelClass = srcTracks.first?.modelClass
+                ?? m.model.map { ExternalModelBucket.classify($0, source: childSource).fallbackModelClass }
+                ?? .other
+            let calibratedAnatomy = aggregateAnatomy(from: srcTracks) ?? input.childTimeline.anatomy
+
+            var shiftedSegments: [ReplaySegment]
+            do {
+                let rawSegments: [ReplaySegment] = srcTracks.flatMap { $0.segments }.sorted { a, b in
+                    a.startSec != b.startSec ? a.startSec < b.startSec : a.endSec < b.endSec
+                }
+                let maxChildEnd: Double = rawSegments.map { $0.endSec }.max() ?? 0.0
+                let useWarpProjection: Bool = {
+                    guard let w = warp, let rawBase = rawChildStart, rawBase.isFinite, rawBase > 0, maxChildEnd > 0 else { return false }
+                    let projectedSpan = w.map(rawBase + maxChildEnd) - w.map(rawBase)
+                    return abs(projectedSpan - maxChildEnd) > 1.0
+                }()
+                var prevStart = 0.0
+                shiftedSegments = rawSegments.enumerated().map { idx, seg in
+                    let rawS0: Double
+                    let rawS1: Double
+                    if useWarpProjection, let rawBase = rawChildStart {
+                        rawS0 = max(0.0, mapEpochToSec(rawBase + seg.startSec))
+                        let rawEndProj = mapEpochToSec(rawBase + seg.endSec)
+                        rawS1 = max(rawS0 + min(seg.durationSec, 0.5), rawEndProj)
+                    } else {
+                        rawS0 = max(0.0, seg.startSec + childOffsetSec)
+                        rawS1 = max(rawS0, seg.endSec + childOffsetSec)
+                    }
+                    let s0 = max(prevStart, rawS0)
+                    let s1 = max(s0, rawS1)
+                    prevStart = s0
+                    return ReplaySegment(
+                        id: "\(trackId)::seg-\(idx)",
+                        kind: seg.kind,
+                        startSec: s0,
+                        endSec: s1,
+                        stepCount: seg.stepCount,
+                        errorCount: seg.errorCount,
+                        estimatedCostUSD: seg.estimatedCostUSD,
+                        label: seg.label,
+                        thinkingTokens: seg.thinkingTokens,
+                        ttftSec: seg.ttftSec,
+                        decodeSec: seg.decodeSec,
+                        toolName: seg.toolName,
+                        isError: seg.isError,
+                        digest: seg.digest
+                    )
+                }
+            }
+
+            let rawEndSec = m.endedAtEpoch.map(mapEpochToSec)
+            let isSyntheticManifestOnly = shiftedSegments.isEmpty
+            if isSyntheticManifestOnly {
+                let synthEnd = max(dispatchSec + minVisualSegmentSec, rawEndSec ?? (dispatchSec + minVisualSegmentSec))
+                let isErr = m.state.isFault
+                shiftedSegments = [ReplaySegment(
+                    id: "\(trackId)::seg-0",
+                    kind: isErr ? .retryLoop : .work,
+                    startSec: dispatchSec,
+                    endSec: synthEnd,
+                    stepCount: 0,
+                    errorCount: isErr ? 1 : 0,
+                    estimatedCostUSD: 0,
+                    label: m.title,
+                    isError: isErr,
+                    isSyntheticManifestOnly: true
+                )]
+            }
+
+            let childTrack = ReplayTrack(
+                id: trackId,
+                name: trackName,
+                roleLabel: roleLabel,
+                kind: .subagent,
+                parentTrackId: resolvedParentId,
+                depth: parentDepth + 1,
+                modelClass: calibratedModelClass,
+                segments: shiftedSegments,
+                totalTokens: isSyntheticManifestOnly ? 0 : calibratedTokens,
+                outputTokens: isSyntheticManifestOnly ? 0 : calibratedOutputTokens,
+                estimatedCostUSD: isSyntheticManifestOnly ? 0 : calibratedCost,
+                retryCount: calibratedRetryCount,
+                retryWasteUSD: isSyntheticManifestOnly ? 0 : calibratedRetryWaste,
+                anatomy: isSyntheticManifestOnly ? nil : calibratedAnatomy,
+                source: childSource,
+                isSyntheticManifestOnly: isSyntheticManifestOnly
+            )
+            mergedChildTracks.append(childTrack)
+            trackDepthById[trackId] = childTrack.depth
+        }
+
+        // PASS 2: Allocate tracks ONLY for purely-nested descendant threads not already allocated in Pass 1,
+        // and emit spawn beams linking parent thread -> single canonical child track for ALL nested edges.
+        var usedBeamIds = Set(parent.beams.map(\.id))
+        if let warp, !nestedSpecs.isEmpty {
+            let orderedNested = nestedSpecs.sorted { a, b in
+                if a.descriptor.depth != b.descriptor.depth { return a.descriptor.depth < b.descriptor.depth }
+                return a.childGroup.preferredTrackId < b.childGroup.preferredTrackId
+            }
+            var emittedNestedEdges = Set<String>()
+            for spec in orderedNested {
+                guard let ownerTrackId = trackIdsByGroup[spec.ownerGroup] else { continue }
+                let parentTrackId = trackIdsByGroup[spec.parentGroup] ?? ownerTrackId
+                let child = spec.descriptor
+                let targetTrackId: String
+                if let existingId = trackIdsByGroup[spec.childGroup] {
+                    targetTrackId = existingId
+                } else {
+                    let preferredNestedId = spec.childGroup.preferredTrackId
+                    guard usedTrackIds.insert(preferredNestedId).inserted else { continue }
+                    let parentDepth = trackDepthById[parentTrackId] ?? (trackDepthById[ownerTrackId] ?? 1)
+                    let steps = sortSteps(rawByGroup[spec.childGroup] ?? [])
+                    let nested = buildTrack(
+                        id: preferredNestedId,
+                        name: child.name,
+                        roleLabel: child.roleLabel,
+                        kind: .subagent,
+                        parentTrackId: parentTrackId,
+                        depth: parentDepth + 1,
+                        steps: steps,
+                        warp: warp,
+                        source: child.source,
+                        pricing: pricing
+                    )
+                    mergedChildTracks.append(nested)
+                    trackIdsByGroup[spec.childGroup] = nested.id
+                    trackDepthById[nested.id] = nested.depth
+                    targetTrackId = nested.id
+                }
+                guard parentTrackId != targetTrackId else { continue }
+                let edgeKey = "\(parentTrackId)\u{001F}\(targetTrackId)"
+                if emittedNestedEdges.insert(edgeKey).inserted {
+                    let targetTrack = mergedChildTracks.first { $0.id == targetTrackId } ?? parentTrackById[targetTrackId]
+                    let fallbackSec = (spec.fallbackDispatchRaw ?? validOrigin).map(mapEpochToSec) ?? 0.0
+                    let spawnTs = targetTrack?.segments.first?.startSec ?? fallbackSec
+                    let baseSpawnId = "spawn-\(targetTrackId)"
+                    let beamId = usedBeamIds.insert(baseSpawnId).inserted
+                        ? baseSpawnId
+                        : "spawn-\(parentTrackId)-\(targetTrackId)"
+                    usedBeamIds.insert(beamId)
+                    synthesizedBeams.append(ReplayBeamEvent(
+                        id: beamId,
+                        timestampSec: spawnTs,
+                        fromTrackId: parentTrackId,
+                        toTrackId: targetTrackId,
+                        kind: .spawn,
+                        summary: "Spawn \(child.name)"
+                    ))
+                }
+            }
+        }
+
+        // Beams belong to jobs, even when several jobs share the same track.
+        for input in sortedInputs {
+            let m = input.manifest
+            let childSource = m.childSource
+            let resolvedParentId = parentId(for: input)
+            let gk = groupKey(input)
+            guard let trackId = trackIdsByGroup[gk], trackId != resolvedParentId else { continue }
+            // Verifiable round dispatch timestamp (P0-11):
+            // - R1: explicit roundDispatchTimestamp or manifest.startedAtEpoch (> 0).
+            // - R2+: requires explicit roundDispatchTimestamp (v1 cumulative startedAt is R1's start, NOT R2's!).
+            let verifiableRawDispatch: Double? = {
+                if let explicit = input.roundDispatchTimestamp, explicit.isFinite, explicit > 0 {
+                    return explicit
+                }
+                if m.round == 1, let started = m.startedAtEpoch, started.isFinite, started > 0 {
+                    return started
+                }
+                return nil
+            }()
+            let hasVerifiableDispatch = verifiableRawDispatch != nil
+            let dispatchSec = (verifiableRawDispatch ?? m.startedAtEpoch ?? input.childOriginTimestamp ?? validOrigin).map(mapEpochToSec) ?? 0
+            let rawEndSec = (m.endedAtEpoch ?? m.lastEventAtEpoch).map(mapEpochToSec)
+            // 1. Synthesize handoff dispatch beam: AGY -> CDX/CC
+            let baseDispatchId = "deleg-dispatch-\(m.jobId)"
+            let dispatchBeamId = usedBeamIds.insert(baseDispatchId).inserted
+                ? baseDispatchId
+                : "deleg-dispatch-\(childSource.rawValue)-\(m.jobId)-r\(m.round)"
+            usedBeamIds.insert(dispatchBeamId)
+            let dispatchTitleSuffix = m.title.map { " · \(shortLabel($0, maxLen: 48))" } ?? ""
+            synthesizedBeams.append(ReplayBeamEvent(
+                id: dispatchBeamId,
+                timestampSec: dispatchSec,
+                fromTrackId: resolvedParentId,
+                toTrackId: trackId,
+                kind: .spawn,
+                summary: shortLabel("AGY → \(childSource.badgeCode) · R\(m.round)\(dispatchTitleSuffix)", maxLen: 96),
+                delegationChildSource: childSource,
+                delegationJobId: m.jobId,
+                delegationRound: m.round,
+                hasVerifiableRoundDispatch: hasVerifiableDispatch
+            ))
+
+            // 2. Synthesize return / completion beam: CDX/CC -> AGY (when completed/terminal)
+            if m.endedAtEpoch != nil || m.state.isTerminal {
+                let lastSegEnd = (mergedChildTracks.first { $0.id == trackId } ?? parentTrackById[trackId])?.segments.last?.endSec ?? dispatchSec
+                let end = (jobs[gk]?.count ?? 0) > 1 ? (rawEndSec ?? lastSegEnd) : max(lastSegEnd, rawEndSec ?? 0)
+                let returnSec = max(dispatchSec + 0.5, end)
+                let stateLabel: String = {
+                    switch m.state {
+                    case .done:            return "Done"
+                    case .needParentInput: return "Input Needed"
+                    case .blocked:         return "Blocked"
+                    case .failed:          return "Failed"
+                    case .humanTakeover:   return "Takeover"
+                    case .cancelled:       return "Cancelled"
+                    default:               return "Returned"
+                    }
+                }()
+                let baseReturnId = "deleg-return-\(m.jobId)"
+                let returnBeamId = usedBeamIds.insert(baseReturnId).inserted
+                    ? baseReturnId
+                    : "deleg-return-\(childSource.rawValue)-\(m.jobId)-r\(m.round)"
+                usedBeamIds.insert(returnBeamId)
+                synthesizedBeams.append(ReplayBeamEvent(
+                    id: returnBeamId,
+                    timestampSec: returnSec,
+                    fromTrackId: trackId,
+                    toTrackId: resolvedParentId,
+                    kind: .subagentMessage,
+                    summary: shortLabel("\(childSource.badgeCode) → AGY · \(stateLabel)", maxLen: 96),
+                    delegationChildSource: childSource,
+                    delegationJobId: m.jobId,
+                    delegationRound: m.round,
+                    hasVerifiableRoundDispatch: hasVerifiableDispatch
+                ))
+            }
+        }
+
+        let allTracks = baseParentTracks + mergedChildTracks
+        let allBeams = (parent.beams + synthesizedBeams).sorted {
+            $0.timestampSec != $1.timestampSec ? $0.timestampSec < $1.timestampSec : $0.id < $1.id
+        }
+        let maxSegEnd = allTracks.lazy.flatMap(\.segments).map(\.endSec).max() ?? 0
+        let maxBeamSec = allBeams.last?.timestampSec ?? 0
+        let totalDur = max(0, max(parent.totalDurationSec, max(maxSegEnd, maxBeamSec)))
+        let totalCost = allTracks.reduce(0.0) { $0 + CoreKit.nonNeg($1.estimatedCostUSD) }
+        let totalTokens = allTracks.reduce(0) { acc, t in
+            acc.addingReportingOverflow(max(0, t.totalTokens)).overflow ? Int.max : (acc + max(0, t.totalTokens))
+        }
+        let retryWaste = allTracks.reduce(0.0) { $0 + CoreKit.nonNeg($1.retryWasteUSD) }
+        let retryPct = totalCost > 0 ? min(100, max(0, Int((retryWaste / totalCost * 100.0).rounded()))) : 0
+        let waitSec = mergedIntervalDuration(allTracks.flatMap(\.segments).compactMap { ($0.kind == .humanWait && $0.endSec > $0.startSec) ? ($0.startSec, $0.endSec) : nil })
+        let waitPct = totalDur > 0 ? min(100, max(0, Int((waitSec / totalDur * 100.0).rounded()))) : 0
+        let totalRetries = allTracks.reduce(0) { acc, t in acc + t.segments.reduce(0) { $0 + ($1.kind == .retryLoop ? 1 : 0) } }
+        let mergedTopology: SessionTopologyKind = (parent.topology == .solo && !mergedChildTracks.isEmpty) ? .subagentTree : parent.topology
+        let combinedAnatomy = aggregateAnatomy(from: allTracks) ?? parent.anatomy
+        let resolvedDateLabel: String = {
+            if !parent.dateLabel.isEmpty { return parent.dateLabel }
+            if let orig = validOrigin, orig.isFinite, orig > 0 {
+                return AppDate.dayKey(Date(timeIntervalSince1970: orig))
+            }
+            return sortedInputs.first(where: { !$0.childTimeline.dateLabel.isEmpty })?.childTimeline.dateLabel ?? ""
+        }()
+
+        return ReplayTimeline(
+            id: parent.id,
+            title: parent.title,
+            workspaceLabel: parent.workspaceLabel,
+            topology: mergedTopology,
+            dateLabel: resolvedDateLabel,
+            totalDurationSec: totalDur,
+            tracks: allTracks,
+            beams: allBeams,
+            totalCostUSD: totalCost,
+            totalTokens: totalTokens,
+            retryWasteUSD: retryWaste,
+            retryWastePercent: retryPct,
+            humanWaitSec: waitSec,
+            humanWaitPercent: waitPct,
+            totalRetryLoops: totalRetries,
+            anatomy: combinedAnatomy,
+            source: parent.source
+        )
+    }
+
+    /// Resolves the exact dispatch beam (`toTrackId` + `timestampSec`) for a targeted delegation jump,
+    /// verifying destination track source, structured `(childSource, jobId, round)` without legacy override
+    /// on conflict, and verifiable round dispatch timing (rejecting unverified v1 R2+ cumulative timestamps).
+    public static func resolveDelegationFocus(
+        in timeline: ReplayTimeline,
+        target: ReplayDelegationTarget
+    ) -> ReplayDelegationFocusResolution? {
+        let trackById = Dictionary(timeline.tracks.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
+        let legacyExpectedId = "deleg-dispatch-\(target.jobId)"
+        let roundToken = "· R\(target.expectedRound)"
+        func matchesLegacyRound(_ beam: ReplayBeamEvent) -> Bool {
+            guard let range = beam.summary.range(of: roundToken) else { return false }
+            let after = beam.summary[range.upperBound...]
+            return after.isEmpty || after.hasPrefix(" · ") || after.hasPrefix(" ")
+        }
+        guard let beam = timeline.beams.first(where: { b in
+            guard b.kind == .spawn, b.hasVerifiableRoundDispatch else { return false }
+            guard let destTrack = trackById[b.toTrackId], destTrack.source == target.childSource else { return false }
+            if let beamSrc = b.delegationChildSource, beamSrc != target.childSource { return false }
+            if let beamJob = b.delegationJobId {
+                guard beamJob == target.jobId else { return false }
+            } else {
+                guard b.id == legacyExpectedId else { return false }
+            }
+            if let beamRound = b.delegationRound {
+                guard beamRound == target.expectedRound else { return false }
+            } else {
+                guard matchesLegacyRound(b) else { return false }
+            }
+            return true
+        }) else {
+            return nil
+        }
+        let prog = timeline.totalDurationSec > 0 ? CoreKit.clamp01(beam.timestampSec / timeline.totalDurationSec) : 0
+        return ReplayDelegationFocusResolution(
+            delegationKey: target.delegationKey,
+            trackId: beam.toTrackId,
+            beamId: beam.id,
+            timestampSec: beam.timestampSec,
+            progress: prog
         )
     }
 
@@ -2483,11 +3432,12 @@ public enum ReplayLogic {
             .sorted { $0.timestamp != $1.timestamp ? $0.timestamp < $1.timestamp : $0.stepIndex < $1.stepIndex }
     }
 
-    private static func dominantModelClass(for steps: [ReplayRawStep]) -> ModelClass {
+    private static func dominantModelClass(for steps: [ReplayRawStep], source: AgentSource) -> ModelClass {
         var (tokBy, cntBy) = ([ModelClass: Int](), [ModelClass: Int]())
         for s in steps {
             guard let m = s.model, !m.isEmpty else { continue }
-            let mc = ModelClass.classify(m)
+            let mc = source == .antigravity ? ModelClass.classify(m)
+                : ExternalModelBucket.classify(m, source: source).fallbackModelClass
             tokBy[mc, default: 0] += max(0, s.inputTokens) + max(0, s.cacheReadTokens) + max(0, s.cacheWriteTokens) + max(0, s.outputTokens)
             cntBy[mc, default: 0] += 1
         }
@@ -2511,9 +3461,11 @@ public enum ReplayLogic {
 
     private static func buildTrack(
         id: String, name: String, roleLabel: String, kind: ReplayTrackKind, parentTrackId: String?, depth: Int,
-        steps: [ReplayRawStep], warp: TimeWarp, sqliteData: ReplaySQLiteTrackData? = nil
+        steps: [ReplayRawStep], warp: TimeWarp, sqliteData: ReplaySQLiteTrackData? = nil,
+        source: AgentSource = .antigravity, pricing: NativePricingCatalog = .fallback
     ) -> ReplayTrack {
-        let modelClass = dominantModelClass(for: steps)
+        let modelClass = dominantModelClass(for: steps, source: source)
+        var ratesByModel: [String: ExternalTokenRates] = [:]
         let isVerify = isVerifyIdentity(name: name, roleLabel: roleLabel)
         let baseKind: ReplaySegmentKind = isVerify ? .verify : .work
         var (totalTok, outTok, totalCost, stepCosts, errIdx) = (0, 0, 0.0, [Double](), [Int]())
@@ -2525,11 +3477,19 @@ public enum ReplayLogic {
         for (idx, s) in steps.enumerated() {
             let (inp, cr, cw, out) = (max(0, s.inputTokens), max(0, s.cacheReadTokens), max(0, s.cacheWriteTokens), max(0, s.outputTokens))
             (totalTok, outTok) = (totalTok + inp + cr + cw + out, outTok + out)
-            let cost = estimateStepCostUSD(
-                modelClass: s.model.map(ModelClass.classify) ?? modelClass,
-                inputTokens: inp, cacheReadTokens: cr, cacheWriteTokens: cw, outputTokens: out,
-                model: s.model
-            )
+            let cost: Double
+            if source == .antigravity {
+                cost = estimateStepCostUSD(
+                    modelClass: s.model.map(ModelClass.classify) ?? modelClass,
+                    inputTokens: inp, cacheReadTokens: cr, cacheWriteTokens: cw, outputTokens: out,
+                    model: s.model
+                )
+            } else {
+                let model = s.model ?? "unknown"
+                let rates = ratesByModel[model] ?? ExternalPricing.lookupRates(for: model, source: source, pricing: pricing)
+                ratesByModel[model] = rates
+                cost = rates.costUSD(input: inp, output: out, cacheWrite: cw, cacheRead: cr)
+            }
             stepCosts.append(cost)
             totalCost += cost
             let err = isErrorStep(s)
@@ -2705,7 +3665,7 @@ public enum ReplayLogic {
             id: id, name: name, roleLabel: roleLabel, kind: kind, parentTrackId: parentTrackId, depth: depth,
             modelClass: modelClass, segments: segments, totalTokens: totalTok, outputTokens: outTok,
             estimatedCostUSD: totalCost, retryCount: retryCount, retryWasteUSD: retryWaste,
-            anatomy: trackAnatomy
+            anatomy: trackAnatomy, source: source
         )
     }
 
@@ -2765,7 +3725,7 @@ public enum ReplayLogic {
         }
         return tracks.map { t in
             let pt = coords[t.id] ?? (0.5, 0.5)
-            return ReplayRadarNode(id: t.id, name: t.name, kind: t.kind, depth: t.depth, normX: clampRadar(pt.x), normY: clampRadar(pt.y), parentId: t.parentTrackId, estimatedCostUSD: t.estimatedCostUSD, modelClass: t.modelClass)
+            return ReplayRadarNode(id: t.id, name: t.name, kind: t.kind, depth: t.depth, normX: clampRadar(pt.x), normY: clampRadar(pt.y), parentId: t.parentTrackId, estimatedCostUSD: t.estimatedCostUSD, modelClass: t.modelClass, source: t.source)
         }
     }
 
@@ -3110,6 +4070,17 @@ public struct ReplayStoreState: Equatable, Sendable {
     public var timelinePhase: ReplayTimelinePhase
     public var selectedMissionId, pendingPreferredMissionId: String?
     public var indexGeneration, timelineGeneration: Int
+    public var pendingDelegationTarget: ReplayDelegationTarget?
+    /// Persisted active targeted delegation (preserved across background/⌘R refreshes until user picks another mission).
+    public var activeDelegationTarget: ReplayDelegationTarget?
+    public var resolvedDelegationFocus: ReplayDelegationFocusResolution?
+    public var targetNotice: ReplayTargetNotice?
+    public var targetFocusGeneration: Int
+    public var strictPreferredMission: Bool
+    /// When opening a strict standalone child mission, records the delegation key so missing logs report unavailable instead of falling back to mission #0.
+    public var strictStandaloneNoticeKey: DelegationKey?
+    /// Preserves a readable primary root timeline while probing a fallback parent mission so unreadable fallback restores the root with `.targetUnavailable`.
+    fileprivate var fallbackPreservedTimeline: ReplayTimeline?
     public var missions: [ReplayMissionSummary] { indexPhase.missions }
     public var activeReplay: ReplayTimeline? { timelinePhase.timeline }
     public var isIndexLoading: Bool { indexPhase.isLoading }
@@ -3118,22 +4089,70 @@ public struct ReplayStoreState: Equatable, Sendable {
 
     public init(
         indexPhase: ReplayIndexPhase = .idle, timelinePhase: ReplayTimelinePhase = .idle, selectedMissionId: String? = nil,
-        indexGeneration: Int = 0, timelineGeneration: Int = 0, pendingPreferredMissionId: String? = nil
+        indexGeneration: Int = 0, timelineGeneration: Int = 0, pendingPreferredMissionId: String? = nil,
+        pendingDelegationTarget: ReplayDelegationTarget? = nil,
+        activeDelegationTarget: ReplayDelegationTarget? = nil,
+        resolvedDelegationFocus: ReplayDelegationFocusResolution? = nil,
+        targetNotice: ReplayTargetNotice? = nil,
+        targetFocusGeneration: Int = 0,
+        strictPreferredMission: Bool = false,
+        strictStandaloneNoticeKey: DelegationKey? = nil
     ) {
         (self.indexPhase, self.timelinePhase, self.selectedMissionId, self.indexGeneration, self.timelineGeneration, self.pendingPreferredMissionId) =
             (indexPhase, timelinePhase, selectedMissionId, indexGeneration, timelineGeneration, pendingPreferredMissionId)
+        self.pendingDelegationTarget = pendingDelegationTarget
+        self.activeDelegationTarget = activeDelegationTarget
+        self.resolvedDelegationFocus = resolvedDelegationFocus
+        self.targetNotice = targetNotice
+        self.targetFocusGeneration = max(0, targetFocusGeneration)
+        self.strictPreferredMission = strictPreferredMission
+        self.strictStandaloneNoticeKey = strictStandaloneNoticeKey
+        self.fallbackPreservedTimeline = nil
     }
 }
 
 public enum ReplayStoreEvent: Equatable, Sendable {
     case openBlackBox(preferredMissionId: String? = nil, force: Bool = false, now: Date)
+    case openForDelegation(target: ReplayDelegationTarget, force: Bool = true, now: Date)
+    case openStrictMission(missionId: String, delegationKey: DelegationKey, force: Bool = true, now: Date)
+    case refreshKeepingTarget(force: Bool = true, now: Date)
     case indexLoaded(generation: Int, missions: [ReplayMissionSummary], now: Date)
     case selectMission(id: String, force: Bool = false)
     case timelineLoaded(generation: Int, missionId: String, timeline: ReplayTimeline?)
     case pruneDisabledSources(Set<AgentSource>, loadFallbackTimeline: Bool = true)
+    /// Store-level atomic handler for source enable/disable toggles (R2 P0-1):
+    /// Preserves strict targeted/standalone unavailability instead of falling back to unrelated `missions[0]`.
+    case enabledSourcesChanged(Set<AgentSource>, isBlackBoxActive: Bool, now: Date)
+    case expireIndexFreshness
     case clearSelection
 }
 public enum ReplayStoreEffect: Equatable, Sendable { case scanIndex(generation: Int), loadTimeline(missionId: String, generation: Int) }
+
+/// Latest-wins navigation gate shared across ALL mutually exclusive Replay/Live transitions (R3 P0-1).
+/// Any navigation (opening Black Box, opening delegation replay, selecting a mission, returning to Live,
+/// Notch reveal, or changing enabled sources) invalidates in-flight async standalone replay probes.
+public struct ReplayNavigationGate: Equatable, Sendable {
+    public private(set) var generation: UInt64 = 0
+    public private(set) var authEpoch: UInt64 = 0
+
+    public init() {}
+
+    @discardableResult
+    public mutating func invalidate(authEpoch: UInt64? = nil) -> UInt64 {
+        generation &+= 1
+        if let epoch = authEpoch { self.authEpoch = epoch }
+        return generation
+    }
+
+    public mutating func beginRequest() -> (generation: UInt64, authEpoch: UInt64) {
+        generation &+= 1
+        return (generation, authEpoch)
+    }
+
+    public func isCurrent(generation expectedGen: UInt64, authEpoch expectedEpoch: UInt64) -> Bool {
+        generation == expectedGen && authEpoch == expectedEpoch
+    }
+}
 
 public enum ReplayStoreMachine {
     public static let indexFreshnessTTL: TimeInterval = 5.0
@@ -3142,6 +4161,7 @@ public enum ReplayStoreMachine {
     public static func reduce(_ state: inout ReplayStoreState, event: ReplayStoreEvent, indexTTL: TimeInterval = indexFreshnessTTL) -> [ReplayStoreEffect] {
         switch event {
         case .openBlackBox(let rawPref, let force, let now):
+            clearDelegationTargetState(&state)
             let pref = (rawPref?.isEmpty == false) ? rawPref : nil
             if !force && state.indexPhase.isFresh(now: now, ttl: indexTTL) {
                 state.pendingPreferredMissionId = nil
@@ -3154,37 +4174,206 @@ public enum ReplayStoreMachine {
                 effects.append(.scanIndex(generation: state.indexGeneration))
             }
             state.pendingPreferredMissionId = pref
-            if let sid = pref, let eff = startTimelineLoad(&state, missionId: sid, force: force) { effects.append(eff) }
-            else if pref == nil, force, let cur = state.selectedMissionId, let eff = startTimelineLoad(&state, missionId: cur, force: true) { effects.append(eff) }
+            if let sid = pref {
+                let prefIsLive = state.missions.first(where: { $0.id == sid })?.isLive == true
+                if let eff = startTimelineLoad(&state, missionId: sid, force: force || shouldReloadLive(state, missionId: sid, isLive: prefIsLive)) {
+                    effects.append(eff)
+                }
+            } else if pref == nil, force, let cur = state.selectedMissionId, let eff = startTimelineLoad(&state, missionId: cur, force: true) {
+                effects.append(eff)
+            }
             return effects
+
+        case .openForDelegation(let target, let force, let now):
+            state.resolvedDelegationFocus = nil
+            state.targetNotice = nil
+            state.strictStandaloneNoticeKey = nil
+            state.fallbackPreservedTimeline = nil
+            state.targetFocusGeneration += 1
+            let candidates = target.candidateMissionIds
+            guard let firstMission = candidates.first else {
+                state.pendingDelegationTarget = nil
+                state.activeDelegationTarget = target
+                state.pendingPreferredMissionId = nil
+                state.strictPreferredMission = true
+                clearTimelineSelection(&state)
+                state.targetNotice = .rootUnavailable(delegationKey: target.delegationKey)
+                var effects: [ReplayStoreEffect] = []
+                if force && !state.indexPhase.isFresh(now: now, ttl: indexTTL) && !state.indexPhase.isLoading {
+                    state.indexGeneration += 1
+                    state.indexPhase = .loading(cached: state.missions, generation: state.indexGeneration)
+                    effects.append(.scanIndex(generation: state.indexGeneration))
+                }
+                return effects
+            }
+            state.pendingDelegationTarget = target
+            state.activeDelegationTarget = target
+            state.strictPreferredMission = true
+            state.pendingPreferredMissionId = firstMission
+
+            var effects: [ReplayStoreEffect] = []
+            if !state.indexPhase.isFresh(now: now, ttl: indexTTL) && (force || !state.indexPhase.isLoading) {
+                state.indexGeneration += 1
+                state.indexPhase = .loading(cached: state.missions, generation: state.indexGeneration)
+                effects.append(.scanIndex(generation: state.indexGeneration))
+            }
+            if !force,
+               state.selectedMissionId == firstMission,
+               case .loaded(let existing) = state.timelinePhase,
+               existing.id == firstMission {
+                if let focus = ReplayLogic.resolveDelegationFocus(in: existing, target: target) {
+                    state.resolvedDelegationFocus = focus
+                    state.pendingDelegationTarget = nil
+                    state.targetNotice = nil
+                    state.targetFocusGeneration += 1
+                    return effects
+                }
+                if let fb = target.fallbackMissionId, fb != firstMission,
+                   let eff = startTimelineLoad(&state, missionId: fb, force: true) {
+                    state.fallbackPreservedTimeline = existing
+                    effects.append(eff)
+                    return effects
+                }
+                state.pendingDelegationTarget = nil
+                state.targetNotice = .targetUnavailable(delegationKey: target.delegationKey)
+                state.targetFocusGeneration += 1
+                return effects
+            }
+            if let eff = startTimelineLoad(&state, missionId: firstMission, force: true) {
+                effects.append(eff)
+            }
+            return effects
+
+        case .openStrictMission(let missionId, let delegationKey, let force, let now):
+            state.pendingDelegationTarget = nil
+            state.activeDelegationTarget = nil
+            state.resolvedDelegationFocus = nil
+            state.targetNotice = nil
+            state.fallbackPreservedTimeline = nil
+            state.strictPreferredMission = true
+            state.strictStandaloneNoticeKey = delegationKey
+            state.targetFocusGeneration += 1
+            guard !missionId.isEmpty else {
+                state.pendingPreferredMissionId = nil
+                clearTimelineSelection(&state)
+                state.targetNotice = .rootUnavailable(delegationKey: delegationKey)
+                var effects: [ReplayStoreEffect] = []
+                if force || (!state.indexPhase.isFresh(now: now, ttl: indexTTL) && !state.indexPhase.isLoading) {
+                    state.indexGeneration += 1
+                    state.indexPhase = .loading(cached: state.missions, generation: state.indexGeneration)
+                    effects.append(.scanIndex(generation: state.indexGeneration))
+                }
+                return effects
+            }
+            state.pendingPreferredMissionId = missionId
+            var effects: [ReplayStoreEffect] = []
+            if !state.indexPhase.isFresh(now: now, ttl: indexTTL) && (force || !state.indexPhase.isLoading) {
+                state.indexGeneration += 1
+                state.indexPhase = .loading(cached: state.missions, generation: state.indexGeneration)
+                effects.append(.scanIndex(generation: state.indexGeneration))
+            }
+            if let eff = startTimelineLoad(&state, missionId: missionId, force: force) {
+                effects.append(eff)
+            }
+            return effects
+
+        case .refreshKeepingTarget(let force, let now):
+            if let activeTarget = state.pendingDelegationTarget ?? state.activeDelegationTarget {
+                return reduce(&state, event: .openForDelegation(target: activeTarget, force: force, now: now), indexTTL: indexTTL)
+            }
+            if state.strictPreferredMission,
+               let standaloneKey = state.strictStandaloneNoticeKey {
+                let cur = state.selectedMissionId ?? state.pendingPreferredMissionId ?? ""
+                return reduce(&state, event: .openStrictMission(missionId: cur, delegationKey: standaloneKey, force: force, now: now), indexTTL: indexTTL)
+            }
+            return reduce(&state, event: .openBlackBox(preferredMissionId: state.selectedMissionId, force: force, now: now), indexTTL: indexTTL)
+
         case .indexLoaded(let gen, let missions, let now):
             guard case .loading(_, let activeGen) = state.indexPhase, activeGen == gen, gen == state.indexGeneration else { return [] }
             state.indexPhase = .loaded(missions, loadedAt: now)
             let pref = state.pendingPreferredMissionId
             state.pendingPreferredMissionId = nil
+            // Never silently redirect a targeted delegation or strict standalone jump to missions[0]!
+            if state.strictPreferredMission {
+                return []
+            }
             return resolveFreshSelection(&state, preferred: pref, missions: missions, allowUnlistedPreferred: false)
+
         case .selectMission(let id, let force):
             guard !id.isEmpty else { return [] }
+            clearDelegationTargetState(&state)
             state.pendingPreferredMissionId = nil
             return startTimelineLoad(&state, missionId: id, force: force).map { [$0] } ?? []
+
         case .timelineLoaded(let gen, let missionId, let timeline):
             guard case .loading(let loadingId, let activeGen) = state.timelinePhase,
                   activeGen == gen, gen == state.timelineGeneration, loadingId == missionId, state.selectedMissionId == missionId else { return [] }
+            if let target = state.pendingDelegationTarget {
+                if let tl = timeline {
+                    guard tl.id == missionId else { return [] }
+                    state.timelinePhase = .loaded(tl)
+                    if let focus = ReplayLogic.resolveDelegationFocus(in: tl, target: target) {
+                        state.resolvedDelegationFocus = focus
+                        state.targetNotice = nil
+                        state.pendingDelegationTarget = nil
+                        state.fallbackPreservedTimeline = nil
+                        state.targetFocusGeneration += 1
+                        return []
+                    }
+                    if missionId == target.primaryMissionId,
+                       let fb = target.fallbackMissionId, fb != missionId,
+                       let eff = startTimelineLoad(&state, missionId: fb, force: true) {
+                        state.fallbackPreservedTimeline = tl
+                        return [eff]
+                    }
+                    state.resolvedDelegationFocus = nil
+                    state.targetNotice = .targetUnavailable(delegationKey: target.delegationKey)
+                    state.pendingDelegationTarget = nil
+                    state.fallbackPreservedTimeline = nil
+                    state.targetFocusGeneration += 1
+                    return []
+                } else {
+                    if missionId == target.primaryMissionId,
+                       let fb = target.fallbackMissionId, fb != missionId,
+                       let eff = startTimelineLoad(&state, missionId: fb, force: true) {
+                        return [eff]
+                    }
+                    if let preserved = state.fallbackPreservedTimeline {
+                        state.selectedMissionId = preserved.id
+                        state.timelinePhase = .loaded(preserved)
+                        state.resolvedDelegationFocus = nil
+                        state.targetNotice = .targetUnavailable(delegationKey: target.delegationKey)
+                        state.pendingDelegationTarget = nil
+                        state.fallbackPreservedTimeline = nil
+                        state.targetFocusGeneration += 1
+                        return []
+                    }
+                    state.timelinePhase = .unavailable(missionId: missionId)
+                    state.resolvedDelegationFocus = nil
+                    state.targetNotice = .rootUnavailable(delegationKey: target.delegationKey)
+                    state.pendingDelegationTarget = nil
+                    state.fallbackPreservedTimeline = nil
+                    state.targetFocusGeneration += 1
+                    return []
+                }
+            }
             if let tl = timeline {
                 guard tl.id == missionId else { return [] }
                 state.timelinePhase = .loaded(tl)
+                state.targetNotice = nil
             } else {
                 state.timelinePhase = .unavailable(missionId: missionId)
+                if let standaloneKey = state.strictStandaloneNoticeKey {
+                    state.targetNotice = .rootUnavailable(delegationKey: standaloneKey)
+                    state.targetFocusGeneration += 1
+                }
             }
             return []
+
         case .pruneDisabledSources(let enabled, let loadFallback):
             var allowed = enabled
             allowed.insert(.antigravity)
-            func idSource(_ id: String) -> AgentSource {
-                if id.hasPrefix("cdx:") { return .codex }
-                if id.hasPrefix("cc:") { return .claudeCode }
-                return .antigravity
-            }
+            func idSource(_ id: String) -> AgentSource { ReplayLogic.missionSource(for: id) }
             switch state.indexPhase {
             case .idle:
                 break
@@ -3210,32 +4399,142 @@ public enum ReplayStoreMachine {
                 }
             }()
             if selDisallowed || tlDisallowed {
+                let strictKey: DelegationKey? = state.strictPreferredMission
+                    ? (state.pendingDelegationTarget?.delegationKey
+                        ?? state.activeDelegationTarget?.delegationKey
+                        ?? state.strictStandaloneNoticeKey)
+                    : nil
+                clearDelegationTargetState(&state)
+                if let sk = strictKey {
+                    // R2 P0-1: Preserve strict unavailable state + explicit notice instead of silently redirecting to missions[0].
+                    state.strictPreferredMission = true
+                    state.strictStandaloneNoticeKey = sk
+                    state.targetNotice = .rootUnavailable(delegationKey: sk)
+                    state.targetFocusGeneration += 1
+                    clearTimelineSelection(&state)
+                    return []
+                }
                 if loadFallback, let first = state.missions.first {
                     return startTimelineLoad(&state, missionId: first.id, force: false).map { [$0] } ?? []
                 }
                 clearTimelineSelection(&state)
+                return []
+            }
+            // P0-12: Invalidate ANY in-flight timeline load (including AGY-rooted combined replays!)
+            // when source permissions change so an old load with disabled external rollouts can NEVER commit.
+            if case .loading(let loadingId, _) = state.timelinePhase {
+                state.fallbackPreservedTimeline = nil
+                if loadFallback {
+                    return startTimelineLoad(&state, missionId: loadingId, force: true).map { [$0] } ?? []
+                }
+                state.timelineGeneration += 1
+                state.timelinePhase = .idle
+                return []
+            }
+            if case .loaded(let tl) = state.timelinePhase,
+               tl.tracks.contains(where: { !allowed.contains($0.source) }) {
+                state.fallbackPreservedTimeline = nil
+                if loadFallback {
+                    return startTimelineLoad(&state, missionId: tl.id, force: true).map { [$0] } ?? []
+                }
+                clearDelegationTargetState(&state)
+                clearTimelineSelection(&state)
             }
             return []
+
+        case .enabledSourcesChanged(let enabled, let isBlackBoxActive, let now):
+            var allowed = enabled
+            allowed.insert(.antigravity)
+            let prevDelegTarget = state.pendingDelegationTarget ?? state.activeDelegationTarget
+            let prevStrict = state.strictPreferredMission
+            let prevStandaloneKey = state.strictStandaloneNoticeKey
+            let prevSelected = state.selectedMissionId
+
+            _ = reduce(&state, event: .pruneDisabledSources(allowed, loadFallbackTimeline: false), indexTTL: indexTTL)
+
+            guard isBlackBoxActive else {
+                _ = reduce(&state, event: .expireIndexFreshness, indexTTL: indexTTL)
+                return []
+            }
+
+            if let target = prevDelegTarget {
+                let updatedTarget = ReplayDelegationTarget(
+                    delegationKey: target.delegationKey,
+                    primaryMissionId: target.primaryMissionId.flatMap { allowed.contains(ReplayLogic.missionSource(for: $0)) ? $0 : nil },
+                    fallbackMissionId: target.fallbackMissionId.flatMap { allowed.contains(ReplayLogic.missionSource(for: $0)) ? $0 : nil },
+                    standaloneChildMissionId: target.standaloneChildMissionId.flatMap { allowed.contains(ReplayLogic.missionSource(for: $0)) ? $0 : nil }
+                )
+                return reduce(&state, event: .openForDelegation(target: updatedTarget, force: true, now: now), indexTTL: indexTTL)
+            }
+            if prevStrict, let sk = prevStandaloneKey {
+                let keptStrictId: String = prevSelected.flatMap { id in
+                    allowed.contains(ReplayLogic.missionSource(for: id)) ? id : nil
+                } ?? ""
+                return reduce(&state, event: .openStrictMission(missionId: keptStrictId, delegationKey: sk, force: true, now: now), indexTTL: indexTTL)
+            }
+            let keptPreferred: String? = prevSelected.flatMap { id in
+                allowed.contains(ReplayLogic.missionSource(for: id)) ? id : nil
+            }
+            return reduce(&state, event: .openBlackBox(preferredMissionId: keptPreferred, force: true, now: now), indexTTL: indexTTL)
+
+        case .expireIndexFreshness:
+            switch state.indexPhase {
+            case .idle:
+                break
+            case .loading(let cached, _):
+                state.indexGeneration += 1
+                state.indexPhase = cached.isEmpty ? .idle : .loaded(cached, loadedAt: .distantPast)
+            case .loaded(let list, _):
+                state.indexPhase = list.isEmpty ? .idle : .loaded(list, loadedAt: .distantPast)
+            }
+            if state.timelinePhase != .idle {
+                state.timelineGeneration += 1
+                state.timelinePhase = .idle
+            }
+            clearDelegationTargetState(&state)
+            return []
+
         case .clearSelection:
             state.pendingPreferredMissionId = nil
+            clearDelegationTargetState(&state)
             clearTimelineSelection(&state)
             return []
         }
     }
 
+    private static func clearDelegationTargetState(_ state: inout ReplayStoreState) {
+        state.pendingDelegationTarget = nil
+        state.activeDelegationTarget = nil
+        state.resolvedDelegationFocus = nil
+        state.targetNotice = nil
+        state.strictPreferredMission = false
+        state.strictStandaloneNoticeKey = nil
+        state.fallbackPreservedTimeline = nil
+    }
+
+    private static func shouldReloadLive(_ state: ReplayStoreState, missionId: String, isLive: Bool) -> Bool {
+        guard isLive else { return false }
+        if case .loading(let id, _) = state.timelinePhase, id == missionId { return false }
+        return true
+    }
+
     private static func resolveFreshSelection(_ state: inout ReplayStoreState, preferred: String?, missions: [ReplayMissionSummary], allowUnlistedPreferred: Bool) -> [ReplayStoreEffect] {
         if let pref = preferred, allowUnlistedPreferred || missions.contains(where: { $0.id == pref }) {
-            return startTimelineLoad(&state, missionId: pref, force: false).map { [$0] } ?? []
+            let prefIsLive = missions.first(where: { $0.id == pref })?.isLive == true
+            return startTimelineLoad(&state, missionId: pref, force: shouldReloadLive(state, missionId: pref, isLive: prefIsLive)).map { [$0] } ?? []
         }
         guard let first = missions.first else {
             clearTimelineSelection(&state)
             return []
         }
-        if preferred == nil, let cur = state.selectedMissionId, missions.contains(where: { $0.id == cur }) {
-            guard state.timelinePhase == .idle || state.timelinePhase.missionId != cur else { return [] }
-            return startTimelineLoad(&state, missionId: cur, force: false).map { [$0] } ?? []
+        if preferred == nil, let cur = state.selectedMissionId, let curMission = missions.first(where: { $0.id == cur }) {
+            let reloadLive = shouldReloadLive(state, missionId: cur, isLive: curMission.isLive)
+            if !reloadLive {
+                guard state.timelinePhase == .idle || state.timelinePhase.missionId != cur else { return [] }
+            }
+            return startTimelineLoad(&state, missionId: cur, force: reloadLive).map { [$0] } ?? []
         }
-        return startTimelineLoad(&state, missionId: first.id, force: false).map { [$0] } ?? []
+        return startTimelineLoad(&state, missionId: first.id, force: shouldReloadLive(state, missionId: first.id, isLive: first.isLive)).map { [$0] } ?? []
     }
     private static func startTimelineLoad(_ state: inout ReplayStoreState, missionId: String, force: Bool) -> ReplayStoreEffect? {
         guard !missionId.isEmpty else { return nil }
@@ -3272,6 +4571,7 @@ public enum ReplayPlayPhase: Equatable, Sendable { case paused, playing, scrubbi
 public enum ReplayHapticCue: Equatable, Sendable { case playToggle, scrubDetent, anomalyEnter, stepEvent, speedChange }
 public enum ReplayPlaybackEvent: Equatable, Sendable {
     case syncTimeline(id: String, durationSec: Double, suggestedProgress: Double, pinnedMissionId: String? = nil)
+    case seekToProgress(Double, timelineId: String, durationSec: Double)
     case togglePlay(durationSec: Double, isActive: Bool, reduceMotion: Bool), beginScrub, scrub(progress: Double, timeline: ReplayTimeline)
     case endScrub(isActive: Bool, reduceMotion: Bool), tick(dt: Double, timeline: ReplayTimeline, isActive: Bool, reduceMotion: Bool)
     case stepPrev(timeline: ReplayTimeline), stepNext(timeline: ReplayTimeline), cycleSpeed, setSpeed(ReplaySpeed), setActive(Bool, reduceMotion: Bool)
@@ -3399,6 +4699,14 @@ public enum ReplayPlaybackMachine {
                 return dur <= 0 ? pauseAndStopTimer(&state) : []
             }
             (state.loadedTimelineId, state.loadedDurationSec, state.progress, state.sweepAngleDeg) = (id, dur, prog, ReplayLogic.normalizeDegrees(prog * 720.0))
+            return pauseAndStopTimer(&state)
+        case .seekToProgress(let rawProg, let timelineId, let durationSec):
+            guard !timelineId.isEmpty, rawProg.isFinite else { return [] }
+            let dur = CoreKit.nonNeg(durationSec)
+            let clamped = CoreKit.clamp01(rawProg)
+            (state.loadedTimelineId, state.loadedDurationSec, state.progress, state.sweepAngleDeg) =
+                (timelineId, dur, clamped, ReplayLogic.normalizeDegrees(clamped * 720.0))
+            (state.lastScrubBucket, state.wasInsideAnomaly) = (-1, false)
             return pauseAndStopTimer(&state)
         case .togglePlay(let durationSec, let isActive, _):
             let dur = CoreKit.nonNeg(durationSec)

@@ -61,7 +61,7 @@ private func buildGenMetadataBlob(
 
 // MARK: - Native Scanner Core Test Suite
 
-@Suite("NativeScanner Core — Pricing, Protobuf, SWAR JSONL, DST & Binary Cache v3")
+@Suite("NativeScanner Core — Pricing, Protobuf, SWAR JSONL, DST & Binary Cache v4")
 struct NativeScannerTests {
 
     // MARK: - 1. Pricing Catalog & Wildcards
@@ -611,7 +611,7 @@ struct NativeScannerTests {
         // Oracle JSON round-trip (with & without sessions)
         let objWith = report.toOracleJSONObject(includeSessions: true)
         #expect(objWith["sessions"] != nil)
-        #expect(objWith["script_version"] as? String == "3.3.0")
+        #expect(objWith["script_version"] as? String == "3.4.0")
         #expect(UsageParser.parsePeriod(objWith) == report.period)
         #expect(UsageParser.parseAllDailyBreakdown(objWith) == report.dailyBreakdown)
         #expect(UsageParser.parseTimeSection(objWith) == report.time)
@@ -641,10 +641,10 @@ struct NativeScannerTests {
         #expect(NativeScannerLogic.aggregateYearTime(entries: [(fCli, eCli)], year: 9999, timeZone: utc).isEmpty)
     }
 
-    // MARK: - 7. Binary Scan Cache v3 Codec ("AGY3")
+    // MARK: - 7. Binary Scan Cache v4 Codec ("AGY3" + fmtVer=4)
 
-    @Test("Binary scan cache v3 round-trips deterministically & safely rejects truncation/corruption")
-    func binaryScanCacheV3Codec() {
+    @Test("Binary scan cache v4 round-trips deterministically & safely rejects legacy v3/truncation/corruption")
+    func binaryScanCacheV4Codec() {
         let entry = NativeParsedFileEntry(
             convId: "conv-bin-1",
             inode: 987_654_321,
@@ -681,6 +681,22 @@ struct NativeScannerTests {
         let encoded2 = NativeScannerLogic.encodeScanCacheBinary(files: files, tzStamp: tzStamp, gapMinutes: 10)
         #expect(encoded1 == encoded2) // Byte-for-byte deterministic
         #expect(Array(encoded1.prefix(4)) == [0x41, 0x47, 0x59, 0x33]) // "AGY3"
+        #expect(Array(encoded1[4..<8]) == [0x04, 0x00, 0x00, 0x00]) // scanCacheFormatVersion == 4
+
+        // Legacy v3 payload (with valid recomputed FNV-1a32 checksum) must be rejected so poisoned v3 caches rebuild
+        var legacyV3 = encoded1
+        legacyV3[4] = 0x03
+        var fnv: UInt32 = 2_166_136_261
+        for byte in legacyV3.dropLast(4) {
+            fnv ^= UInt32(byte)
+            fnv = fnv &* 16_777_619
+        }
+        let crcBase = legacyV3.count - 4
+        legacyV3[crcBase] = UInt8(truncatingIfNeeded: fnv)
+        legacyV3[crcBase + 1] = UInt8(truncatingIfNeeded: fnv >> 8)
+        legacyV3[crcBase + 2] = UInt8(truncatingIfNeeded: fnv >> 16)
+        legacyV3[crcBase + 3] = UInt8(truncatingIfNeeded: fnv >> 24)
+        #expect(NativeScannerLogic.decodeScanCacheBinary(legacyV3, expectedTZStamp: tzStamp, expectedGapMinutes: 10) == nil)
 
         let decoded = NativeScannerLogic.decodeScanCacheBinary(encoded1, expectedTZStamp: tzStamp, expectedGapMinutes: 10)
         #expect(decoded == files)

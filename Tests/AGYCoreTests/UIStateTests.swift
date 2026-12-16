@@ -506,7 +506,7 @@ struct UIStateTests {
             mode: .blackBox
         ) == .replayStepNext)
 
-        // Up/Down/Return are ignored in blackBox mode; Space/Left/Right are ignored in live mode
+        // Up/Down/Return are ignored in blackBox mode; Space is ignored in live mode; Left/Right expand/collapse in live mode
         #expect(SessionKeyRouter.route(
             keyCode: SessionKeyRouter.keyCodeReturn,
             modifiers: [],
@@ -537,7 +537,15 @@ struct UIStateTests {
             isPanelVisible: true,
             isSessionTabActive: true,
             mode: .live
-        ) == .ignore)
+        ) == .collapseSelection)
+
+        #expect(SessionKeyRouter.route(
+            keyCode: SessionKeyRouter.keyCodeRightArrow,
+            modifiers: [.numericPad, .function],
+            isPanelVisible: true,
+            isSessionTabActive: true,
+            mode: .live
+        ) == .expandSelection)
 
         // Hidden panel still gates blackBox keys
         #expect(SessionKeyRouter.route(
@@ -867,5 +875,300 @@ struct UIStateTests {
         #expect(lru.count == 0)
         lru.set(42, for: "fresh")
         #expect(lru.count == 1 && lru.get("fresh") == 42)
+    }
+
+    // MARK: - Stage 2: LiveProjection, LiveLayoutSignature & Typed SessionDeckMachine
+
+    @Test("LiveProjection caps ordinary children at 2 + .more, keeps urgent/selected/revealed visible, preserves unfiltered hasAnyDelegation, and builds O(1) radarNodeToVisibleRow")
+    func liveProjectionMoreCapHoverMapAndLayoutSignature() {
+        let now: Double = 1_780_000_000
+        let p1 = SessionInfo(pid: 100, sessionId: "agy-1", cwd: "/repo/alpha", status: .busy, updatedAt: now * 1000, source: .antigravity)
+        let p2 = SessionInfo(pid: 101, sessionId: "agy-2", cwd: "/repo/beta", status: .idle, updatedAt: (now - 10) * 1000, source: .antigravity)
+        let c1 = SessionInfo(pid: 201, sessionId: "tid-1", cwd: "/repo/alpha", status: .busy, updatedAt: now * 1000, source: .codex)
+        let c2 = SessionInfo(pid: 202, sessionId: "tid-2", cwd: "/repo/alpha", status: .busy, updatedAt: now * 1000, source: .codex)
+        let c3 = SessionInfo(pid: 203, sessionId: "tid-3", cwd: "/repo/alpha", status: .busy, updatedAt: now * 1000, source: .codex)
+
+        func manifest(_ jobId: String, tid: String, pid: Int?, state: DelegationState, startedOffset: Double, endedOffset: Double? = nil) -> DelegationManifestRecord {
+            DelegationManifestRecord(
+                jobId: jobId, parentConversationId: "agy-1", rootConversationId: "agy-1",
+                parentSource: .antigravity, childSource: .codex, childThreadId: tid, childPid: pid,
+                round: 1, state: state, lastEventAt: Date(timeIntervalSince1970: now - 2),
+                startedAt: Date(timeIntervalSince1970: now - startedOffset),
+                endedAt: endedOffset.map { Date(timeIntervalSince1970: now - $0) },
+                harness: "agy2codex"
+            )
+        }
+        // 1 urgent error child + 3 ordinary running children under p1
+        let mErr = manifest("j-err", tid: "tid-err", pid: nil, state: .failed, startedOffset: 90, endedOffset: 10)
+        let mRun1 = manifest("j-r1", tid: "tid-1", pid: 201, state: .running, startedOffset: 60)
+        let mRun2 = manifest("j-r2", tid: "tid-2", pid: 202, state: .running, startedOffset: 50)
+        let mRun3 = manifest("j-r3", tid: "tid-3", pid: 203, state: .running, startedOffset: 40)
+
+        let res = SessionLogic.reconcileDelegationsDetailed(
+            sessions: [p1, p2, c1, c2, c3],
+            manifests: [mErr, mRun1, mRun2, mRun3],
+            alivePids: [100, 101, 201, 202, 203],
+            authorizedOrphanSources: [],
+            now: now
+        )
+        let dkErr = DelegationKey(childSource: .codex, jobId: "j-err", round: 1)
+        let dk1 = DelegationKey(childSource: .codex, jobId: "j-r1", round: 1)
+        let dk2 = DelegationKey(childSource: .codex, jobId: "j-r2", round: 1)
+        let dk3 = DelegationKey(childSource: .codex, jobId: "j-r3", round: 1)
+
+        // Default ALL projection: p1 promoted ONCE to 04.2 (removed from workspace), p2 stays in workspace
+        let proj = LiveProjection.build(resolution: res, labels: ["/repo/alpha": "alpha", "/repo/beta": "beta"], doneUnseenKeys: [p2.sessionKey], filter: .all)
+        #expect(proj.attentionGroups.count == 1)
+        #expect(proj.workspaceSections.map(\.label) == ["beta"])
+        #expect(proj.attentionGroups[0].visibleChildren.map(\.key) == [dkErr, dk1, dk2])
+        #expect(proj.attentionGroups[0].hiddenOrdinaryCount == 1)
+        #expect(!proj.attentionGroups[0].canCollapseMore)
+        #expect(proj.orderedRowKeys == [
+            .root(p1.sessionKey),
+            .delegation(dkErr),
+            .delegation(dk1),
+            .delegation(dk2),
+            .more(parentKey: p1.sessionKey),
+            .root(p2.sessionKey),
+        ])
+        // O(1) radar hover map: visible child -> .delegation, collapsed 3rd child -> .root (still interactive!)
+        #expect(proj.radarNodeToVisibleRow[c1.sessionKey] == .delegation(dk1))
+        #expect(proj.radarNodeToVisibleRow[c3.sessionKey] == .root(p1.sessionKey))
+        #expect(proj.radarInteractiveKeys.contains(c3.sessionKey))
+        #expect(proj.hasAnyDelegation)
+        #expect(proj.layoutSignature.shouldPersistSharedHeight)
+
+        // Switching to .done filter shows 0 children, yet hasAnyDelegation stays true (prevents 14pt icon column shift!)
+        let doneProj = LiveProjection.build(resolution: res, labels: [:], doneUnseenKeys: [p2.sessionKey], filter: .done)
+        #expect(doneProj.hasAnyDelegation)
+        #expect(doneProj.orderedRowKeys == [.root(p2.sessionKey)])
+        #expect(!doneProj.radarInteractiveKeys.contains(c1.sessionKey))
+        #expect(!doneProj.layoutSignature.shouldPersistSharedHeight)
+
+        // Expanding .more reveals 3rd child, enables canCollapseMore, and flips hover map to exact child row
+        let expandedProj = LiveProjection.build(resolution: res, labels: [:], doneUnseenKeys: [p2.sessionKey], filter: .all, expandedMoreParents: [p1.sessionKey])
+        #expect(expandedProj.attentionGroups[0].visibleChildren.map(\.key) == [dkErr, dk1, dk2, dk3])
+        #expect(expandedProj.attentionGroups[0].hiddenOrdinaryCount == 0)
+        #expect(expandedProj.attentionGroups[0].canCollapseMore)
+        #expect(expandedProj.radarNodeToVisibleRow[c3.sessionKey] == .delegation(dk3))
+        #expect(!expandedProj.layoutSignature.shouldPersistSharedHeight)
+
+        // Selected/detail-pinned 3rd child stays visible even when not expanded
+        let pinnedProj = LiveProjection.build(resolution: res, labels: [:], doneUnseenKeys: [], filter: .all, expandedDetailKey: dk3)
+        #expect(pinnedProj.attentionGroups[0].visibleChildren.map(\.key).contains(dk3))
+        #expect(!pinnedProj.layoutSignature.shouldPersistSharedHeight)
+    }
+
+    @Test("Typed SessionDeckMachine handles screen-order ↑/↓/←/→/↵, single detail drawer, reveal filter reset, stale discard & copy feedback generation")
+    func typedSessionDeckMachineWorkflow() {
+        let now: Double = 1_780_000_000
+        let p1 = SessionInfo(pid: 100, sessionId: "agy-1", cwd: "/repo/a", status: .busy, updatedAt: now * 1000, source: .antigravity)
+        let m1 = DelegationManifestRecord(jobId: "j1", parentConversationId: "agy-1", parentSource: .antigravity, childSource: .codex, childThreadId: "t1", childPid: 201, round: 1, state: .running, lastEventAt: Date(timeIntervalSince1970: now - 1), startedAt: Date(timeIntervalSince1970: now - 30), harness: "agy2codex")
+        let m2 = DelegationManifestRecord(jobId: "j2", parentConversationId: "agy-1", parentSource: .antigravity, childSource: .codex, childThreadId: "t2", childPid: 202, round: 1, state: .running, lastEventAt: Date(timeIntervalSince1970: now - 1), startedAt: Date(timeIntervalSince1970: now - 20), harness: "agy2codex")
+        let m3 = DelegationManifestRecord(jobId: "j3", parentConversationId: "agy-1", parentSource: .antigravity, childSource: .codex, childThreadId: "t3", childPid: 203, round: 1, state: .running, lastEventAt: Date(timeIntervalSince1970: now - 1), startedAt: Date(timeIntervalSince1970: now - 10), harness: "agy2codex")
+
+        let res = SessionLogic.reconcileDelegationsDetailed(sessions: [p1], manifests: [m1, m2, m3], alivePids: [100, 201, 202, 203], authorizedOrphanSources: [], now: now)
+        let dk1 = DelegationKey(childSource: .codex, jobId: "j1", round: 1)
+        let dk3 = DelegationKey(childSource: .codex, jobId: "j3", round: 1)
+
+        var deck = SessionDeckState()
+        func proj() -> LiveProjection {
+            LiveProjection.build(resolution: res, labels: [:], doneUnseenKeys: [], filter: deck.filter, expandedMoreParents: deck.expandedMoreParents, expandedDetailKey: deck.expandedDetailKey, selectedRowKey: deck.selectedRowKey)
+        }
+
+        // Move down twice: .root -> .delegation(dk1)
+        _ = SessionDeckMachine.reduce(&deck, event: .moveSelectionRow(delta: 1, projection: proj()))
+        #expect(deck.selectedRowKey == .root(p1.sessionKey))
+        _ = SessionDeckMachine.reduce(&deck, event: .moveSelectionRow(delta: 1, projection: proj()))
+        #expect(deck.selectedRowKey == .delegation(dk1))
+        #expect(deck.pendingScrollTarget == .delegation(dk1))
+
+        // Right arrow opens inline detail drawer; Left arrow closes detail drawer first, then moves to root!
+        _ = SessionDeckMachine.reduce(&deck, event: .expandSelectionRow(projection: proj()))
+        #expect(deck.expandedDetailKey == dk1)
+        _ = SessionDeckMachine.reduce(&deck, event: .collapseSelectionRow(projection: proj()))
+        #expect(deck.expandedDetailKey == nil)
+        #expect(deck.selectedRowKey == .delegation(dk1))
+        _ = SessionDeckMachine.reduce(&deck, event: .collapseSelectionRow(projection: proj()))
+        #expect(deck.selectedRowKey == .root(p1.sessionKey))
+
+        // Activating hidden 3rd child before expanding is discarded cleanly (NEVER jumps to root #0!)
+        #expect(SessionDeckMachine.reduce(&deck, event: .activateRow(.delegation(dk3), projection: proj())).isEmpty)
+        #expect(SessionDeckMachine.reduce(&deck, event: .requestDelegationAction(dk3, projection: proj())).isEmpty)
+
+        // Reveal hidden 3rd child while filtered to .waiting -> switches filter to .all, expands .more, opens detail & scrolls!
+        deck.filter = .waiting
+        let revEff = SessionDeckMachine.reduce(&deck, event: .revealDelegation(dk3, parentKey: p1.sessionKey, isCurrentlyVisible: false))
+        #expect(deck.filter == .all)
+        #expect(deck.expandedMoreParents.contains(p1.sessionKey))
+        #expect(deck.expandedDetailKey == dk3)
+        #expect(deck.selectedRowKey == .delegation(dk3))
+        #expect(revEff == [.revealRow(.delegation(dk3))])
+
+        // Collapsing .more while 3rd child is selected/open closes its drawer and moves selection to parent root!
+        _ = SessionDeckMachine.reduce(&deck, event: .collapseMore(parentKey: p1.sessionKey, projection: proj()))
+        #expect(!deck.expandedMoreParents.contains(p1.sessionKey))
+        #expect(deck.expandedDetailKey == nil)
+        #expect(deck.selectedRowKey == .root(p1.sessionKey))
+
+        // Copy feedback generation prevents stale timer from clearing newer feedback
+        let fb1 = SessionDeckMachine.reduce(&deck, event: .recordCopyFeedback(rowKey: .delegation(dk1), action: .takeover, outcome: .copied))
+        #expect(fb1 == [.scheduleCopyFeedbackClear(generation: 1, after: 1.5)])
+        _ = SessionDeckMachine.reduce(&deck, event: .recordCopyFeedback(rowKey: .root(p1.sessionKey), action: .compact, outcome: .copied))
+        _ = SessionDeckMachine.reduce(&deck, event: .expireCopyFeedback(generation: 1))
+        #expect(deck.copyFeedback?.generation == 2)
+        _ = SessionDeckMachine.reduce(&deck, event: .expireCopyFeedback(generation: 2))
+        #expect(deck.copyFeedback == nil)
+    }
+
+    @Test("Stage 2 R2 P0-06/P0-04/P0-08/P1-6: selectionInvalidated discards Return, replay waits for verification, generation-checked scroll consume, viewport layout signature, bounded PanelHeightState & heartbeat-stable root order")
+    func stage2R2DeckSelectionScrollViewportAndStableOrder() throws {
+        let now: Double = 1_780_000_000
+        let pA = SessionInfo(pid: 100, sessionId: "agy-A", cwd: "/repo/a", status: .busy, startedAt: (now - 100) * 1000, updatedAt: (now - 50) * 1000, source: .antigravity)
+        let pB = SessionInfo(pid: 101, sessionId: "agy-B", cwd: "/repo/a", status: .busy, startedAt: (now - 60) * 1000, updatedAt: (now - 1) * 1000, source: .antigravity)
+        let mB1 = DelegationManifestRecord(jobId: "j-b1", parentConversationId: "agy-B", parentSource: .antigravity, childSource: .codex, childThreadId: "t-b1", childPid: 201, round: 1, state: .running, lastEventAt: Date(timeIntervalSince1970: now - 1), startedAt: Date(timeIntervalSince1970: now - 20), harness: "agy2codex")
+
+        let resFull = SessionLogic.reconcileDelegationsDetailed(sessions: [pA, pB], manifests: [mB1], alivePids: [100, 101, 201], authorizedOrphanSources: [], now: now)
+        let resNoChild = SessionLogic.reconcileDelegationsDetailed(sessions: [pA, pB], manifests: [], alivePids: [100, 101], authorizedOrphanSources: [], now: now)
+        let dkB1 = DelegationKey(childSource: .codex, jobId: "j-b1", round: 1)
+
+        // 1. P0-06: Fresh deck (.initialUnselected) activates row 0 on Enter
+        var freshDeck = SessionDeckState()
+        #expect(freshDeck.selectionStatus == .initialUnselected)
+        let projFull = LiveProjection.build(resolution: resFull, labels: [:], doneUnseenKeys: [], filter: .all)
+        let freshEff = SessionDeckMachine.reduce(&freshDeck, event: .activateSelectedRow(projection: projFull))
+        #expect(freshEff == [.jumpToSessionKey(pA.sessionKey)])
+
+        // Select B's child -> scan removes B's child -> selectionStatus becomes .selectionInvalidated -> Enter MUST NOT jump to A!
+        var deck = SessionDeckState(selectedRowKey: .delegation(dkB1))
+        let projNoChild = LiveProjection.build(resolution: resNoChild, labels: [:], doneUnseenKeys: [], filter: .all)
+        _ = SessionDeckMachine.reduce(&deck, event: .syncProjection(projNoChild))
+        #expect(deck.selectionStatus == .selectionInvalidated)
+        #expect(deck.selectedRowKey == nil)
+        // Subsequent sync preserves .selectionInvalidated
+        _ = SessionDeckMachine.reduce(&deck, event: .syncProjection(projNoChild))
+        #expect(deck.selectionStatus == .selectionInvalidated)
+        // Pressing Enter while .selectionInvalidated MUST discard cleanly (never activate pA!)
+        let enterAfterVanish = SessionDeckMachine.reduce(&deck, event: .activateSelectedRow(projection: projNoChild))
+        #expect(enterAfterVanish.isEmpty)
+        // Explicit down arrow re-establishes .selected(row0), and NOW Enter activates row0
+        _ = SessionDeckMachine.reduce(&deck, event: .moveSelectionRow(delta: 1, projection: projNoChild))
+        #expect(deck.selectionStatus == .selected(.root(pA.sessionKey)))
+        #expect(SessionDeckMachine.reduce(&deck, event: .activateSelectedRow(projection: projNoChild)) == [.jumpToSessionKey(pA.sessionKey)])
+
+        // 2. P0-04: requestDelegationReplay emits fingerprint WITHOUT prematurely flipping deck.mode to .blackBox
+        var deckReplay = SessionDeckState()
+        let repEff = SessionDeckMachine.reduce(&deckReplay, event: .requestDelegationReplay(dkB1, projection: projFull))
+        #expect(deckReplay.mode == .live)
+        if case .openBlackBoxForDelegation(let fp) = repEff.first {
+            #expect(fp.key == dkB1)
+            #expect(fp.verifiedThreadId == "t-b1")
+        } else {
+            Issue.record("Expected .openBlackBoxForDelegation(fingerprint:)")
+        }
+
+        // 3. P0-08: consumeScrollTarget(generation:) ignores stale callback from an earlier reveal
+        var deckScroll = SessionDeckState()
+        _ = SessionDeckMachine.reduce(&deckScroll, event: .revealDelegation(dkB1, parentKey: pB.sessionKey, isCurrentlyVisible: true))
+        let gen1 = deckScroll.scrollTargetGeneration
+        _ = SessionDeckMachine.reduce(&deckScroll, event: .moveSelectionRow(delta: -1, projection: projFull))
+        let gen2 = deckScroll.scrollTargetGeneration
+        #expect(gen2 > gen1)
+        _ = SessionDeckMachine.reduce(&deckScroll, event: .consumeScrollTarget(generation: gen1))
+        #expect(deckScroll.pendingScrollTarget != nil)
+        _ = SessionDeckMachine.reduce(&deckScroll, event: .consumeScrollTarget(generation: gen2))
+        #expect(deckScroll.pendingScrollTarget == nil)
+
+        // 4. P1-6: Viewport-aware LiveLayoutSignature, heartbeat-stable root order & bounded PanelHeightState memory
+        let projCompact = LiveProjection.build(resolution: resFull, labels: [:], doneUnseenKeys: [], filter: .all, availableListHeightPt: 180)
+        let projTall = LiveProjection.build(resolution: resFull, labels: [:], doneUnseenKeys: [], filter: .all, availableListHeightPt: 600)
+        #expect(projCompact.layoutSignature.viewportHeightBucket == 0)
+        #expect(projTall.layoutSignature.viewportHeightBucket == 2)
+        // Heartbeat tick updating pB.updatedAt newer than pA MUST NOT swap pA and pB (same status, pA started earlier)
+        let pBHeartbeat = SessionInfo(pid: 101, sessionId: "agy-B", cwd: "/repo/a", status: .busy, startedAt: (now - 60) * 1000, updatedAt: (now + 99) * 1000, source: .antigravity)
+        let resHeartbeat = SessionLogic.reconcileDelegationsDetailed(sessions: [pBHeartbeat, pA], manifests: [], alivePids: [100, 101], authorizedOrphanSources: [], now: now + 99)
+        let projHb = LiveProjection.build(resolution: resHeartbeat, labels: [:], doneUnseenKeys: [], filter: .all)
+        #expect(projHb.workspaceSections[0].groups.map(\.session.sessionId) == ["agy-A", "agy-B"])
+
+        // PanelHeightState memory stays strictly bounded at maxMemoryEntries (64)
+        var heightState = PanelHeightState<Int>(initialKey: 0, maxMemoryEntries: 64)
+        for k in 0..<100 {
+            _ = heightState.recordMeasurement(for: k, height: 300.0 + Double(k))
+        }
+        #expect(heightState.memory.count == 64)
+        #expect(heightState.memory[0] != nil) // activeKey protected!
+
+        // 5. R2 P1-3: collapseMore clears stale pendingScrollTarget & bumps generation so revealed 3rd child is NOT pinned visible
+        let mC1 = DelegationManifestRecord(jobId: "c1", parentConversationId: "agy-A", parentSource: .antigravity, childSource: .codex, childPid: 501, round: 1, state: .running, lastEventAt: Date(timeIntervalSince1970: now), startedAt: Date(timeIntervalSince1970: now - 30))
+        let mC2 = DelegationManifestRecord(jobId: "c2", parentConversationId: "agy-A", parentSource: .antigravity, childSource: .codex, childPid: 502, round: 1, state: .running, lastEventAt: Date(timeIntervalSince1970: now), startedAt: Date(timeIntervalSince1970: now - 20))
+        let mC3 = DelegationManifestRecord(jobId: "c3", parentConversationId: "agy-A", parentSource: .antigravity, childSource: .codex, childPid: 503, round: 105, state: .running, lastEventAt: Date(timeIntervalSince1970: now), startedAt: Date(timeIntervalSince1970: now - 10))
+        let res3 = SessionLogic.reconcileDelegationsDetailed(sessions: [pA], manifests: [mC1, mC2, mC3], alivePids: [100, 501, 502, 503], authorizedOrphanSources: [], now: now)
+        let dk3 = DelegationKey(childSource: .codex, jobId: "c3", round: 105)
+        var deckCollapse = SessionDeckState()
+        _ = SessionDeckMachine.reduce(&deckCollapse, event: .revealDelegation(dk3, parentKey: pA.sessionKey, isCurrentlyVisible: false))
+        let genBeforeCollapse = deckCollapse.scrollTargetGeneration
+        #expect(deckCollapse.pendingScrollTarget == .delegation(dk3))
+        let projExpanded = LiveProjection.build(
+            resolution: res3, labels: [:], doneUnseenKeys: [], filter: .all,
+            expandedMoreParents: deckCollapse.expandedMoreParents,
+            expandedDetailKey: deckCollapse.expandedDetailKey,
+            selectedRowKey: deckCollapse.selectedRowKey,
+            revealedDelegationKey: deckCollapse.pendingScrollTarget?.delegationKey
+        )
+        #expect(projExpanded.visibleDelegationKeys.contains(dk3))
+        // R2 P1-5: round >= 100 child triggers tallChildRowBucket == 1!
+        #expect(projExpanded.layoutSignature.tallChildRowBucket == 1)
+        let projLargeText = LiveProjection.build(
+            resolution: res3, labels: [:], doneUnseenKeys: [], filter: .all,
+            expandedMoreParents: deckCollapse.expandedMoreParents,
+            usesLargeTypeForChildren: true
+        )
+        #expect(projLargeText.layoutSignature.tallChildRowBucket == 3)
+
+        _ = SessionDeckMachine.reduce(&deckCollapse, event: .collapseMore(parentKey: pA.sessionKey, projection: projExpanded))
+        #expect(deckCollapse.pendingScrollTarget == nil)
+        #expect(deckCollapse.scrollTargetGeneration > genBeforeCollapse)
+        let projCollapsed = LiveProjection.build(
+            resolution: res3, labels: [:], doneUnseenKeys: [], filter: .all,
+            expandedMoreParents: deckCollapse.expandedMoreParents,
+            expandedDetailKey: deckCollapse.expandedDetailKey,
+            selectedRowKey: deckCollapse.selectedRowKey,
+            revealedDelegationKey: deckCollapse.pendingScrollTarget?.delegationKey
+        )
+        #expect(!projCollapsed.visibleDelegationKeys.contains(dk3))
+
+        // R2 P1-5: Expanded orphan detail sets hasExpandedOrphanDetail & blocks shared height persistence
+        let mOrph = DelegationManifestRecord(jobId: "orph-1", parentConversationId: nil, parentSource: .antigravity, childSource: .codex, childPid: 509, round: 1, state: .running, lastEventAt: Date(timeIntervalSince1970: now), startedAt: Date(timeIntervalSince1970: now - 10))
+        let resOrph = SessionLogic.reconcileDelegationsDetailed(sessions: [], manifests: [mOrph], alivePids: [509], authorizedOrphanSources: [.codex], now: now)
+        let orphKey = try #require(resOrph.sessions.first?.sessionKey)
+        let projOrphOpen = LiveProjection.build(resolution: resOrph, labels: [:], doneUnseenKeys: [], filter: .all, expandedOrphanKey: orphKey)
+        #expect(projOrphOpen.layoutSignature.hasExpandedOrphanDetail)
+        #expect(projOrphOpen.layoutSignature.hasTransientLayoutState)
+        #expect(!projOrphOpen.layoutSignature.shouldPersistSharedHeight)
+    }
+}
+
+extension UIStateTests {
+    @Test("M4 row action priority and turn-specific copy availability")
+    func delegationRowAction() {
+        func child(_ state: DelegationState, source: AgentSource = .codex,
+                   backend: String = "app-server", turn: String? = nil) -> DelegationItem {
+            DelegationItem(key: DelegationKey(childSource: source, jobId: "job", round: 1),
+                parentSessionKey: SessionKey(source: .antigravity, rawId: "parent"),
+                manifestThreadId: "thread-123", childSource: source, round: 1, state: state,
+                kind: state.needsParentInput ? .needParentInput : .syntheticActive, urgency: .none,
+                harness: "agy2codex", actionCapability: .copyHandoffOnly(command: "agy2codex takeover job"),
+                backend: backend, activeTurnId: turn)
+        }
+        #expect(child(.needParentInput).rowAction(codexAvailable: true) == .parent)
+        #expect(child(.running).rowAction(codexAvailable: true) == .codex)
+        #expect(child(.running).rowAction(codexAvailable: false) == .copy(.watch))
+        #expect(child(.running, source: .claudeCode).rowAction(codexAvailable: true) == .copy(.watch))
+        #expect(child(.running, backend: "exec").rowAction(codexAvailable: false) == .copy(.handoffOnly))
+        #expect(child(.running, backend: "exec", turn: "one").steerCommand == nil)
+        #expect(child(.running).steerCommand == nil)
+        #expect(child(.running, turn: "one").steerCommand != nil)
+        #expect(child(.needParentInput, turn: "one").steerCommand == nil)
+        #expect(child(.starting).watchCommand == nil)
     }
 }

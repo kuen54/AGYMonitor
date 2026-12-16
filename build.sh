@@ -172,24 +172,35 @@ Requirements:
 
 Highlights in v$VERSION:
   - Zero-Python Pure Native Engine (0 background subprocesses): Swift + mmap SWAR
-    JSONL scanner, read-only libsqlite3 WAL reader, and binary v3 incremental cache
+    JSONL scanner, read-only libsqlite3 WAL reader, and binary v4 incremental cache
     (< 2 ms warm scans, ultra-low memory footprint, 0% idle CPU)
+  - Opt-In Multi-Harness Ledger (AGY + Codex + Claude Code) with pure-vector
+    monochrome brand glyphs (AGY arch, OpenAI 6-petal Blossom, Claude spark),
+    theme-native palettes across all 7 Studio Themes, and UTC-exact Schema v7
+    local & Cloud Sync archives
   - 5-Tab Precision Instrument Mode + Classic fallback (Cmd+I) & 7 Studio Themes (Cmd+T):
-      * Cost:     Borehole Strata, Topographic Ridge daily elevation, inline Top-5
+      * Cost:     Single-layer source filter with shares, Borehole Strata,
+                  Topographic Ridge with magnetic node-snap hover, inline Top-5
                   session drill-down drawer & read-only Git commit/diff telemetry
       * Tokens:   Folded Token Stream (model -> channel) & 30-day Density Matrix
-      * Time:     24h Polar Chronometer (Week), 30-day Elevation + 24h Diurnal
-                  (Month), Marching-Squares Year Contour Field (Year)
-      * Sessions: Live Agent Telemetry Radar + Universal 60fps Black Box Replay
-                  with redacted Step Digests across Swarm, Workflow, Subagents & Solo
-      * Plan:     Dual 270° Orbital Phase Dials with pace vectors + AI Credits
+                  with magnetic node-snap hover
+      * Time:     Unified 28pt range + source toolbar, 24h Polar Chronometer (Week),
+                  30-day Elevation + 24h Diurnal (Month), Marching-Squares Year
+                  Contour Field (Year)
+      * Sessions: Live Agent Telemetry Radar, Canvas-connected AGY -> Codex
+                  delegation trees with app-server v2 phases, sandboxed stream.jsonl
+                  preview, one-click Codex App deep link (codex://threads/<id>),
+                  and Universal 60fps Black Box Replay
+      * Plan:     Flat stacked multi-source quota deck (AGY dual 270° orbital
+                  dials + prominent centered Codex 7D / symmetric 5H+7D dials +
+                  Claude Code) with independent per-source refresh & AI Credits
   - Real-time Context Window remaining % & universal Output TPS aggregating main
     sessions plus all CLI/Desktop/IDE/nested/workflow/swarm subagents
   - Archival Specimen Card (Cmd+E, 4:5 & 16:9 @2x PNG), 5-Tab Force Touch haptics,
     harmonic acoustic chimes, and auto-updating Daily Blueprint Contour Wallpaper
   - Notch mode (⋯ -> Display location -> Notch) with Live Activity Wing & TPS pill
-  - Durable local monthly archive, built-in update checker, 4 languages
-    (English, 简体中文, 繁體中文, 日本語), no Dock icon (LSUIElement=true)
+  - Durable local monthly archive, optional iCloud/folder Cloud Sync, built-in
+    update checker, 4 languages (English, 简体中文, 繁體中文, 日本語), no Dock icon
 
 Keyboard Shortcuts:
   Option+Shift+A     Global toggle (Menu Bar panel or Notch, zero Accessibility prompts)

@@ -685,7 +685,8 @@ struct FormalStateMachineProofTests {
         )
 
         #expect(!report.truncated)
-        #expect(report.reachableStates == 18)
+        // R2 P0-2: Immediate sibling re-ranking eliminates the buggy blank state after dismissing B while A waits (18 -> 17).
+        #expect(report.reachableStates == 17)
         #expect(report.violations.isEmpty, Comment(rawValue: report.violationSummary))
         #expect(report.unrecoverableStates == 0)
     }
@@ -3027,7 +3028,7 @@ struct FormalStateMachineProofTests {
                             } else if mode == .live {
                                 #expect(action != .replayTogglePlay && action != .replayStepPrev && action != .replayStepNext)
                             } else {
-                                #expect(action != .activateSelected)
+                                #expect(action != .activateSelected && action != .expandSelection && action != .collapseSelection)
                                 if case .moveSelection = action { Issue.record("blackBox emitted moveSelection") }
                             }
                         }
@@ -4965,5 +4966,369 @@ struct FormalKnownCounterexampleTests {
         _ = SessionMonitorLifecycleMachine.reduce(&sm, event: .stop)
         #expect(sm.lastAnyBusy == false)
         #expect(sm.lastLiveCount == 0)
+    }
+
+    // -------------------------------------------------------------------------
+    // Stage 2 Formal Exhaustive BFS Proofs:
+    // Typed SessionDeckMachine, Targeted ReplayStoreMachine & NotchLiveWingMachine
+    // -------------------------------------------------------------------------
+    @Test("Domain 16 — Stage 2 Typed SessionDeckMachine, Targeted Replay & Notch Trigger-Source exhaustive BFS proofs")
+    func proveStage2TypedDeckTargetedReplayAndNotchMachines() {
+        let now: Double = 1_780_000_000
+        let rootKey = SessionKey(source: .antigravity, rawId: "agy-1")
+        let dk1 = DelegationKey(childSource: .codex, jobId: "j1", round: 1)
+        let dk2 = DelegationKey(childSource: .codex, jobId: "j2", round: 1)
+        let dk3 = DelegationKey(childSource: .codex, jobId: "j3", round: 1)
+
+        let parent = SessionInfo(pid: 100, sessionId: "agy-1", cwd: "/repo", status: .busy, updatedAt: now * 1000, source: .antigravity)
+        func mkManifest(_ id: String, _ tid: String, _ pid: Int, _ offset: Double) -> DelegationManifestRecord {
+            DelegationManifestRecord(
+                jobId: id, parentConversationId: "agy-1", rootConversationId: "agy-1",
+                parentSource: .antigravity, childSource: .codex, childThreadId: tid, childPid: pid,
+                round: 1, state: .running, lastEventAt: Date(timeIntervalSince1970: now - 1),
+                startedAt: Date(timeIntervalSince1970: now - offset), harness: "agy2codex"
+            )
+        }
+        let res = SessionLogic.reconcileDelegationsDetailed(
+            sessions: [parent],
+            manifests: [mkManifest("j1", "t1", 201, 30), mkManifest("j2", "t2", 202, 20), mkManifest("j3", "t3", 203, 10)],
+            alivePids: [100, 201, 202, 203],
+            authorizedOrphanSources: [],
+            now: now
+        )
+        let emptyRes = DelegationResolution.empty
+
+        func buildProj(for state: SessionDeckState, empty: Bool) -> LiveProjection {
+            LiveProjection.build(
+                resolution: empty ? emptyRes : res,
+                labels: [:],
+                doneUnseenKeys: [],
+                filter: state.filter,
+                expandedMoreParents: state.expandedMoreParents,
+                expandedDetailKey: state.expandedDetailKey,
+                selectedRowKey: state.selectedRowKey
+            )
+        }
+
+        // 1. Exhaustive BFS over Stage 2 typed SessionDeckMachine (P0-04 / P0-06 / P1-8)
+        struct TypedDeckKey: Hashable {
+            let mode: SessionDeckMode
+            let filter: SessionStatusFilter
+            let selStatus: LiveSelectionStatus
+            let hov: LiveRowKey?
+            let detail: DelegationKey?
+            let expandedMore: Bool
+        }
+        let deckReport = FiniteStateModelChecker.explore(
+            initialStates: [SessionDeckState()],
+            key: {
+                TypedDeckKey(
+                    mode: $0.mode,
+                    filter: $0.filter,
+                    selStatus: $0.selectionStatus,
+                    hov: $0.hoveredRowKey,
+                    detail: $0.expandedDetailKey,
+                    expandedMore: $0.expandedMoreParents.contains(rootKey)
+                )
+            },
+            eventsFor: { state in
+                let p = buildProj(for: state, empty: false)
+                let pe = buildProj(for: state, empty: true)
+                let pAll = LiveProjection.build(
+                    resolution: res, labels: [:], doneUnseenKeys: [], filter: .all,
+                    expandedMoreParents: state.expandedMoreParents, expandedDetailKey: state.expandedDetailKey, selectedRowKey: state.selectedRowKey
+                )
+                let pWait = LiveProjection.build(
+                    resolution: res, labels: [:], doneUnseenKeys: [], filter: .waiting,
+                    expandedMoreParents: state.expandedMoreParents, expandedDetailKey: state.expandedDetailKey, selectedRowKey: state.selectedRowKey
+                )
+                return [
+                    ("mode.live", .setMode(.live)),
+                    ("mode.bb", .setMode(.blackBox)),
+                    ("sync.full", .syncProjection(p)),
+                    ("sync.empty", .syncProjection(pe)),
+                    ("filter.all", .selectFilterProjected(.all, projection: pAll)),
+                    ("filter.wait", .selectFilterProjected(.waiting, projection: pWait)),
+                    ("move+1", .moveSelectionRow(delta: 1, projection: p)),
+                    ("expand", .expandSelectionRow(projection: p)),
+                    ("collapse", .collapseSelectionRow(projection: p)),
+                    ("actSel", .activateSelectedRow(projection: p)),
+                    ("actSelEmpty", .activateSelectedRow(projection: pe)),
+                    ("actHidden3", .activateRow(.delegation(dk3), projection: p)),
+                    ("copyHidden3", .requestDelegationAction(dk3, projection: p)),
+                    ("copy1", .requestDelegationAction(dk1, projection: p)),
+                    ("replay1", .requestDelegationReplay(dk1, projection: p)),
+                    ("compact", .requestCopyCompact(rootKey, projection: p)),
+                    ("collapseMore", .collapseMore(parentKey: rootKey, projection: p)),
+                    ("reveal3", .revealDelegation(dk3, parentKey: rootKey, isCurrentlyVisible: p.visibleDelegationKeys.contains(dk3))),
+                    ("hov1", .setHoveredRow(.delegation(dk1), projection: p)),
+                ]
+            },
+            step: { state, ev in
+                SessionDeckMachine.reduce(&state, event: ev)
+            },
+            stateInvariant: { s in
+                if s.mode == .blackBox && (s.hoveredRowKey != nil || s.hoveredSessionId != nil) {
+                    return "non-nil hover in .blackBox mode"
+                }
+                return nil
+            },
+            transitionInvariant: { before, ev, after, effs in
+                if before.mode == .blackBox {
+                    for e in effs {
+                        switch e {
+                        case .jumpToSession, .jumpToSessionKey, .copyDelegationCommand, .focusDelegationParent, .copyCompactCommand, .openBlackBoxForDelegation:
+                            return "live action \(e) emitted while in .blackBox"
+                        default: break
+                        }
+                    }
+                }
+                // P0-06: activateSelectedRow MUST NEVER emit activation effects when selection was invalidated!
+                if case .activateSelectedRow(let p) = ev {
+                    if before.selectionStatus == .selectionInvalidated && !effs.isEmpty {
+                        return "activateSelectedRow fired while selectionInvalidated!"
+                    }
+                    if case .selected(let prevRow) = before.selectionStatus, !p.orderedRowKeys.contains(prevRow), !effs.isEmpty {
+                        return "activateSelectedRow fell back to row 0 after selected row vanished!"
+                    }
+                }
+                // P0-04: requestDelegationReplay MUST NOT flip mode to .blackBox before live verification!
+                if case .requestDelegationReplay = ev, before.mode == .live, after.mode == .blackBox {
+                    return "requestDelegationReplay flipped mode before live verification"
+                }
+                if case .activateRow(let row, let p) = ev, !p.orderedRowKeys.contains(row), !effs.isEmpty {
+                    return "stale/hidden activateRow emitted effects"
+                }
+                if case .requestDelegationAction(let dk, let p) = ev, !p.visibleDelegationKeys.contains(dk), !effs.isEmpty {
+                    return "hidden delegation emitted action"
+                }
+                if case .requestDelegationReplay(let dk, let p) = ev, !p.visibleDelegationKeys.contains(dk), !effs.isEmpty {
+                    return "hidden delegation emitted replay"
+                }
+                return nil
+            },
+            isRecoverableTarget: { $0.mode == .live && $0.filter == .all && $0.selectedRowKey == nil && $0.expandedDetailKey == nil }
+        )
+        #expect(!deckReport.truncated)
+        #expect(deckReport.violations.isEmpty, Comment(rawValue: deckReport.violationSummary))
+        #expect(deckReport.unrecoverableStates == 0)
+
+        // 2. Exhaustive BFS over Targeted & Strict Standalone ReplayStoreMachine (P0-10 / P0-12 / P1-8)
+        let t0 = Date(timeIntervalSince1970: now)
+        let targetGood = ReplayDelegationTarget(delegationKey: dk1, primaryMissionId: "root-m", fallbackMissionId: "parent-m")
+        let targetNoRoot = ReplayDelegationTarget(delegationKey: dk2, primaryMissionId: nil, fallbackMissionId: nil)
+        let unrelated = ReplayMissionSummary(id: "unrelated-0", title: "Other", workspaceLabel: "ws", topology: .solo, startedAt: now, lastActiveAt: now, durationSec: 10, trackCount: 1, stepCount: 1, isLive: false)
+        let goodTL = ReplayTimeline(
+            id: "parent-m", title: "Parent", workspaceLabel: "ws", topology: .subagentTree, dateLabel: "2026-06-01",
+            totalDurationSec: 60,
+            tracks: [
+                ReplayTrack(id: "parent-m", name: "Root", roleLabel: "AGY", kind: .root, parentTrackId: nil, depth: 0, modelClass: .carbon, segments: [], totalTokens: 0, outputTokens: 0, estimatedCostUSD: 0, retryCount: 0, retryWasteUSD: 0),
+                ReplayTrack(id: "cdx:t1", name: "CDX · R1", roleLabel: "Codex", kind: .subagent, parentTrackId: "parent-m", depth: 1, modelClass: .other, segments: [], totalTokens: 0, outputTokens: 0, estimatedCostUSD: 0, retryCount: 0, retryWasteUSD: 0, source: .codex),
+            ],
+            beams: [
+                ReplayBeamEvent(id: "deleg-dispatch-j1", timestampSec: 12, fromTrackId: "parent-m", toTrackId: "cdx:t1", kind: .spawn, summary: "AGY → CDX · R1", delegationChildSource: .codex, delegationJobId: "j1", delegationRound: 1, hasVerifiableRoundDispatch: true),
+            ],
+            totalCostUSD: 0, totalTokens: 0, retryWasteUSD: 0, retryWastePercent: 0, humanWaitSec: 0, humanWaitPercent: 0, totalRetryLoops: 0
+        )
+        let missingRoundTL = ReplayTimeline(
+            id: "root-m", title: "Root", workspaceLabel: "ws", topology: .solo, dateLabel: "2026-06-01",
+            totalDurationSec: 60, tracks: [], beams: [], totalCostUSD: 0, totalTokens: 0,
+            retryWasteUSD: 0, retryWastePercent: 0, humanWaitSec: 0, humanWaitPercent: 0, totalRetryLoops: 0
+        )
+        struct TargetedReplayKey: Hashable {
+            let idxPhaseTag: Int
+            let tlPhaseTag: Int
+            let sel: String?
+            let strict: Bool
+            let hasPending: Bool
+            let hasActiveTarget: Bool
+            let hasStandaloneKey: Bool
+            let hasFocus: Bool
+            let noticeKey: String?
+        }
+        let rpReport = FiniteStateModelChecker.explore(
+            initialStates: [ReplayStoreState()],
+            key: { s in
+                let iTag: Int = switch s.indexPhase { case .idle: 0; case .loading: 1; case .loaded: 2 }
+                let tTag: Int = switch s.timelinePhase { case .idle: 0; case .loading: 1; case .loaded: 2; case .unavailable: 3 }
+                return TargetedReplayKey(
+                    idxPhaseTag: iTag,
+                    tlPhaseTag: tTag,
+                    sel: s.selectedMissionId,
+                    strict: s.strictPreferredMission,
+                    hasPending: s.pendingDelegationTarget != nil,
+                    hasActiveTarget: s.activeDelegationTarget != nil,
+                    hasStandaloneKey: s.strictStandaloneNoticeKey != nil,
+                    hasFocus: s.resolvedDelegationFocus != nil,
+                    noticeKey: s.targetNotice?.localizationKey
+                )
+            },
+            eventsFor: { s in
+                let staleTLGen = max(0, s.timelineGeneration - 1)
+                return [
+                    ("openDeleg", .openForDelegation(target: targetGood, force: true, now: t0)),
+                    ("openNoRoot", .openForDelegation(target: targetNoRoot, force: true, now: t0)),
+                    ("openStrictSolo", .openStrictMission(missionId: "cdx:solo", delegationKey: dk1, force: true, now: t0)),
+                    ("refreshKeep", .refreshKeepingTarget(force: true, now: t0)),
+                    ("idxLoaded", .indexLoaded(generation: s.indexGeneration, missions: [unrelated], now: t0)),
+                    ("rootNil", .timelineLoaded(generation: s.timelineGeneration, missionId: "root-m", timeline: nil)),
+                    ("rootMiss", .timelineLoaded(generation: s.timelineGeneration, missionId: "root-m", timeline: missingRoundTL)),
+                    ("parentHit", .timelineLoaded(generation: s.timelineGeneration, missionId: "parent-m", timeline: goodTL)),
+                    ("parentNil", .timelineLoaded(generation: s.timelineGeneration, missionId: "parent-m", timeline: nil)),
+                    ("soloNil", .timelineLoaded(generation: s.timelineGeneration, missionId: "cdx:solo", timeline: nil)),
+                    ("staleLoad", .timelineLoaded(generation: staleTLGen, missionId: "parent-m", timeline: goodTL)),
+                    ("disableCdx", .pruneDisabledSources([.antigravity], loadFallbackTimeline: false)),
+                    ("storeDisableCdxBB", .enabledSourcesChanged([.antigravity], isBlackBoxActive: true, now: t0)),
+                    ("selectUnrelated", .selectMission(id: "unrelated-0", force: false)),
+                    ("clear", .clearSelection),
+                ]
+            },
+            step: { state, ev in
+                ReplayStoreMachine.reduce(&state, event: ev)
+            },
+            stateInvariant: { s in
+                if s.strictPreferredMission && s.selectedMissionId == "unrelated-0" {
+                    return "targeted/strict replay silently redirected to unrelated mission #0!"
+                }
+                if s.resolvedDelegationFocus != nil && s.targetNotice != nil {
+                    return "simultaneous resolvedDelegationFocus and targetNotice"
+                }
+                return nil
+            },
+            transitionInvariant: { before, ev, after, effs in
+                if case .indexLoaded = ev, before.strictPreferredMission {
+                    for e in effs {
+                        if case .loadTimeline(let mid, _) = e, mid == "unrelated-0" {
+                            return "indexLoaded emitted loadTimeline for unrelated mission #0 during strict jump"
+                        }
+                    }
+                }
+                if case .enabledSourcesChanged(let allowed, true, _) = ev, !allowed.contains(.codex), before.strictPreferredMission {
+                    if before.selectedMissionId == "cdx:solo" {
+                        if !after.strictPreferredMission || after.selectedMissionId != nil || after.targetNotice == nil {
+                            return "storeDisableCdxBB lost strict unavailable state on standalone Codex replay"
+                        }
+                    }
+                    for e in effs {
+                        if case .loadTimeline(let mid, _) = e, mid == "unrelated-0" {
+                            return "storeDisableCdxBB auto-loaded unrelated mission #0 during strict session"
+                        }
+                    }
+                }
+                if case .pruneDisabledSources(let allowed, false) = ev, !allowed.contains(.codex) {
+                    if case .loading = before.timelinePhase, after.timelineGeneration <= before.timelineGeneration {
+                        return "pruneDisabledSources failed to invalidate in-flight timeline load"
+                    }
+                }
+                return nil
+            },
+            isRecoverableTarget: { $0.selectedMissionId == nil && !$0.strictPreferredMission && $0.targetNotice == nil }
+        )
+        #expect(!rpReport.truncated)
+        #expect(rpReport.violations.isEmpty, Comment(rawValue: rpReport.violationSummary))
+        #expect(rpReport.unrecoverableStates == 0)
+
+        // 3. Exhaustive BFS over Stage 2 NotchLiveWingMachine: two sibling children under 1 parent, R2 rollover, exact dismiss & 120s window expiry (P0-08 / P1-8)
+        let dk1R2 = DelegationKey(childSource: .codex, jobId: "j1", round: 2)
+        let candConfirm = NotchWingAlertCandidate(ownerSessionKey: rootKey, triggerSource: .antigravity, delegationKey: nil, reason: .parentConfirm, needsConfirm: true)
+        let candErr1 = NotchWingAlertCandidate(ownerSessionKey: rootKey, triggerSource: .codex, delegationKey: dk1, reason: .childError, needsConfirm: false)
+        let candIn1 = NotchWingAlertCandidate(ownerSessionKey: rootKey, triggerSource: .codex, delegationKey: dk1, reason: .childInput, needsConfirm: false)
+        let candIn2 = NotchWingAlertCandidate(ownerSessionKey: rootKey, triggerSource: .codex, delegationKey: dk2, reason: .childInput, needsConfirm: false)
+        let candIn1R2 = NotchWingAlertCandidate(ownerSessionKey: rootKey, triggerSource: .codex, delegationKey: dk1R2, reason: .childInput, needsConfirm: false)
+
+        let snapTwoSiblings = NotchWingSessionSnapshot(sessionId: "p1", workspace: "repo", surface: "CLI", isWaiting: true, needsConfirm: false, isDoneUnseen: false, ownerSessionKey: rootKey, triggerSource: .codex, delegationKey: dk1, reason: .childInput, alertCandidates: [candIn1, candIn2])
+        let snapR2 = NotchWingSessionSnapshot(sessionId: "p1", workspace: "repo", surface: "CLI", isWaiting: true, needsConfirm: false, isDoneUnseen: false, ownerSessionKey: rootKey, triggerSource: .codex, delegationKey: dk1R2, reason: .childInput, alertCandidates: [candIn1R2])
+        let snapErrAndIn1 = NotchWingSessionSnapshot(sessionId: "p1", workspace: "repo", surface: "CLI", isWaiting: true, needsConfirm: false, isDoneUnseen: false, ownerSessionKey: rootKey, triggerSource: .codex, delegationKey: dk1, reason: .childError, alertCandidates: [candErr1, candIn1])
+        let snapConfAndErr = NotchWingSessionSnapshot(sessionId: "p1", workspace: "repo", surface: "CLI", isWaiting: true, needsConfirm: true, isDoneUnseen: false, ownerSessionKey: rootKey, triggerSource: .antigravity, delegationKey: nil, reason: .parentConfirm, alertCandidates: [candConfirm, candErr1])
+        let snapDone = NotchWingSessionSnapshot(sessionId: "p1", workspace: "repo", surface: "CLI", isWaiting: false, needsConfirm: false, isDoneUnseen: true, ownerSessionKey: rootKey, triggerSource: .antigravity, delegationKey: nil, reason: .done, alertCandidates: [])
+        let presStaleIn1 = NotchWingPresentation(ownerSessionKey: rootKey, triggerSource: .codex, delegationKey: dk1, workspace: "repo", surface: "CLI", reason: .childInput, needsConfirm: false, isDone: false)
+        let tAfter120 = t0.addingTimeInterval(130)
+
+        struct Stage2WingKey: Hashable {
+            let reason: NotchWingAlertReason?
+            let delegKey: DelegationKey?
+            let isDone: Bool
+            let dismissedAlerts: Set<NotchDismissedAlertKey>
+            let suppressedWindowKeys: Set<String>
+            let retainedAlerts: Set<NotchDismissedAlertKey>
+            let announcedDone: Bool
+        }
+        let dk2WindowKey = "\(dk2.childSource.rawValue)\u{001F}\(dk2.jobId)\u{001F}\(dk2.round)\u{001F}\(NotchWingAlertReason.childInput.rawValue)"
+        let wingReport = FiniteStateModelChecker.explore(
+            initialStates: [NotchLiveWingState()],
+            key: {
+                Stage2WingKey(
+                    reason: $0.activePresentation?.reason,
+                    delegKey: $0.activePresentation?.delegationKey,
+                    isDone: $0.activePresentation?.isDone ?? false,
+                    dismissedAlerts: $0.dismissedAlertKeys,
+                    suppressedWindowKeys: $0.suppressedDelegationWindowKeySet,
+                    retainedAlerts: $0.retainedAlertKeySet,
+                    announcedDone: $0.announcedDoneKeys.contains(rootKey)
+                )
+            },
+            eventsFor: { s in
+                var evs: [(String, NotchLiveWingEvent)] = [
+                    ("upd.none.t0", .sessionsUpdated([], now: t0)),
+                    ("upd.none.t130", .sessionsUpdated([], now: tAfter120)),
+                    ("upd.done", .sessionsUpdated([snapDone], now: t0)),
+                    ("upd.sibs.t0", .sessionsUpdated([snapTwoSiblings], now: t0)),
+                    ("upd.sibs.t130", .sessionsUpdated([snapTwoSiblings], now: tAfter120)),
+                    ("upd.r2", .sessionsUpdated([snapR2], now: t0)),
+                    ("upd.err+in1", .sessionsUpdated([snapErrAndIn1], now: t0)),
+                    ("upd.conf+err", .sessionsUpdated([snapConfAndErr], now: t0)),
+                    ("dismissStaleIn1", .dismissedExactPresentation(presStaleIn1)),
+                    ("timer", .doneTimerFired(now: t0.addingTimeInterval(6))),
+                ]
+                if let active = s.activePresentation {
+                    evs.append(("dismissActive", .dismissedExactPresentation(active)))
+                }
+                return evs
+            },
+            step: { state, ev in
+                NotchLiveWingMachine.reduce(&state, event: ev)
+            },
+            stateInvariant: { s in
+                if let p = s.activePresentation, p.reason == .childError && p.needsConfirm {
+                    return "childError falsely set needsConfirm = true"
+                }
+                if let p = s.activePresentation, !p.isDone && p.reason.isDelegated && p.delegationKey == nil {
+                    return "delegated alert missing delegationKey"
+                }
+                return nil
+            },
+            transitionInvariant: { before, ev, after, _ in
+                if case .dismissedExactPresentation(let expected) = ev,
+                   let beforeP = before.activePresentation,
+                   beforeP != expected,
+                   after.activePresentation != beforeP {
+                    return "stale exact dismiss cleared a different active presentation!"
+                }
+                if case .dismissedExactPresentation(let expected) = ev,
+                   before.activePresentation == expected,
+                   expected.delegationKey == dk1,
+                   expected.reason == .childInput,
+                   before.retainedAlertKeySet.contains(candIn2.alertKey),
+                   !before.dismissedAlertKeys.contains(candIn2.alertKey),
+                   !before.suppressedDelegationWindowKeySet.contains(dk2WindowKey) {
+                    if after.activePresentation?.delegationKey != dk2 {
+                        return "dismissing sibling dk1 failed to immediately surface waiting sibling dk2!"
+                    }
+                }
+                if case .sessionsUpdated(let snaps, _) = ev,
+                   snaps.contains(where: { $0.alertCandidates.contains(where: { $0.reason == .parentConfirm }) }),
+                   !after.dismissedAlertKeys.contains(candConfirm.alertKey),
+                   let p = after.activePresentation, !p.isDone {
+                    if p.reason != .parentConfirm {
+                        return "un-dismissed parentConfirm failed to outrank childError"
+                    }
+                }
+                return nil
+            },
+            isRecoverableTarget: { $0.activePresentation == nil && $0.activeWing == nil && $0.dismissedAlertKeys.isEmpty && $0.suppressedDelegationWindowKeySet.isEmpty }
+        )
+        #expect(!wingReport.truncated)
+        #expect(wingReport.violations.isEmpty, Comment(rawValue: wingReport.violationSummary))
+        #expect(wingReport.unrecoverableStates == 0)
     }
 }

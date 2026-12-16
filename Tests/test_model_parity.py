@@ -100,12 +100,12 @@ class TestCrossLanguageParity(unittest.TestCase):
         self.assertTrue(NATIVE_SCANNER_CORE_SWIFT.is_file(), "Sources/Core_NativeScanner.swift is missing")
         self.assertTrue(NATIVE_SCANNER_IO_SWIFT.is_file(), "Sources/NativeUsageScanner.swift is missing")
 
-    def test_native_scanner_cache_v3_and_fallback_pricing_parity(self) -> None:
+    def test_native_scanner_cache_v4_and_fallback_pricing_parity(self) -> None:
         native_core_src = NATIVE_SCANNER_CORE_SWIFT.read_text(encoding="utf-8")
         self.assertRegex(
             native_core_src,
-            r"public\s+static\s+let\s+scanCacheFormatVersion\s*:\s*UInt32\s*=\s*3\b",
-            msg="Core_NativeScanner.swift must define scanCacheFormatVersion: UInt32 = 3",
+            r"public\s+static\s+let\s+scanCacheFormatVersion\s*:\s*UInt32\s*=\s*4\b",
+            msg="Core_NativeScanner.swift must define scanCacheFormatVersion: UInt32 = 4",
         )
         m_tbl = re.search(
             r"public\s+static\s+let\s+fallbackClassPricing\s*:\s*\[ModelClass\s*:\s*NativeTokenRates\]\s*=\s*\[(.*?)\]",

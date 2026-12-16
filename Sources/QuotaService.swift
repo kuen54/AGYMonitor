@@ -3,23 +3,34 @@ import Foundation
 import SQLite3
 
 /// App version, single-sourced from Info.plist (CFBundleShortVersionString).
-let appVersion = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "3.3.0"
+let appVersion = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "3.4.0"
 
 typealias QuotaError = CoreQuotaError
 
 enum QuotaFetchResult {
     case success(OAuthUsage)
+    case liveWithNotice(OAuthUsage, error: CoreQuotaError, retryAt: Date?)
     case fallbackWithNotice(OAuthUsage, error: CoreQuotaError, retryAt: Date?)
-    case noToken, unauthorized, rateLimited, networkFailure, decodeFailure
+    case noToken
+    case unauthorized(identity: PlanAccountIdentity? = nil)
+    case rateLimited(identity: PlanAccountIdentity? = nil)
+    case networkFailure(identity: PlanAccountIdentity? = nil)
+    case decodeFailure(identity: PlanAccountIdentity? = nil)
+
+    func observedIdentity(for source: AgentSource) -> PlanAccountIdentity? {
+        switch self {
+        case .success(let q), .liveWithNotice(let q, _, _), .fallbackWithNotice(let q, _, _):
+            let id = q.asPlanQuotaSnapshot().accountIdentity(for: source)
+            return id == .anonymous ? nil : id
+        case .noToken:
+            return nil
+        case .unauthorized(let id), .rateLimited(let id), .networkFailure(let id), .decodeFailure(let id):
+            return id
+        }
+    }
 }
 
 // MARK: - Antigravity Local Auth & State Discovery
-
-private struct DesktopCachedState {
-    let userStatus: AGYDecodedUserStatus?
-    let modelCredits: Int?
-    let accessToken: String?
-}
 
 private enum AGYStateStore {
     private static let envKeys = ["AGY_ACCESS_TOKEN", "CLOUDCODE_ACCESS_TOKEN", "GOOGLE_OAUTH_ACCESS_TOKEN"]
@@ -46,11 +57,12 @@ private enum AGYStateStore {
             || AppFS.stat(AGYLocator.conversationSummariesDBPath(home: home)) != nil || resolveAGYBinary(home: home) != nil
     }
 
-    static func readCachedDesktopState(home: String = NSHomeDirectory(), now: Date = Date()) -> DesktopCachedState {
-        var bestStatus: AGYDecodedUserStatus?, bestCredits: Int?, authStatusToken: String?, unifiedSyncToken: String?
+    static func readCachedDesktopState(home: String = NSHomeDirectory(), now: Date = Date()) -> AGYDesktopDBRecord {
         let sql = "SELECT key, value FROM ItemTable WHERE key IN ('\(AGYLocator.userStatusStateKey)', '\(AGYLocator.modelCreditsStateKey)', 'antigravityAuthStatus', '\(unifiedOAuthTokenStateKey)')"
+        var records: [AGYDesktopDBRecord] = []
         for dbPath in candidateStateDBPaths(home: home) {
             let modDate = AppFS.dbWalStamp(at: dbPath).map { Date(timeIntervalSince1970: $0.activityMtime) }
+            var status: AGYDecodedUserStatus?, credits: Int?, authStatusToken: String?, unifiedSyncToken: String?
             let _: Void? = AppSQLite.withReadOnly(at: dbPath) { db in
                 _ = AppSQLite.stepEach(db, sql: sql) { s in
                     guard let bytes = AppSQLite.bytes(s, 1) else { return }
@@ -58,31 +70,44 @@ private enum AGYStateStore {
                     guard !val.isEmpty else { return }
                     switch AppSQLite.text(s, 0) {
                     case AGYLocator.userStatusStateKey:
-                        if let d = AGYQuotaParser.parseUserStatusValue(val), bestStatus == nil || (bestStatus?.buckets.isEmpty == true && !d.buckets.isEmpty) { bestStatus = d }
+                        if let d = AGYQuotaParser.parseUserStatusValue(val),
+                           status == nil || (status?.buckets.isEmpty == true && !d.buckets.isEmpty) {
+                            status = d
+                        }
                     case AGYLocator.modelCreditsStateKey:
-                        if bestCredits == nil { bestCredits = AGYQuotaParser.parseModelCreditsValue(val) }
+                        if credits == nil { credits = AGYQuotaParser.parseModelCreditsValue(val) }
                     case "antigravityAuthStatus":
-                        if authStatusToken == nil { authStatusToken = AGYQuotaParser.extractDesktopOAuthAccessToken(from: val, fileModifiedAt: modDate, now: now) }
+                        if authStatusToken == nil {
+                            authStatusToken = AGYQuotaParser.extractDesktopOAuthAccessToken(from: val, fileModifiedAt: modDate, now: now)
+                        }
                     case unifiedOAuthTokenStateKey:
-                        if unifiedSyncToken == nil { unifiedSyncToken = AGYQuotaParser.extractUnifiedStateSyncAccessToken(val, fileModifiedAt: modDate, now: now) }
+                        if unifiedSyncToken == nil {
+                            unifiedSyncToken = AGYQuotaParser.extractUnifiedStateSyncAccessToken(val, fileModifiedAt: modDate, now: now)
+                        }
                     default: break
                     }
                 }
             }
-            if bestStatus?.buckets.isEmpty == false { break }
+            let rec = AGYDesktopDBRecord(userStatus: status, modelCredits: credits, accessToken: authStatusToken ?? unifiedSyncToken)
+            if rec.hasAnyData {
+                records.append(rec)
+                // Newest DB with a live access token immediately wins (single-DB isolation; R3 P0-2).
+                if rec.accessToken != nil { break }
+            }
         }
-        return DesktopCachedState(userStatus: bestStatus, modelCredits: bestCredits, accessToken: authStatusToken ?? unifiedSyncToken)
+        return AGYAuthResolutionLogic.selectDesktopRecord(records)
     }
 
-    static func readCLILogAccountInfo(home: String = NSHomeDirectory()) -> (email: String?, tier: String?) {
+    static func readCLILogAccountInfo(home: String = NSHomeDirectory()) -> AGYCLILogAccountRecord {
         let dir = AGYLocator.cliLogDir(home: home)
-        guard let names = try? FileManager.default.contentsOfDirectory(atPath: dir) else { return (nil, nil) }
+        guard let names = try? FileManager.default.contentsOfDirectory(atPath: dir) else { return AGYCLILogAccountRecord() }
         let logs = names.filter { $0.hasPrefix("cli-") && $0.hasSuffix(".log") }.compactMap { name -> (String, String, AppFS.Stat)? in
             let p = (dir as NSString).appendingPathComponent(name)
             return AppFS.stat(p).map { (p, name, $0) }
         }.sorted { $0.2.mtime != $1.2.mtime ? $0.2.mtime > $1.2.mtime : $0.1 > $1.1 }
 
-        var email: String?, tier: String?
+        var records: [AGYCLILogAccountRecord] = []
+        records.reserveCapacity(5)
         for (path, _, st) in logs.prefix(5) {
             let parsed: (email: String?, tier: String?) = autoreleasepool {
                 if let hit = logLock.withLock({ logCache[path] }), hit.mtime == st.mtime, hit.size == st.size {
@@ -98,16 +123,15 @@ private enum AGYStateStore {
                 }
                 return (nil, nil)
             }
-            if email == nil, let e = parsed.email, !e.isEmpty { email = e }
-            if tier == nil, let t = parsed.tier, !t.isEmpty { tier = t }
-            if email != nil && tier != nil { break }
+            let rec = AGYCLILogAccountRecord(email: parsed.email, tier: parsed.tier)
+            records.append(rec)
+            // Stop as soon as the newest identified log already contains both email & tier.
+            if records.first(where: { $0.email != nil })?.tier != nil { break }
         }
-        return (email, tier)
+        return AGYAuthResolutionLogic.selectCLILogAccount(records)
     }
 
-    static func resolveAccessibleOAuthToken(cachedToken: String?, home: String = NSHomeDirectory()) -> String? {
-        if let env = envAccessToken() { return env }
-        if let t = cachedToken, !t.isEmpty { return t }
+    static func resolveOAuthFileToken(home: String = NSHomeDirectory()) -> String? {
         for path in AGYLocator.oauthCredsPaths(home: home) {
             guard let data = try? Data(contentsOf: URL(fileURLWithPath: path)),
                   let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { continue }
@@ -138,15 +162,37 @@ private enum AGYStateStore {
         return (res.status == 0 && !res.output.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty) ? .data(Data(res.output.utf8)) : .unavailable
     }
 
-    static func resolveLiveAuth(cachedDesktopToken: String?, now: Date = Date(), home: String = NSHomeDirectory()) -> (token: String?, email: String?, hadExpiredAuth: Bool) {
-        if let env = envAccessToken() { return (env, nil, false) }
-        if let res = ProcessRunner.run("/usr/bin/security", ["find-generic-password", "-s", "gemini", "-a", "antigravity", "-w"], timeout: 4.0),
+    static func resolveLiveAuth(
+        cachedDesktopToken: String?,
+        desktopEmail: String?,
+        now: Date = Date(),
+        home: String = NSHomeDirectory()
+    ) -> AGYResolvedAuth {
+        let envTok = envAccessToken()
+        var kcTok: String?
+        var kcEmail: String?
+        var kcExpired = false
+        if envTok == nil,
+           let res = ProcessRunner.run("/usr/bin/security", ["find-generic-password", "-s", "gemini", "-a", "antigravity", "-w"], timeout: 4.0),
            res.status == 0, let kc = AGYQuotaParser.parseGoKeyringAuthPayload(res.output) {
-            if let tok = kc.accessToken, !tok.isEmpty, (kc.expiry.map { $0 > now.addingTimeInterval(30) } ?? true) { return (tok, kc.email, false) }
-            if let fb = resolveAccessibleOAuthToken(cachedToken: cachedDesktopToken, home: home) { return (fb, kc.email, false) }
-            return (nil, kc.email, true)
+            if let tok = kc.accessToken, !tok.isEmpty, (kc.expiry.map { $0 > now.addingTimeInterval(30) } ?? true) {
+                kcTok = tok
+                kcEmail = kc.email
+            } else {
+                kcEmail = kc.email
+                kcExpired = true
+            }
         }
-        return (resolveAccessibleOAuthToken(cachedToken: cachedDesktopToken, home: home), nil, false)
+        let fileTok = (envTok == nil && kcTok == nil && (cachedDesktopToken?.isEmpty ?? true)) ? resolveOAuthFileToken(home: home) : nil
+        return AGYAuthResolutionLogic.resolve(
+            envToken: envTok,
+            keychainToken: kcTok,
+            keychainEmail: kcEmail,
+            keychainExpired: kcExpired,
+            desktopToken: cachedDesktopToken,
+            desktopEmail: desktopEmail,
+            oauthFileToken: fileTok
+        )
     }
 }
 
@@ -231,30 +277,13 @@ private enum CodexQuotaStore {
             return .noToken
         }
 
-        let fiveHourISO = usage.fiveHour.resetsAtEpoch.flatMap { OAuthUsage.formatISO(Date(timeIntervalSince1970: $0)) }
-        let scopedItems: [OAuthUsageLimit] = usage.scopedLimits.map { lim in
-            let resetISO = lim.resetsAtEpoch.flatMap { OAuthUsage.formatISO(Date(timeIntervalSince1970: $0)) }
-            return OAuthUsageLimit(
-                kind: lim.isWeekly ? "weekly_scoped" : "session_scoped",
-                group: lim.isWeekly ? "weekly" : "session",
-                percent: lim.usedPercent,
-                resets_at: resetISO,
-                scope: OAuthLimitScope(model: OAuthLimitModel(id: lim.id, display_name: lim.displayName)),
-                is_active: true
-            )
-        }
+        // Keep Codex windows typed. The legacy provider fields are not Codex observations.
+        let planSnap = PlanQuotaSnapshot(codex: usage, planTier: usage.planTier, isOfflineCached: false)
         let snapshot = OAuthUsage(
-            five_hour: OAuthUsageWindow(
-                utilization: usage.fiveHour.utilization,
-                resets_at: fiveHourISO,
-                label: usage.hasFiveHour ? (usage.fiveHour.label ?? "Codex · 5h") : nil
-            ),
-            seven_day: OAuthUsageWindow(utilization: 0, resets_at: nil, label: nil),
-            limits: scopedItems.isEmpty ? nil : OAuthLimitList(items: scopedItems),
-            accountEmail: usage.accountEmail,
+            codex: usage,
+            five_hour: OAuthUsageWindow(utilization: 0),
             planTier: usage.planTier,
-            promptCredits: usage.promptCredits,
-            isOfflineCached: false
+            planSnapshot: planSnap
         )
         return .success(snapshot)
     }
@@ -351,46 +380,85 @@ final class SubscriptionQuotaService {
     private let loadCodeAssistURL = URL(string: "https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist")!
     private let anthropicUsageURL = URL(string: "https://api.anthropic.com/api/oauth/usage")!
 
-    private let ttl: TimeInterval = 60
-    private let codexTTL: TimeInterval = 30
-    private let claudeTTL: TimeInterval = 300
-    private var cached: (quota: OAuthUsage, at: Date, liveError: CoreQuotaError?, retryAt: Date?)?
-    private var codexCached: (quota: OAuthUsage, at: Date)?
-    private var claudeCached: (quota: OAuthUsage, at: Date)?
-    private var cooldown = QuotaCooldownState()
-    private var claudeCooldown = QuotaCooldownState()
+    private struct CachedEntry {
+        let quota: OAuthUsage
+        let at: Date
+        let epoch: UInt64
+        let liveError: CoreQuotaError?
+        let retryAt: Date?
+    }
+
+    private let ttls: [AgentSource: TimeInterval] = QuotaStateReducer.defaultTabEntryFreshIntervals
+    private var gates: [AgentSource: QuotaServiceSourceGate] = [
+        .antigravity: QuotaServiceSourceGate(),
+        .codex: QuotaServiceSourceGate(),
+        .claudeCode: QuotaServiceSourceGate(),
+    ]
+    private var caches: [AgentSource: CachedEntry] = [:]
     private let lock = NSLock()
     private let workQueue = DispatchQueue(label: "com.kuen54.AGYMonitor.quota.work", qos: .utility)
     private let probeQueue = DispatchQueue(label: "com.kuen54.AGYMonitor.quota.probe", qos: .utility, attributes: .concurrent)
-    private var fetchGate = QuotaFetchGate()
-    private var activeCompletions: [(QuotaFetchResult) -> Void] = []
-    private var queuedForcedCompletions: [(QuotaFetchResult) -> Void] = []
-    private var codexFetchGate = QuotaFetchGate()
-    private var codexActiveCompletions: [(QuotaFetchResult) -> Void] = []
-    private var codexQueuedForcedCompletions: [(QuotaFetchResult) -> Void] = []
-    private var claudeFetchGate = QuotaFetchGate()
-    private var claudeActiveCompletions: [(QuotaFetchResult) -> Void] = []
-    private var claudeQueuedForcedCompletions: [(QuotaFetchResult) -> Void] = []
+    private var activeCompletionsBySource: [AgentSource: [UInt64: [(QuotaFetchResult) -> Void]]] = [:]
+    private var queuedForcedCompletionsBySource: [AgentSource: [UInt64: [(QuotaFetchResult) -> Void]]] = [:]
     private var tokenPresence = TokenPresenceProbeState(ttl: 60)
     private var codexPresence = TokenPresenceProbeState(ttl: 60)
     private var claudePresence = TokenPresenceProbeState(ttl: 60)
     private let tokenPresenceLock = NSLock()
 
     private struct FetchMeta {
-        let desktop: DesktopCachedState
-        let email, rawTier: String?
-        let promptCredits, flowCredits, flexCredits: Int?
-        let now: Date
+        let desktop: AGYDesktopDBRecord
+        let auth: AGYResolvedAuth
+        let cliEmail: String?
+        let cliTier: String?
+        let liveEmail: String?
+        let liveFingerprint: String?
+        let liveRawTier: String?
+        let livePromptCredits, liveFlowCredits, liveFlexCredits: Int?
+        let offlineEmail: String?
+        let offlineFingerprint: String?
+        let offlineRawTier: String?
+        let offlinePromptCredits, offlineFlowCredits, offlineFlexCredits: Int?
+    }
+
+    private func isEpochCurrent(_ epoch: UInt64, for source: AgentSource) -> Bool {
+        lock.withLock { gates[source]?.authorizationEpoch == epoch }
+    }
+
+    private func reconcileCredentialIdentity(_ identity: PlanAccountIdentity, for source: AgentSource, epoch: UInt64) {
+        lock.withLock {
+            var gate = gates[source] ?? QuotaServiceSourceGate()
+            if gate.recordObservedIdentity(identity, epoch: epoch) {
+                caches.removeValue(forKey: source)
+            }
+            gates[source] = gate
+        }
+    }
+
+    private static func cachedEntryMatchesIdentity(
+        _ entry: CachedEntry,
+        source: AgentSource,
+        observedIdentity: PlanAccountIdentity?
+    ) -> Bool {
+        guard let observedIdentity else { return true }
+        return entry.quota.asPlanQuotaSnapshot().accountIdentity(for: source) == observedIdentity
+    }
+
+    private static func opaqueFingerprint(_ raw: String?) -> String? {
+        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else { return nil }
+        let digest = SHA256.hash(data: Data(trimmed.utf8))
+        return digest.prefix(8).map { String(format: "%02x", $0) }.joined()
     }
 
     var hasOAuthToken: Bool {
+        let epoch = authorizationEpoch(for: .antigravity)
         let (action, gen) = tokenPresenceLock.withLock { (tokenPresence.evaluate(now: Date()), tokenPresence.generation) }
         switch action {
         case .returnCached(let v): return v
         case .returnCachedAndRevalidate(let v):
             probeQueue.async { [weak self] in
-                guard let self = self else { return }
+                guard let self = self, self.isEpochCurrent(epoch, for: .antigravity) else { return }
                 let refreshed = AGYStateStore.probePresenceFast()
+                guard self.isEpochCurrent(epoch, for: .antigravity) else { return }
                 _ = self.tokenPresenceLock.withLock { self.tokenPresence.recordRevalidatedResult(refreshed, generation: gen, at: Date()) }
             }
             return v
@@ -405,33 +473,70 @@ final class SubscriptionQuotaService {
         return v
     }
 
-    var lastSuccessAt: Date? { lock.withLock { cached?.at } }
-    var rateLimitCooldownUntil: Date? { lock.withLock { cooldown.activeDeadline() } }
+    var lastSuccessAt: Date? { lastSuccessAt(for: .antigravity) }
+    var rateLimitCooldownUntil: Date? { rateLimitCooldownUntil(for: .antigravity) }
+
+    func authorizationEpoch(for source: AgentSource) -> UInt64 {
+        lock.withLock { gates[source]?.authorizationEpoch ?? 1 }
+    }
+
+    /// Advances the source's authorization epoch, isolates any in-flight work/queues and queued SWR probes
+    /// from prior epochs, and clears its cached snapshot while preserving any active server 429 cooldown (P0-4, R2 P1-1, R3 P1-2).
+    /// On `.confirmedLogout`, keeps the negative presence cache under the new epoch so repeated panel opens
+    /// while signed out do not re-scan Codex logs or hit Keychain.
+    @discardableResult
+    func invalidateSource(_ source: AgentSource, reason: QuotaSourceInvalidationReason = .sourceDisabled) -> UInt64 {
+        let now = Date()
+        let newEpoch: UInt64 = lock.withLock {
+            var gate = gates[source] ?? QuotaServiceSourceGate()
+            let next = gate.invalidateAuthorization()
+            gates[source] = gate
+            caches.removeValue(forKey: source)
+            return next
+        }
+        tokenPresenceLock.withLock {
+            switch source {
+            case .antigravity: tokenPresence.applyInvalidation(reason: reason, at: now)
+            case .codex:       codexPresence.applyInvalidation(reason: reason, at: now)
+            case .claudeCode:  claudePresence.applyInvalidation(reason: reason, at: now)
+            }
+        }
+        workQueue.async { [weak self] in
+            guard let self = self else { return }
+            self.activeCompletionsBySource[source] = self.activeCompletionsBySource[source]?.filter { $0.key >= newEpoch }
+            self.queuedForcedCompletionsBySource[source] = self.queuedForcedCompletionsBySource[source]?.filter { $0.key >= newEpoch }
+        }
+        return newEpoch
+    }
 
     func hasQuotaCredential(for source: AgentSource) -> Bool {
         switch source {
         case .antigravity: return hasOAuthToken
         case .codex:
+            let epoch = authorizationEpoch(for: .codex)
             let (action, gen) = tokenPresenceLock.withLock { (codexPresence.evaluate(now: Date()), codexPresence.generation) }
             switch action {
             case .returnCached(let v): return v
             case .returnCachedAndRevalidate(let v):
                 probeQueue.async { [weak self] in
-                    guard let self = self else { return }
+                    guard let self = self, self.isEpochCurrent(epoch, for: .codex) else { return }
                     let refreshed = CodexQuotaStore.probePresenceFast()
+                    guard self.isEpochCurrent(epoch, for: .codex) else { return }
                     _ = self.tokenPresenceLock.withLock { self.codexPresence.recordRevalidatedResult(refreshed, generation: gen, at: Date()) }
                 }
                 return v
             case .probeSynchronously: return probeQuotaCredentialNow(for: .codex)
             }
         case .claudeCode:
+            let epoch = authorizationEpoch(for: .claudeCode)
             let (action, gen) = tokenPresenceLock.withLock { (claudePresence.evaluate(now: Date()), claudePresence.generation) }
             switch action {
             case .returnCached(let v): return v
             case .returnCachedAndRevalidate(let v):
                 probeQueue.async { [weak self] in
-                    guard let self = self else { return }
+                    guard let self = self, self.isEpochCurrent(epoch, for: .claudeCode) else { return }
                     let refreshed = ClaudeCredentialStore.probePresenceFast()
+                    guard self.isEpochCurrent(epoch, for: .claudeCode) else { return }
                     _ = self.tokenPresenceLock.withLock { self.claudePresence.recordRevalidatedResult(refreshed, generation: gen, at: Date()) }
                 }
                 return v
@@ -456,121 +561,150 @@ final class SubscriptionQuotaService {
     }
 
     func lastSuccessAt(for source: AgentSource) -> Date? {
-        switch source {
-        case .antigravity: return lastSuccessAt
-        case .codex:       return lock.withLock { codexCached?.at }
-        case .claudeCode:  return lock.withLock { claudeCached?.at }
+        lock.withLock {
+            guard let entry = caches[source],
+                  let gate = gates[source],
+                  entry.epoch == gate.authorizationEpoch else { return nil }
+            return entry.at
         }
     }
 
     func rateLimitCooldownUntil(for source: AgentSource) -> Date? {
-        switch source {
-        case .antigravity: return rateLimitCooldownUntil
-        case .codex:       return nil
-        case .claudeCode:  return lock.withLock { claudeCooldown.activeDeadline() }
+        if source == .codex { return nil }
+        return lock.withLock { gates[source]?.activeCooldownDeadline(at: Date()) }
+    }
+
+    func fetch(forceRefresh: Bool = false, completion: @escaping (QuotaFetchResult) -> Void) {
+        fetch(source: .antigravity, forceRefresh: forceRefresh, completion: completion)
+    }
+
+    func fetch(
+        source: AgentSource,
+        forceRefresh: Bool = false,
+        bypassCache: Bool = false,
+        authorizationEpoch: UInt64? = nil,
+        completion: @escaping (QuotaFetchResult) -> Void
+    ) {
+        let reqEpoch = authorizationEpoch ?? self.authorizationEpoch(for: source)
+        workQueue.async { [weak self] in
+            guard let self = self else { return }
+            let now = Date()
+            let ttl = self.ttls[source] ?? 60
+            let (decision, cachedEntry, observedIdentity): (QuotaServiceGateDecision, CachedEntry?, PlanAccountIdentity?) = self.lock.withLock {
+                var gate = self.gates[source] ?? QuotaServiceSourceGate()
+                let dec = gate.request(
+                    epoch: reqEpoch,
+                    force: forceRefresh,
+                    bypassCache: bypassCache,
+                    ttl: ttl,
+                    now: now
+                )
+                self.gates[source] = gate
+                let entry = self.caches[source].flatMap { $0.epoch == reqEpoch ? $0 : nil }
+                return (dec, entry, gate.lastObservedIdentity)
+            }
+
+            switch decision {
+            case .dropStaleEpoch:
+                return
+            case .serveCache:
+                if let c = cachedEntry {
+                    let r: QuotaFetchResult = {
+                        guard let err = c.liveError else { return .success(c.quota) }
+                        return c.quota.isOfflineCached
+                            ? .fallbackWithNotice(c.quota, error: err, retryAt: c.retryAt)
+                            : .liveWithNotice(c.quota, error: err, retryAt: c.retryAt)
+                    }()
+                    DispatchQueue.main.async { completion(r) }
+                }
+            case .serveCooldown(let dl):
+                let r: QuotaFetchResult = {
+                    if source == .antigravity,
+                       let c = cachedEntry,
+                       Self.cachedEntryMatchesIdentity(c, source: source, observedIdentity: observedIdentity) {
+                        return c.quota.isOfflineCached
+                            ? .fallbackWithNotice(c.quota, error: .rateLimited, retryAt: dl)
+                            : .liveWithNotice(c.quota, error: .rateLimited, retryAt: dl)
+                    }
+                    return .rateLimited(identity: observedIdentity)
+                }()
+                DispatchQueue.main.async { completion(r) }
+            case .startNetworkFetch(let effForce):
+                self.activeCompletionsBySource[source, default: [:]][reqEpoch, default: []].append(completion)
+                self.startFetch(source: source, force: effForce, epoch: reqEpoch)
+            case .coalesceIntoInFlight(let queueForForcedFollowUp):
+                if queueForForcedFollowUp {
+                    self.queuedForcedCompletionsBySource[source, default: [:]][reqEpoch, default: []].append(completion)
+                } else {
+                    self.activeCompletionsBySource[source, default: [:]][reqEpoch, default: []].append(completion)
+                }
+            }
         }
     }
 
-    func fetch(source: AgentSource, forceRefresh: Bool = false, completion: @escaping (QuotaFetchResult) -> Void) {
+    private func startFetch(source: AgentSource, force: Bool, epoch: UInt64) {
         switch source {
         case .antigravity:
-            fetch(forceRefresh: forceRefresh, completion: completion)
-        case .codex:
-            fetchCodex(forceRefresh: forceRefresh, completion: completion)
-        case .claudeCode:
-            fetchClaude(forceRefresh: forceRefresh, completion: completion)
-        }
-    }
-
-    private func fetchCodex(forceRefresh: Bool, completion: @escaping (QuotaFetchResult) -> Void) {
-        workQueue.async { [weak self] in
-            guard let self = self else { return }
-            let now = Date()
-            let cachedTuple = self.lock.withLock { self.codexCached }
-            switch self.codexFetchGate.request(force: forceRefresh, cacheTimestamp: cachedTuple?.at, ttl: self.codexTTL, cooldownDeadline: nil, now: now) {
-            case .serveCache:
-                if let c = cachedTuple { DispatchQueue.main.async { completion(.success(c.quota)) } }
-            case .serveCooldown:
-                DispatchQueue.main.async { completion(.rateLimited) }
-            case .startNetworkFetch:
-                self.codexActiveCompletions.append(completion)
-                self.startCodexFetch()
-            case .coalesceIntoInFlight:
-                if forceRefresh && !self.codexFetchGate.currentForce { self.codexQueuedForcedCompletions.append(completion) }
-                else { self.codexActiveCompletions.append(completion) }
+            probeQueue.async { [weak self] in
+                guard let self = self, self.isEpochCurrent(epoch, for: .antigravity) else { return }
+                self.performAGYFetch(forceRefresh: force, epoch: epoch) { result, outcome, cachePayload in
+                    self.finishFetch(source: .antigravity, epoch: epoch, result: result, outcome: outcome, cachePayload: cachePayload)
+                }
             }
+        case .codex:
+            startCodexFetch(epoch: epoch)
+        case .claudeCode:
+            startClaudeFetch(epoch: epoch)
         }
     }
 
-    private func startCodexFetch() {
+    private func startCodexFetch(epoch: UInt64) {
         probeQueue.async { [weak self] in
-            guard let self = self else { return }
+            guard let self = self, self.isEpochCurrent(epoch, for: .codex) else { return }
             let now = Date()
             let result = CodexQuotaStore.fetchLocalQuota(now: now)
-            if case .success(let snap) = result {
-                self.lock.withLock { self.codexCached = (snap, now) }
+            let isCurrentEpoch = self.isEpochCurrent(epoch, for: .codex)
+            guard isCurrentEpoch else { return }
+            switch result {
+            case .success(let snap):
                 self.tokenPresenceLock.withLock { self.codexPresence.recordResult(true, at: now) }
-            } else if case .noToken = result {
-                self.lock.withLock { self.codexCached = nil }
+                self.finishFetch(
+                    source: .codex,
+                    epoch: epoch,
+                    result: result,
+                    outcome: .liveSuccess,
+                    cachePayload: (snap, nil, nil)
+                )
+            case .noToken:
                 self.tokenPresenceLock.withLock { self.codexPresence.recordResult(false, at: now) }
-            }
-            self.finishCodexFetch(result)
-        }
-    }
-
-    private func finishCodexFetch(_ result: QuotaFetchResult) {
-        workQueue.async {
-            let completions = self.codexActiveCompletions
-            self.codexActiveCompletions = []
-            let runFollowUp = self.codexFetchGate.complete()
-            DispatchQueue.main.async { completions.forEach { $0(result) } }
-
-            let extra = self.codexQueuedForcedCompletions
-            self.codexQueuedForcedCompletions = []
-            if runFollowUp {
-                self.codexActiveCompletions = extra
-                self.startCodexFetch()
-            } else if !extra.isEmpty {
-                DispatchQueue.main.async { extra.forEach { $0(result) } }
+                self.finishFetch(source: .codex, epoch: epoch, result: .noToken, outcome: .noToken, cachePayload: nil)
+            default:
+                self.finishFetch(source: .codex, epoch: epoch, result: result, outcome: .otherFailure, cachePayload: nil)
             }
         }
     }
 
-    private func fetchClaude(forceRefresh: Bool, completion: @escaping (QuotaFetchResult) -> Void) {
-        workQueue.async { [weak self] in
-            guard let self = self else { return }
-            let now = Date()
-            let (cachedTuple, until) = self.lock.withLock { (self.claudeCached, self.claudeCooldown.activeDeadline(at: now)) }
-            switch self.claudeFetchGate.request(force: forceRefresh, cacheTimestamp: cachedTuple?.at, ttl: self.claudeTTL, cooldownDeadline: until, now: now) {
-            case .serveCache:
-                if let c = cachedTuple { DispatchQueue.main.async { completion(.success(c.quota)) } }
-            case .serveCooldown:
-                DispatchQueue.main.async { completion(.rateLimited) }
-            case .startNetworkFetch:
-                self.claudeActiveCompletions.append(completion)
-                self.startClaudeFetch()
-            case .coalesceIntoInFlight:
-                if forceRefresh && !self.claudeFetchGate.currentForce { self.claudeQueuedForcedCompletions.append(completion) }
-                else { self.claudeActiveCompletions.append(completion) }
-            }
-        }
-    }
-
-    private func startClaudeFetch() {
+    private func startClaudeFetch(epoch: UInt64) {
         probeQueue.async { [weak self] in
-            guard let self = self else { return }
+            guard let self = self, self.isEpochCurrent(epoch, for: .claudeCode) else { return }
             guard let creds = ClaudeCredentialStore.loadCredentials() else {
+                guard self.isEpochCurrent(epoch, for: .claudeCode) else { return }
                 self.tokenPresenceLock.withLock { self.claudePresence.recordResult(false, at: Date()) }
-                self.finishClaudeFetch(.noToken)
+                self.finishFetch(source: .claudeCode, epoch: epoch, result: .noToken, outcome: .noToken, cachePayload: nil)
                 return
             }
+            guard self.isEpochCurrent(epoch, for: .claudeCode) else { return }
+            let fingerprint = Self.opaqueFingerprint("tok:\(creds.accessToken)")
+            let identity: PlanAccountIdentity = fingerprint.map { .identified("fp:\($0)") } ?? .anonymous
+            self.reconcileCredentialIdentity(identity, for: .claudeCode, epoch: epoch)
+
             let now = Date()
             if let expMs = creds.expiresAtMs, now.timeIntervalSince1970 * 1000.0 >= expMs {
-                self.finishClaudeFetch(.unauthorized)
+                self.finishFetch(source: .claudeCode, epoch: epoch, result: .unauthorized(identity: identity), outcome: .unauthorized, cachePayload: nil)
                 return
             }
             guard self.anthropicUsageURL.scheme == "https" else {
-                self.finishClaudeFetch(.networkFailure)
+                self.finishFetch(source: .claudeCode, epoch: epoch, result: .networkFailure(identity: identity), outcome: .otherFailure, cachePayload: nil)
                 return
             }
             var req = URLRequest(url: self.anthropicUsageURL)
@@ -581,265 +715,374 @@ final class SubscriptionQuotaService {
             req.setValue("application/json", forHTTPHeaderField: "Content-Type")
             req.setValue("AGYMonitor/\(appVersion)", forHTTPHeaderField: "User-Agent")
 
+            guard self.isEpochCurrent(epoch, for: .claudeCode) else { return }
             Self.ephemeralSession.dataTask(with: req) { [weak self] data, resp, _ in
-                guard let self = self else { return }
+                guard let self = self, self.isEpochCurrent(epoch, for: .claudeCode) else { return }
                 let http = resp as? HTTPURLResponse
                 let status = http?.statusCode ?? -1
                 switch status {
                 case 200:
                     let tier = ClaudeQuotaParser.formatSubscriptionTier(creds.subscriptionType)
-                    guard let data, let parsed = ClaudeQuotaParser.parseAnthropicUsageJSON(data, planTier: tier) else {
-                        self.finishClaudeFetch(.decodeFailure)
+                    guard let data, let parsed = ClaudeQuotaParser.parseAnthropicUsage(data, planTier: tier) else {
+                        self.finishFetch(source: .claudeCode, epoch: epoch, result: .decodeFailure(identity: identity), outcome: .otherFailure, cachePayload: nil)
                         return
                     }
-                    let snap = Self.buildClaudeQuotaSnapshot(parsed: parsed, planTier: tier)
+                    let snap = Self.buildClaudeQuotaSnapshot(parsed: parsed, accountFingerprint: fingerprint)
                     let fetchedAt = Date()
-                    self.lock.withLock {
-                        self.claudeCached = (snap, fetchedAt)
-                        self.claudeCooldown.recordLiveSuccess()
+                    if self.isEpochCurrent(epoch, for: .claudeCode) {
+                        self.tokenPresenceLock.withLock { self.claudePresence.recordResult(true, at: fetchedAt) }
                     }
-                    self.tokenPresenceLock.withLock { self.claudePresence.recordResult(true, at: fetchedAt) }
-                    self.finishClaudeFetch(.success(snap))
+                    self.finishFetch(
+                        source: .claudeCode,
+                        epoch: epoch,
+                        result: .success(snap),
+                        outcome: .liveSuccess,
+                        cachePayload: (snap, nil, nil)
+                    )
                 case 401, 403:
-                    self.finishClaudeFetch(.unauthorized)
+                    self.finishFetch(source: .claudeCode, epoch: epoch, result: .unauthorized(identity: identity), outcome: .unauthorized, cachePayload: nil)
                 case 429:
                     let dl = Self.retryDeadline(from: http, default: 60)
-                    self.lock.withLock { self.claudeCooldown.recordRateLimit(until: dl) }
-                    self.finishClaudeFetch(.rateLimited)
+                    self.finishFetch(source: .claudeCode, epoch: epoch, result: .rateLimited(identity: identity), outcome: .rateLimited(retryAt: dl), cachePayload: nil)
                 default:
-                    self.finishClaudeFetch(.networkFailure)
+                    self.finishFetch(source: .claudeCode, epoch: epoch, result: .networkFailure(identity: identity), outcome: .otherFailure, cachePayload: nil)
                 }
             }.resume()
         }
     }
 
-    private func finishClaudeFetch(_ result: QuotaFetchResult) {
-        workQueue.async {
-            let completions = self.claudeActiveCompletions
-            self.claudeActiveCompletions = []
-            let runFollowUp = self.claudeFetchGate.complete()
-            DispatchQueue.main.async { completions.forEach { $0(result) } }
+    private func finishFetch(
+        source: AgentSource,
+        epoch: UInt64,
+        result: QuotaFetchResult,
+        outcome: QuotaServiceFlightOutcome,
+        cachePayload: (quota: OAuthUsage, liveError: CoreQuotaError?, retryAt: Date?)?
+    ) {
+        workQueue.async { [weak self] in
+            guard let self = self else { return }
+            let now = Date()
+            let resultIdentity = result.observedIdentity(for: source)
+            let (decision, fallbackCache): (QuotaServiceCompletionDecision, CachedEntry?) = self.lock.withLock {
+                var gate = self.gates[source] ?? QuotaServiceSourceGate()
+                let dec = gate.completeInFlight(
+                    epoch: epoch,
+                    outcome: outcome,
+                    observedIdentity: resultIdentity,
+                    now: now
+                )
+                self.gates[source] = gate
 
-            let extra = self.claudeQueuedForcedCompletions
-            self.claudeQueuedForcedCompletions = []
-            if runFollowUp {
-                let until = self.lock.withLock { self.claudeCooldown.activeDeadline(at: Date()) }
-                if until != nil {
-                    self.claudeFetchGate.reset()
-                    DispatchQueue.main.async { extra.forEach { $0(.rateLimited) } }
-                } else {
-                    self.claudeActiveCompletions = extra
-                    self.startClaudeFetch()
+                if dec != .dropStaleEpoch {
+                    switch outcome {
+                    case .liveSuccess, .livePartialRateLimited, .offlineFallback:
+                        if let payload = cachePayload {
+                            self.caches[source] = CachedEntry(
+                                quota: payload.quota,
+                                at: now,
+                                epoch: epoch,
+                                liveError: payload.liveError,
+                                retryAt: payload.retryAt
+                            )
+                        }
+                    case .noToken, .unauthorized:
+                        self.caches.removeValue(forKey: source)
+                    case .rateLimited, .otherFailure:
+                        break
+                    }
                 }
-            } else if !extra.isEmpty {
-                DispatchQueue.main.async { extra.forEach { $0(result) } }
+                let entry = self.caches[source].flatMap { $0.epoch == epoch ? $0 : nil }
+                return (dec, entry)
+            }
+
+            let active = self.activeCompletionsBySource[source]?.removeValue(forKey: epoch) ?? []
+            let queued = self.queuedForcedCompletionsBySource[source]?.removeValue(forKey: epoch) ?? []
+
+            switch decision {
+            case .dropStaleEpoch:
+                return
+            case .deliver:
+                let all = active + queued
+                if !all.isEmpty {
+                    DispatchQueue.main.async { all.forEach { $0(result) } }
+                }
+            case .deliverAndStartForcedFollowUp:
+                if !active.isEmpty {
+                    DispatchQueue.main.async { active.forEach { $0(result) } }
+                }
+                self.activeCompletionsBySource[source, default: [:]][epoch] = queued
+                self.startFetch(source: source, force: true, epoch: epoch)
+            case .deliverAndCooldownFollowUp(let dl, let observedId):
+                if !active.isEmpty {
+                    DispatchQueue.main.async { active.forEach { $0(result) } }
+                }
+                if !queued.isEmpty {
+                    let effectiveId = resultIdentity ?? observedId
+                    let fb: QuotaFetchResult = {
+                        if source == .antigravity,
+                           let c = fallbackCache,
+                           Self.cachedEntryMatchesIdentity(c, source: source, observedIdentity: effectiveId) {
+                            return c.quota.isOfflineCached
+                                ? .fallbackWithNotice(c.quota, error: .rateLimited, retryAt: dl)
+                                : .liveWithNotice(c.quota, error: .rateLimited, retryAt: dl)
+                        }
+                        return .rateLimited(identity: effectiveId)
+                    }()
+                    DispatchQueue.main.async { queued.forEach { $0(fb) } }
+                }
             }
         }
     }
 
-    private static func buildClaudeQuotaSnapshot(
-        parsed: (
-            fiveHour: (utilization: Double, resetsAt: String?),
-            sevenDay: (utilization: Double, resetsAt: String?),
-            sonnet7d: (utilization: Double, resetsAt: String?)?,
-            scopedLimits: [(id: String, name: String, percent: Double, resetsAt: String?)],
-            extraUsage: (enabled: Bool, usedCredits: Double?, monthlyLimit: Double?)?
-        ),
-        planTier: String?
+    static func buildClaudeQuotaSnapshot(
+        parsed: ClaudeParsedQuotaUsage,
+        accountFingerprint: String? = nil
     ) -> OAuthUsage {
-        var limitItems: [OAuthUsageLimit] = [
+        let planSnap = PlanSummaryBuilder.buildClaudeQuotaSnapshot(
+            parsed: parsed,
+            accountFingerprint: accountFingerprint,
+            accountEmail: nil,
+            isOfflineCached: false
+        )
+        let limitItems = parsed.scopedLimits.map { lim in
             OAuthUsageLimit(
-                kind: "weekly_all",
-                group: "weekly",
-                percent: parsed.sevenDay.utilization,
-                resets_at: parsed.sevenDay.resetsAt,
-                scope: OAuthLimitScope(model: OAuthLimitModel(id: "claude_partner_weekly", display_name: "Claude")),
-                is_active: true
-            ),
-        ]
-        for lim in parsed.scopedLimits where lim.id != "claude_partner_weekly" {
-            limitItems.append(OAuthUsageLimit(
-                kind: "weekly_scoped",
-                group: "weekly",
+                kind: lim.durationTag == "5H" ? "session" : (lim.durationTag == "7D" ? "weekly_scoped" : nil),
+                group: lim.durationTag == "5H" ? "session" : (lim.durationTag == "7D" ? "weekly" : nil),
                 percent: lim.percent,
                 resets_at: lim.resetsAt,
                 scope: OAuthLimitScope(model: OAuthLimitModel(id: lim.id, display_name: lim.name)),
                 is_active: true
-            ))
+            )
         }
         return OAuthUsage(
-            five_hour: OAuthUsageWindow(
-                utilization: parsed.fiveHour.utilization,
-                resets_at: parsed.fiveHour.resetsAt,
-                label: "Claude · 5h"
-            ),
-            seven_day: OAuthUsageWindow(
-                utilization: parsed.sevenDay.utilization,
-                resets_at: parsed.sevenDay.resetsAt,
-                label: nil
-            ),
+            five_hour: parsed.fiveHour.map {
+                OAuthUsageWindow(utilization: $0.utilization, resets_at: $0.resetsAt, label: "Claude · 5h")
+            } ?? OAuthUsageWindow(utilization: 0, resets_at: nil, label: nil),
+            seven_day: parsed.sevenDay.map {
+                OAuthUsageWindow(utilization: $0.utilization, resets_at: $0.resetsAt, label: "Claude · 7d")
+            } ?? OAuthUsageWindow(utilization: 0, resets_at: nil, label: nil),
             extra_usage: parsed.extraUsage.map {
                 OAuthExtraUsage(is_enabled: $0.enabled, used_credits: $0.usedCredits, monthly_limit: $0.monthlyLimit)
             },
             seven_day_sonnet: parsed.sonnet7d.map {
                 OAuthUsageWindow(utilization: $0.utilization, resets_at: $0.resetsAt, label: "Sonnet · 7d")
             },
-            limits: OAuthLimitList(items: limitItems),
+            limits: limitItems.isEmpty ? nil : OAuthLimitList(items: limitItems),
             accountEmail: nil,
-            planTier: planTier,
-            isOfflineCached: false
+            planTier: parsed.planTier,
+            isOfflineCached: false,
+            planSnapshot: planSnap
         )
-    }
-
-    private func startFetch(force: Bool) {
-        probeQueue.async { [weak self] in self?.performAGYFetch(forceRefresh: force) { self?.finishFetch($0) } }
-    }
-
-    func fetch(forceRefresh: Bool = false, completion: @escaping (QuotaFetchResult) -> Void) {
-        workQueue.async { [weak self] in
-            guard let self = self else { return }
-            let now = Date()
-            let (cachedTuple, until) = self.lock.withLock { (self.cached, self.cooldown.activeDeadline(at: now)) }
-            switch self.fetchGate.request(force: forceRefresh, cacheTimestamp: cachedTuple?.at, ttl: self.ttl, cooldownDeadline: until, now: now) {
-            case .serveCache:
-                if let c = cachedTuple {
-                    let r: QuotaFetchResult = c.liveError.map { .fallbackWithNotice(c.quota, error: $0, retryAt: c.retryAt) } ?? .success(c.quota)
-                    DispatchQueue.main.async { completion(r) }
-                }
-            case .serveCooldown(let dl):
-                let r: QuotaFetchResult = cachedTuple.map { .fallbackWithNotice($0.quota, error: .rateLimited, retryAt: dl) } ?? .rateLimited
-                DispatchQueue.main.async { completion(r) }
-            case .startNetworkFetch(let effForce):
-                self.activeCompletions.append(completion)
-                self.startFetch(force: effForce)
-            case .coalesceIntoInFlight:
-                if forceRefresh && !self.fetchGate.currentForce { self.queuedForcedCompletions.append(completion) }
-                else { self.activeCompletions.append(completion) }
-            }
-        }
-    }
-
-    private func finishFetch(_ result: QuotaFetchResult) {
-        workQueue.async {
-            let completions = self.activeCompletions
-            self.activeCompletions = []
-            let runFollowUp = self.fetchGate.complete()
-            DispatchQueue.main.async { completions.forEach { $0(result) } }
-
-            let extra = self.queuedForcedCompletions
-            self.queuedForcedCompletions = []
-            if runFollowUp {
-                let (cachedTuple, until) = self.lock.withLock { (self.cached, self.cooldown.activeDeadline(at: Date())) }
-                if let dl = until {
-                    self.fetchGate.reset()
-                    let fb: QuotaFetchResult = cachedTuple.map { .fallbackWithNotice($0.quota, error: .rateLimited, retryAt: dl) } ?? .rateLimited
-                    DispatchQueue.main.async { extra.forEach { $0(fb) } }
-                } else {
-                    self.activeCompletions = extra
-                    self.startFetch(force: true)
-                }
-            } else if !extra.isEmpty {
-                DispatchQueue.main.async { extra.forEach { $0(result) } }
-            }
-        }
     }
 
     // MARK: - Multi-Source Pipeline
 
-    private func completeLiveSuccess(buckets: [AGYModelQuotaBucket], tier: String?, meta: FetchMeta, completion: (QuotaFetchResult) -> Void) {
+    private typealias AGYFetchCompletion = (
+        QuotaFetchResult,
+        QuotaServiceFlightOutcome,
+        (quota: OAuthUsage, liveError: CoreQuotaError?, retryAt: Date?)?
+    ) -> Void
+
+    private func completeLiveSuccess(
+        buckets: [AGYModelQuotaBucket],
+        tier: String?,
+        rateLimitRetryAt: Date? = nil,
+        meta: FetchMeta,
+        completion: AGYFetchCompletion
+    ) {
+        let snapNow = Date()
         let snap = Self.buildQuotaSnapshot(
-            buckets: buckets, email: meta.email, rawTier: Self.nonEmpty(tier) ?? meta.rawTier,
-            promptCredits: meta.promptCredits, flowCredits: meta.flowCredits, flexCredits: meta.flexCredits, isOfflineCached: false, now: meta.now
+            buckets: buckets, email: meta.liveEmail, accountFingerprint: meta.liveFingerprint, rawTier: Self.nonEmpty(tier) ?? meta.liveRawTier,
+            promptCredits: meta.livePromptCredits, flowCredits: meta.liveFlowCredits, flexCredits: meta.liveFlexCredits, isOfflineCached: false, now: snapNow
         )
-        storeCache(snap, liveError: nil, retryAt: nil, isLive: true)
-        completion(.success(snap))
+        if let dl = rateLimitRetryAt {
+            completion(.liveWithNotice(snap, error: .rateLimited, retryAt: dl), .livePartialRateLimited(retryAt: dl), (snap, .rateLimited, dl))
+        } else {
+            completion(.success(snap), .liveSuccess, (snap, nil, nil))
+        }
     }
 
-    private func performAGYFetch(forceRefresh: Bool, completion: @escaping (QuotaFetchResult) -> Void) {
+    private func performAGYFetch(forceRefresh: Bool, epoch: UInt64, completion: @escaping AGYFetchCompletion) {
+        guard isEpochCurrent(epoch, for: .antigravity) else { return }
         let now = Date(), desktop = AGYStateStore.readCachedDesktopState(now: now), cliAccount = AGYStateStore.readCLILogAccountInfo()
-        let auth = AGYStateStore.resolveLiveAuth(cachedDesktopToken: desktop.accessToken, now: now)
+        guard isEpochCurrent(epoch, for: .antigravity) else { return }
+        let desktopEmail = Self.nonEmpty(desktop.userStatus?.email)
+        let desktopTier = Self.nonEmpty(desktop.userStatus?.planName)
+        let cliEmail = Self.nonEmpty(cliAccount.email)
+        let cliTier = Self.nonEmpty(cliAccount.tier)
+        let auth = AGYStateStore.resolveLiveAuth(cachedDesktopToken: desktop.accessToken, desktopEmail: desktopEmail, now: now)
+        guard isEpochCurrent(epoch, for: .antigravity) else { return }
+
+        // Bind live identity strictly to the actual credential used (never an unverified email from another store; R2 P0-3, R3 P0-2).
+        let liveFingerprint = auth.token.flatMap { Self.opaqueFingerprint("tok:\($0)") }
+        let offlineFingerprint = desktop.accessToken.flatMap { Self.opaqueFingerprint("tok:\($0)") }
+            ?? desktopEmail.flatMap { Self.opaqueFingerprint("desktop:\($0.lowercased())") }
+        let liveIdentity: PlanAccountIdentity? = liveFingerprint.map { .identified("fp:\($0)") }
+        if let id = liveIdentity {
+            reconcileCredentialIdentity(id, for: .antigravity, epoch: epoch)
+        }
+
+        // Attach local CLI tier and Desktop credits/tier to live results ONLY when identity is verified to match (R3 P0-2).
+        let canAttachCLI = AGYAuthResolutionLogic.canMergeCLISupplement(auth: auth, cliEmail: cliEmail)
+        let canAttachDesktop = AGYAuthResolutionLogic.canAttachDesktopMetadata(auth: auth, desktopEmail: desktopEmail)
+        let offlinePrompt = desktop.userStatus?.promptCredits ?? desktop.modelCredits
+        let offlineFlow = desktop.userStatus?.flowCredits
+        let offlineFlex = desktop.userStatus?.flexCredits
+        let offlineTier = desktopTier ?? (AGYAuthResolutionLogic.emailsMatchVerified(desktopEmail, cliEmail) ? cliTier : nil)
+
         let meta = FetchMeta(
             desktop: desktop,
-            email: Self.nonEmpty(auth.email) ?? Self.nonEmpty(cliAccount.email) ?? Self.nonEmpty(desktop.userStatus?.email),
-            rawTier: Self.nonEmpty(cliAccount.tier) ?? Self.nonEmpty(desktop.userStatus?.planName),
-            promptCredits: desktop.userStatus?.promptCredits ?? desktop.modelCredits,
-            flowCredits: desktop.userStatus?.flowCredits, flexCredits: desktop.userStatus?.flexCredits, now: now
+            auth: auth,
+            cliEmail: cliEmail,
+            cliTier: cliTier,
+            liveEmail: auth.verifiedEmail,
+            liveFingerprint: liveFingerprint,
+            liveRawTier: (canAttachCLI ? cliTier : nil) ?? (canAttachDesktop ? desktopTier : nil),
+            livePromptCredits: canAttachDesktop ? offlinePrompt : nil,
+            liveFlowCredits: canAttachDesktop ? offlineFlow : nil,
+            liveFlexCredits: canAttachDesktop ? offlineFlex : nil,
+            offlineEmail: desktopEmail,
+            offlineFingerprint: offlineFingerprint,
+            offlineRawTier: offlineTier,
+            offlinePromptCredits: offlinePrompt,
+            offlineFlowCredits: offlineFlow,
+            offlineFlexCredits: offlineFlex
         )
         guard let token = auth.token else {
-            completeViaCLIFallback(meta: meta, err: auth.hadExpiredAuth ? .unauthorized : nil, allowLocalProbe: !auth.hadExpiredAuth && (forceRefresh || desktop.userStatus == nil), completion: completion)
+            completeViaCLIFallback(
+                meta: meta,
+                epoch: epoch,
+                err: auth.hadExpiredKeychainAuth ? .unauthorized : nil,
+                allowLocalProbe: !auth.hadExpiredKeychainAuth && (forceRefresh || desktop.userStatus == nil),
+                completion: completion
+            )
             return
         }
-        fetchLiveCloudCodeQuota(bearerToken: token) { [weak self] outcome in
+        fetchLiveCloudCodeQuota(bearerToken: token, meta: meta, epoch: epoch) { [weak self] outcome in
             self?.probeQueue.async {
-                guard let self = self else { return }
+                guard let self = self, self.isEpochCurrent(epoch, for: .antigravity) else { return }
                 switch outcome {
-                case .live(let buckets, let tier):
-                    self.completeLiveSuccess(buckets: buckets, tier: tier, meta: meta, completion: completion)
+                case .live(let buckets, let tier, let partialRL):
+                    self.completeLiveSuccess(buckets: buckets, tier: tier, rateLimitRetryAt: partialRL, meta: meta, completion: completion)
                 case .rateLimited(let dl):
-                    self.lock.withLock { self.cooldown.recordRateLimit(until: dl) }
-                    self.completeWithLocalFallback(meta: meta, allowCLIProbe: forceRefresh, liveError: .rateLimited, retryAt: dl, completion: completion)
+                    self.completeWithLocalFallback(meta: meta, epoch: epoch, allowCLIProbe: forceRefresh, liveError: .rateLimited, retryAt: dl, observedIdentity: liveIdentity, completion: completion)
                 case .unauthorized:
-                    self.completeViaCLIFallback(meta: meta, err: .unauthorized, allowLocalProbe: false, completion: completion)
+                    // Preserve original 401/403 failure without merging cross-account CLI/Desktop data (R2 P0-3).
+                    completion(.unauthorized(identity: liveIdentity), .unauthorized, nil)
                 case .decodeFailure:
-                    self.completeWithLocalFallback(meta: meta, allowCLIProbe: forceRefresh, liveError: .decodeFailure, retryAt: nil, completion: completion)
+                    self.completeWithLocalFallback(meta: meta, epoch: epoch, allowCLIProbe: forceRefresh, liveError: .decodeFailure, retryAt: nil, observedIdentity: liveIdentity, completion: completion)
                 case .networkFailure:
-                    self.completeWithLocalFallback(meta: meta, allowCLIProbe: forceRefresh, liveError: .networkFailure, retryAt: nil, completion: completion)
+                    self.completeWithLocalFallback(meta: meta, epoch: epoch, allowCLIProbe: forceRefresh, liveError: .networkFailure, retryAt: nil, observedIdentity: liveIdentity, completion: completion)
                 }
             }
         }
     }
 
-    private func completeViaCLIFallback(meta: FetchMeta, err: CoreQuotaError?, allowLocalProbe: Bool, completion: @escaping (QuotaFetchResult) -> Void) {
-        switch AGYStateStore.fetchCLIUsageJSON() {
-        case .data(let cliData):
-            let buckets = AGYQuotaParser.parseCLIUsageJSON(cliData)
-            if !buckets.isEmpty { completeLiveSuccess(buckets: buckets, tier: nil, meta: meta, completion: completion) }
-            else { completeWithLocalFallback(meta: meta, allowCLIProbe: allowLocalProbe, liveError: err, retryAt: nil, completion: completion) }
-        case .timedOut:
-            completeWithLocalFallback(meta: meta, allowCLIProbe: false, liveError: .networkFailure, retryAt: nil, completion: completion)
-        case .unavailable:
-            completeWithLocalFallback(meta: meta, allowCLIProbe: allowLocalProbe, liveError: err, retryAt: nil, completion: completion)
-        }
-    }
-
-    private func completeWithLocalFallback(meta: FetchMeta, allowCLIProbe: Bool, liveError: CoreQuotaError?, retryAt: Date?, completion: @escaping (QuotaFetchResult) -> Void) {
-        let buckets = (meta.desktop.userStatus?.buckets ?? []).map { b -> AGYModelQuotaBucket in
-            (b.resetAt.map { $0 <= meta.now } == true) ? AGYModelQuotaBucket(id: b.id, title: b.title, remainingFraction: 1.0, resetAt: nil, modelClasses: b.modelClasses) : b
-        }
-        let hasLocal = !buckets.isEmpty || meta.email != nil || meta.rawTier != nil
-            || meta.promptCredits != nil || meta.flowCredits != nil || meta.flexCredits != nil
-            || (allowCLIProbe && AGYStateStore.probeAGYModelsAvailable())
-
-        if hasLocal {
-            let snap = Self.buildQuotaSnapshot(
-                buckets: buckets, email: meta.email, rawTier: meta.rawTier,
-                promptCredits: meta.promptCredits, flowCredits: meta.flowCredits, flexCredits: meta.flexCredits, isOfflineCached: true, now: meta.now
-            )
-            storeCache(snap, liveError: liveError, retryAt: retryAt, isLive: false)
-            completion(liveError.map { .fallbackWithNotice(snap, error: $0, retryAt: retryAt) } ?? .success(snap))
+    private func completeViaCLIFallback(meta: FetchMeta, epoch: UInt64, err: CoreQuotaError?, allowLocalProbe: Bool, completion: @escaping AGYFetchCompletion) {
+        guard isEpochCurrent(epoch, for: .antigravity) else { return }
+        if err == .unauthorized {
+            // Preserve expired Keychain auth failure rather than masking or timing out into networkFailure (R2 P0-3).
+            completion(.unauthorized(identity: nil), .unauthorized, nil)
             return
         }
-        let map: [CoreQuotaError: QuotaFetchResult] = [.unauthorized: .unauthorized, .rateLimited: .rateLimited, .decodeFailure: .decodeFailure, .networkFailure: .networkFailure]
-        completion(liveError.flatMap { map[$0] } ?? .noToken)
+        switch AGYStateStore.fetchCLIUsageJSON() {
+        case .data(let cliData):
+            let cliPayload = AGYQuotaParser.parseCLIUsagePayload(cliData)
+            if !cliPayload.buckets.isEmpty {
+                // Bind CLI fallback identity & metadata strictly to the current `/usage` output (R4 P0-2).
+                let verifiedCLIEmail = cliPayload.accountEmail
+                let cliFingerprint = verifiedCLIEmail.flatMap { Self.opaqueFingerprint("cli:\($0.lowercased())") }
+                if let fp = cliFingerprint {
+                    reconcileCredentialIdentity(.identified("fp:\(fp)"), for: .antigravity, epoch: epoch)
+                }
+                let logMatchesCLI = AGYAuthResolutionLogic.emailsMatchVerified(verifiedCLIEmail, meta.cliEmail)
+                let cliMatchesDesktop = AGYAuthResolutionLogic.emailsMatchVerified(verifiedCLIEmail, meta.offlineEmail)
+                let cliMeta = FetchMeta(
+                    desktop: meta.desktop,
+                    auth: meta.auth,
+                    cliEmail: verifiedCLIEmail,
+                    cliTier: cliPayload.planTier ?? (logMatchesCLI ? meta.cliTier : nil),
+                    liveEmail: verifiedCLIEmail,
+                    liveFingerprint: cliFingerprint,
+                    liveRawTier: cliPayload.planTier
+                        ?? (logMatchesCLI ? meta.cliTier : nil)
+                        ?? (cliMatchesDesktop ? Self.nonEmpty(meta.desktop.userStatus?.planName) : nil),
+                    livePromptCredits: cliMatchesDesktop ? meta.offlinePromptCredits : nil,
+                    liveFlowCredits: cliMatchesDesktop ? meta.offlineFlowCredits : nil,
+                    liveFlexCredits: cliMatchesDesktop ? meta.offlineFlexCredits : nil,
+                    offlineEmail: meta.offlineEmail,
+                    offlineFingerprint: meta.offlineFingerprint,
+                    offlineRawTier: meta.offlineRawTier,
+                    offlinePromptCredits: meta.offlinePromptCredits,
+                    offlineFlowCredits: meta.offlineFlowCredits,
+                    offlineFlexCredits: meta.offlineFlexCredits
+                )
+                completeLiveSuccess(buckets: cliPayload.buckets, tier: nil, meta: cliMeta, completion: completion)
+            } else {
+                completeWithLocalFallback(meta: meta, epoch: epoch, allowCLIProbe: allowLocalProbe, liveError: err, retryAt: nil, observedIdentity: nil, completion: completion)
+            }
+        case .timedOut:
+            let effectiveErr = AGYAuthResolutionLogic.effectiveErrorAfterCLITimeout(priorError: err)
+            completeWithLocalFallback(meta: meta, epoch: epoch, allowCLIProbe: false, liveError: effectiveErr, retryAt: nil, observedIdentity: nil, completion: completion)
+        case .unavailable:
+            completeWithLocalFallback(meta: meta, epoch: epoch, allowCLIProbe: allowLocalProbe, liveError: err, retryAt: nil, observedIdentity: nil, completion: completion)
+        }
     }
 
-    private func storeCache(_ quota: OAuthUsage, liveError: CoreQuotaError?, retryAt: Date?, isLive: Bool) {
-        lock.withLock {
-            cached = (quota, Date(), liveError, retryAt)
-            if isLive { cooldown.recordLiveSuccess() } else { cooldown.recordOfflineFallback() }
+    private func completeWithLocalFallback(
+        meta: FetchMeta,
+        epoch: UInt64,
+        allowCLIProbe: Bool,
+        liveError: CoreQuotaError?,
+        retryAt: Date?,
+        observedIdentity: PlanAccountIdentity?,
+        completion: @escaping AGYFetchCompletion
+    ) {
+        guard isEpochCurrent(epoch, for: .antigravity) else { return }
+        // Filter expired cached desktop buckets against current fallback time (not request start time; R2 P0-1, R3 P1-1).
+        let fallbackNow = Date()
+        let buckets = PlanSummaryBuilder.filterActiveOfflineBuckets(meta.desktop.userStatus?.buckets ?? [], now: fallbackNow)
+        let hasLocal = !buckets.isEmpty || meta.offlineEmail != nil || meta.offlineRawTier != nil
+            || meta.offlinePromptCredits != nil || meta.offlineFlowCredits != nil || meta.offlineFlexCredits != nil
+            || (allowCLIProbe && AGYStateStore.probeAGYModelsAvailable())
+
+        // Never fall back to Desktop offline cache belonging to a different account when a live credential was already resolved.
+        let desktopMatchesLive = AGYAuthResolutionLogic.canFallbackToDesktopOffline(auth: meta.auth, desktopEmail: meta.offlineEmail)
+
+        if hasLocal && desktopMatchesLive {
+            let snap = Self.buildQuotaSnapshot(
+                buckets: buckets, email: meta.offlineEmail, accountFingerprint: meta.offlineFingerprint, rawTier: meta.offlineRawTier,
+                promptCredits: meta.offlinePromptCredits, flowCredits: meta.offlineFlowCredits, flexCredits: meta.offlineFlexCredits, isOfflineCached: true, now: fallbackNow
+            )
+            let result = liveError.map { QuotaFetchResult.fallbackWithNotice(snap, error: $0, retryAt: retryAt) } ?? .success(snap)
+            let outcome: QuotaServiceFlightOutcome = (liveError == .unauthorized)
+                ? .unauthorized
+                : .offlineFallback(rateLimitRetryAt: liveError == .rateLimited ? retryAt : nil)
+            completion(result, outcome, liveError == .unauthorized ? nil : (snap, liveError, retryAt))
+            return
+        }
+        switch liveError {
+        case .unauthorized:
+            completion(.unauthorized(identity: observedIdentity), .unauthorized, nil)
+        case .rateLimited:
+            completion(.rateLimited(identity: observedIdentity), .rateLimited(retryAt: retryAt ?? Date().addingTimeInterval(60)), nil)
+        case .decodeFailure:
+            completion(.decodeFailure(identity: observedIdentity), .otherFailure, nil)
+        case .networkFailure:
+            completion(.networkFailure(identity: observedIdentity), .otherFailure, nil)
+        case nil:
+            completion(.noToken, .noToken, nil)
         }
     }
 
     private enum LivePAOutcome {
-        case live(buckets: [AGYModelQuotaBucket], tier: String?), rateLimited(Date), unauthorized, networkFailure, decodeFailure
+        case live(buckets: [AGYModelQuotaBucket], tier: String?, rateLimitRetryAt: Date?)
+        case rateLimited(Date), unauthorized, networkFailure, decodeFailure
     }
 
-    private func fetchLiveCloudCodeQuota(bearerToken: String, completion: @escaping (LivePAOutcome) -> Void) {
+    private func fetchLiveCloudCodeQuota(bearerToken: String, meta: FetchMeta, epoch: UInt64, completion: @escaping (LivePAOutcome) -> Void) {
+        guard isEpochCurrent(epoch, for: .antigravity) else { return }
         postJSON(url: loadCodeAssistURL, bearerToken: bearerToken, body: ["metadata": ["ideType": "ANTIGRAVITY", "pluginType": "GEMINI"]]) { [weak self] lcaData, lcaHTTP in
-            guard let self = self else {
-                completion(.networkFailure)
-                return
-            }
+            guard let self = self, self.isEpochCurrent(epoch, for: .antigravity) else { return }
             let st = lcaHTTP?.statusCode ?? -1
             if st == 429 {
                 completion(.rateLimited(Self.retryDeadline(from: lcaHTTP, default: 60)))
@@ -876,15 +1119,25 @@ final class SubscriptionQuotaService {
                 sSt = s
             }
             group.notify(queue: self.probeQueue) {
+                guard self.isEpochCurrent(epoch, for: .antigravity) else { return }
                 let (models, summary, statuses, dl) = stateLock.withLock { (mData, sData, [mSt, sSt], deadline) }
                 var merged = AGYQuotaParser.mergeLiveQuotaBuckets(availableModelsData: models, quotaSummaryData: summary)
-                switch LiveQuotaHTTPOutcome.classifyLiveHTTP(hasMergedBuckets: !merged.isEmpty, statuses: statuses, rateLimitDeadline: dl) {
+                let detailed = LiveQuotaHTTPOutcome.classifyLiveHTTPDetailed(hasMergedBuckets: !merged.isEmpty, statuses: statuses, rateLimitDeadline: dl)
+                switch detailed.outcome {
                 case .live:
-                    if !AGYQuotaParser.hasGeminiWeeklyBucket(merged), !statuses.contains(429),
+                    if !AGYQuotaParser.hasGeminiWeeklyBucket(merged),
+                       !statuses.contains(429),
+                       CoreKit.nonEmpty(meta.auth.verifiedEmail) != nil,
                        case .data(let cli) = AGYStateStore.fetchCLIUsageJSON() {
-                        merged = AGYQuotaParser.mergeLiveQuotaBuckets(availableModelsData: models, quotaSummaryData: summary, aicodeQuotaData: nil, cliUsageData: cli)
+                        // Verify account ownership from the actual `/usage` output itself — never trust pre-call historical logs (R4 P0-2).
+                        merged = AGYAuthResolutionLogic.mergeVerifiedCLISupplement(
+                            availableModelsData: models,
+                            quotaSummaryData: summary,
+                            auth: meta.auth,
+                            cliUsageData: cli
+                        )
                     }
-                    completion(.live(buckets: merged, tier: lca.tier))
+                    completion(.live(buckets: merged, tier: lca.tier, rateLimitRetryAt: detailed.partialRateLimitDeadline))
                 case .rateLimited(let d): completion(.rateLimited(d))
                 case .unauthorized:       completion(.unauthorized)
                 case .decodeFailure:      completion(.decodeFailure)
@@ -912,37 +1165,45 @@ final class SubscriptionQuotaService {
     // MARK: - Snapshot Construction
 
     static func buildQuotaSnapshot(
-        buckets: [AGYModelQuotaBucket], email: String?, rawTier: String?,
+        buckets: [AGYModelQuotaBucket], email: String?, accountFingerprint: String? = nil, rawTier: String?,
         promptCredits: Int?, flowCredits: Int?, flexCredits: Int?, isOfflineCached: Bool, now: Date
     ) -> OAuthUsage {
-        var gemini: AGYModelQuotaBucket?, claude: AGYModelQuotaBucket?, extra: [AGYModelQuotaBucket] = []
-        for b in buckets {
-            let lower = (b.id + " " + b.title).lowercased(), weekly = lower.contains("weekly")
-            if gemini == nil && (b.id == "gemini" || (!weekly && (lower.contains("gemini") || b.modelClasses.contains(where: \.isGeminiFamily)))) {
-                gemini = b
-            } else if claude == nil && (b.id == "claude_partner" || (!weekly && (
-                lower.contains("claude") || lower.contains("partner") || lower.contains("anthropic") || lower.contains("gpt")
-                || b.modelClasses.contains { $0 == .claude || $0 == .other }
-            ))) {
-                claude = b
-            } else { extra.append(b) }
-        }
-        if gemini == nil, let i = extra.firstIndex(where: { !$0.id.lowercased().contains("weekly") }) { gemini = extra.remove(at: i) }
-        if claude == nil, let i = extra.firstIndex(where: { !$0.id.lowercased().contains("weekly") }) { claude = extra.remove(at: i) }
-
-        func used(_ rem: Double) -> Double { min(100.0, max(0.0, (1.0 - min(1.0, max(0.0, rem))) * 100.0)) }
+        let prettyTier = prettyPlanTier(rawTier)
+        let planSnap = PlanSummaryBuilder.buildAGYQuotaSnapshot(
+            buckets: buckets,
+            email: email,
+            accountFingerprint: accountFingerprint,
+            planTier: prettyTier,
+            promptCredits: promptCredits,
+            flowCredits: flowCredits,
+            flexCredits: flexCredits,
+            isOfflineCached: isOfflineCached,
+            now: now
+        )
         func iso(_ d: Date?) -> String? { (d.map { $0 > now } == true) ? OAuthUsage.formatISO(d) : nil }
-
-        let scoped = extra.map {
-            OAuthUsageLimit(kind: "weekly_scoped", group: "session", percent: used($0.remainingFraction), resets_at: iso($0.resetAt),
-                            scope: OAuthLimitScope(model: OAuthLimitModel(id: $0.id, display_name: $0.title)), is_active: true)
+        let legacyScopedInputs = planSnap.agyGeminiWeekly + planSnap.agyPartnerWeekly + planSnap.scopedLimits
+        let scoped = legacyScopedInputs.map { lim in
+            OAuthUsageLimit(
+                kind: lim.durationTag == "7D" ? "weekly_scoped" : nil,
+                group: lim.durationTag == "7D" ? "weekly" : nil,
+                percent: lim.utilization,
+                resets_at: iso(lim.resetsAt),
+                scope: OAuthLimitScope(model: OAuthLimitModel(id: lim.id, display_name: lim.displayName ?? lim.label)),
+                is_active: true
+            )
         }
         return OAuthUsage(
-            five_hour: OAuthUsageWindow(utilization: used(gemini?.remainingFraction ?? 1), resets_at: iso(gemini?.resetAt), label: gemini?.title ?? "Gemini Models"),
-            seven_day: OAuthUsageWindow(utilization: used(claude?.remainingFraction ?? 1), resets_at: iso(claude?.resetAt), label: claude?.title ?? "Claude & GPT · 5h"),
+            five_hour: planSnap.fiveHour.map {
+                OAuthUsageWindow(utilization: $0.utilization, resets_at: iso($0.resetsAt), label: $0.label ?? $0.displayName)
+            } ?? OAuthUsageWindow(utilization: 0, resets_at: nil, label: nil),
+            seven_day: planSnap.sevenDay.map {
+                OAuthUsageWindow(utilization: $0.utilization, resets_at: iso($0.resetsAt), label: $0.label ?? $0.displayName)
+            } ?? OAuthUsageWindow(utilization: 0, resets_at: nil, label: nil),
             limits: scoped.isEmpty ? nil : OAuthLimitList(items: scoped),
-            accountEmail: email, planTier: prettyPlanTier(rawTier),
-            promptCredits: promptCredits, flowCredits: flowCredits, flexCredits: flexCredits, isOfflineCached: isOfflineCached
+            accountEmail: email, planTier: prettyTier,
+            promptCredits: promptCredits, flowCredits: flowCredits, flexCredits: flexCredits,
+            isOfflineCached: isOfflineCached,
+            planSnapshot: planSnap
         )
     }
 

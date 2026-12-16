@@ -152,6 +152,166 @@ func sess(_ pid: Int, _ id: String, _ cwd: String, _ status: SessionStatus,
 }
 
 @MainActor
+func makeDemoLiveSnapshot() -> LiveSessionSnapshot {
+    let nowDate = Date()
+    let nowMs = nowDate.timeIntervalSince1970 * 1000
+    let agym = "/Users/lijiakun/Developer/AGYMonitor"
+    let mia  = "/Users/lijiakun/Developer/mia"
+    let hf   = "/Users/lijiakun/Developer/hyperframes"
+
+    let parentKey = SessionKey(source: .antigravity, rawId: "a1aa0001-0000-0000-0000-000000000001")
+    let childKey = SessionKey(source: .codex, rawId: "019cf5a1-cdx-run-0001")
+    let drainingKey = SessionKey(source: .codex, rawId: "019cf5a1-cdx-drain-0002")
+    let hfWaitKey = SessionKey(source: .antigravity, rawId: "b2bb0001-0000-0000-0000-000000000001")
+    let hfErrKey = SessionKey(source: .antigravity, rawId: "b2bb0002-0000-0000-0000-000000000002")
+    let miaClaudeKey = SessionKey(source: .claudeCode, rawId: "c3cc0001-0000-0000-0000-000000000001")
+
+    let rawSessions: [SessionInfo] = [
+        SessionInfo(
+            pid: 6101, sessionId: parentKey.rawId, cwd: agym, status: .busy,
+            waitingFor: nil, startedAt: nowMs - 7_200_000, updatedAt: nowMs - 12_000, statusUpdatedAt: nowMs - 12_000,
+            version: "1.6.0", kind: "cli", entrypoint: "cli", isInternal: false, parentSessionId: nil,
+            swarmWorkerCount: 2, source: .antigravity,
+            liveActivity: "Orchestrating Stage 2 Live & Replay verification"
+        ),
+        SessionInfo(
+            pid: 6108, sessionId: childKey.rawId, cwd: agym, status: .busy,
+            waitingFor: nil, startedAt: nowMs - 240_000, updatedAt: nowMs - 4_000, statusUpdatedAt: nowMs - 4_000,
+            version: "0.42.0", kind: "codex-exec", entrypoint: "codex", isInternal: false, parentSessionId: nil,
+            source: .codex, liveActivity: "Edit Views_InstrumentSession.swift"
+        ),
+        SessionInfo(
+            pid: 6109, sessionId: drainingKey.rawId, cwd: agym, status: .idle,
+            waitingFor: nil, startedAt: nowMs - 300_000, updatedAt: nowMs - 8_000, statusUpdatedAt: nowMs - 8_000,
+            version: "0.42.0", kind: "codex-exec", entrypoint: "codex", isInternal: false, parentSessionId: nil,
+            source: .codex, liveActivity: "Completed lint check"
+        ),
+        SessionInfo(
+            pid: 6201, sessionId: hfWaitKey.rawId, cwd: hf, status: .waiting,
+            waitingFor: "tool confirmation", startedAt: nowMs - 3_600_000, updatedAt: nowMs - 90_000, statusUpdatedAt: nowMs - 90_000,
+            version: "1.6.0", kind: "cli", entrypoint: "cli", isInternal: false, parentSessionId: nil,
+            waitingToolName: "run_command", source: .antigravity
+        ),
+        SessionInfo(
+            pid: 6202, sessionId: hfErrKey.rawId, cwd: hf, status: .idle,
+            waitingFor: nil, startedAt: nowMs - 4_200_000, updatedAt: nowMs - 600_000, statusUpdatedAt: nowMs - 600_000,
+            version: "1.6.0", kind: "desktop", entrypoint: "antigravity", isInternal: false, parentSessionId: nil,
+            hasError: true, faultReason: "429 RATE LIMIT", source: .antigravity
+        ),
+        SessionInfo(
+            pid: 6301, sessionId: miaClaudeKey.rawId, cwd: mia, status: .idle,
+            waitingFor: nil, startedAt: nowMs - 1_800_000, updatedAt: nowMs - 300_000, statusUpdatedAt: nowMs - 300_000,
+            version: "1.0.24", kind: "cli", entrypoint: "claude", isInternal: false, parentSessionId: nil,
+            source: .claudeCode
+        ),
+    ]
+
+    let manifests: [DelegationManifestRecord] = [
+        DelegationManifestRecord(
+            jobId: "ui-radar-fix",
+            parentConversationId: parentKey.rawId,
+            rootConversationId: parentKey.rawId,
+            parentSource: .antigravity,
+            childSource: .codex,
+            childThreadId: childKey.rawId,
+            childPid: 6108,
+            workDir: agym,
+            isWorktree: false,
+            title: "Radar beacon hover isolation",
+            model: "gpt-5.4",
+            effort: "high",
+            round: 1,
+            state: .running,
+            lastEventAt: nowDate.addingTimeInterval(-4),
+            startedAt: nowDate.addingTimeInterval(-240),
+            takeoverCommand: "agy2codex takeover ui-radar-fix",
+            harness: "agy2codex"
+        ),
+        DelegationManifestRecord(
+            jobId: "replay-verify",
+            parentConversationId: parentKey.rawId,
+            rootConversationId: parentKey.rawId,
+            parentSource: .antigravity,
+            childSource: .codex,
+            childThreadId: "019cf5a1-cdx-wait-0003",
+            workDir: agym,
+            isWorktree: true,
+            title: "Confirm synthetic replay badge wording",
+            model: "gpt-5.4",
+            effort: "medium",
+            round: 2,
+            state: .needParentInput,
+            lastEventAt: nowDate.addingTimeInterval(-18),
+            startedAt: nowDate.addingTimeInterval(-180),
+            harness: "agy2codex"
+        ),
+        // Draining completed record within 30s teardown window (folded & quiet by contract)
+        DelegationManifestRecord(
+            jobId: "lint-pass",
+            parentConversationId: parentKey.rawId,
+            rootConversationId: parentKey.rawId,
+            parentSource: .antigravity,
+            childSource: .codex,
+            childThreadId: drainingKey.rawId,
+            childPid: 6109,
+            workDir: agym,
+            title: "Run Swift parity checks",
+            round: 1,
+            state: .done,
+            lastEventAt: nowDate.addingTimeInterval(-8),
+            startedAt: nowDate.addingTimeInterval(-300),
+            endedAt: nowDate.addingTimeInterval(-8),
+            harness: "agy2codex"
+        ),
+    ]
+
+    let enabled: Set<AgentSource> = [.antigravity, .codex, .claudeCode]
+    let resolution = SessionLogic.reconcileDelegationsDetailed(
+        sessions: rawSessions,
+        manifests: manifests,
+        alivePids: [6101, 6108, 6109, 6201, 6202, 6301],
+        authorizedOrphanSources: [.codex, .claudeCode],
+        now: nowDate.timeIntervalSince1970
+    )
+    let ctxByKey: [SessionKey: SessionContextSnapshot] = [
+        parentKey: SessionContextSnapshot.make(
+            model: "gemini-4-carbon", usedTokens: 455_000, cacheHitRatio: 0.84,
+            runtimeContextLimit: 512_000, lastPlannerTurnAt: nowDate.addingTimeInterval(-55), now: nowDate, compactionCount: 1),
+        hfWaitKey: SessionContextSnapshot.make(
+            model: "claude-opus-5-5-high", usedTokens: 690_000, cacheHitRatio: 0.72,
+            runtimeContextLimit: 840_000, lastPlannerTurnAt: nowDate.addingTimeInterval(-225), now: nowDate),
+        hfErrKey: SessionContextSnapshot.make(
+            model: "gemini-4-hydrogen", usedTokens: 472_000, cacheHitRatio: 0.81,
+            runtimeContextLimit: 512_000, lastPlannerTurnAt: nowDate.addingTimeInterval(-420), now: nowDate),
+        miaClaudeKey: SessionContextSnapshot.make(
+            model: "claude-sonnet-4-6", usedTokens: 165_000, cacheHitRatio: 0.88,
+            runtimeContextLimit: 200_000, lastPlannerTurnAt: nowDate.addingTimeInterval(-40), now: nowDate),
+    ]
+    return LiveSessionSnapshot(
+        revision: 1,
+        scannedAt: nowDate.timeIntervalSince1970,
+        resolution: resolution,
+        labels: [agym: "AGYMonitor", mia: "mia", hf: "hyperframes"],
+        targetsByKey: [:],
+        titlesByKey: [
+            parentKey: "Swarm coordinator: Multi-Harness Stage 2",
+            hfWaitKey: "Launch film keyframe choreography",
+            hfErrKey: "Deterministic GSAP seek adapter",
+            miaClaudeKey: "Gemini 4 Carbon nutrition pipeline",
+        ],
+        instructionsByKey: [
+            parentKey: "Orchestrating Stage 2 Live & Replay verification",
+            hfWaitKey: "Confirm target aspect ratio and 60fps render preset before exporting",
+            hfErrKey: "Audit frame-0 initial transforms across sub-compositions",
+            miaClaudeKey: "Benchmark structured output latency across Carbon vs Flash",
+        ],
+        contextSnapshotsByKey: ctxByKey,
+        doneUnseenKeys: [miaClaudeKey],
+        enabledSources: enabled
+    )
+}
+
+@MainActor
 func populateSessions(_ s: UsageStore) {
     let agym = "/Users/lijiakun/Developer/AGYMonitor"
     let mia  = "/Users/lijiakun/Developer/mia"
@@ -391,6 +551,21 @@ func makeStore(
         time: td
     ))
     s.yearLoadPhase = .loaded(year)
+    func agyAttr(_ p: PeriodUsage) -> UsageSourceBreakdown {
+        UsageSourceBreakdown(
+            requestedSources: [.antigravity],
+            entries: [SourceUsageShare(source: .antigravity, costUSD: p.cost, totalTokens: p.totalTokens, isAvailable: true, isPartial: false)],
+            totalCostUSD: p.cost,
+            totalTokens: p.totalTokens,
+            workspaceKnownSourcesByName: Dictionary(uniqueKeysWithValues: p.workspaces.map { ($0.name, Set([AgentSource.antigravity])) }),
+            workspaceSharesAreApproximate: false,
+            localWorkspaceCostByName: Dictionary(uniqueKeysWithValues: p.workspaces.map { ($0.name, $0.cost) })
+        )
+    }
+    s.setPreviewMultiSource(
+        state: DataSourceSelectionState(enabledSources: [.antigravity], usageFilter: .all, selectedPlanSource: .antigravity),
+        currentAttributions: [.today: agyAttr(tPeriod), .week: agyAttr(wPeriod), .month: agyAttr(mPeriod)]
+    )
     s.workspaceGitOutcomes = [
         "AGYMonitor": WorkspaceGitOutcome(workspaceName: "AGYMonitor", status: .gitRepo, commitCount: 18, insertions: 2420, deletions: 680),
         "hyperframes": WorkspaceGitOutcome(workspaceName: "hyperframes", status: .gitRepo, commitCount: 0, insertions: 0, deletions: 0, hasUncommittedChanges: true),
@@ -514,7 +689,12 @@ struct DemoPopover: View {
                 case .time:
                     TimeTabView(store: store)
                 case .session:
-                    SessionTabView(sessionStore: store.sessionStore, visualMode: store.visualMode)
+                    SessionTabView(
+                        sessionStore: store.sessionStore,
+                        visualMode: store.visualMode,
+                        showSourceBadges: true,
+                        previewSnapshot: makeDemoLiveSnapshot()
+                    )
                 case .subscription:
                     SubscriptionView(store: store)
                 }
@@ -526,11 +706,19 @@ struct DemoPopover: View {
 
             // Bare Statusline Footer
             HStack(spacing: 6) {
+                let statusLabel: String? = {
+                    if store.selectedTab == .subscription {
+                        return store.activePlanUpdatedAt.map { String(format: loc("updated"), timeAgo($0, loc)).uppercased() }
+                    }
+                    return String(format: loc("updated"), loc("justNow")).uppercased()
+                }()
                 HStack(spacing: 6) {
-                    Text(String(format: loc("updated"), loc("justNow")).uppercased())
-                        .font(.system(size: 9, weight: .medium, design: .monospaced))
-                        .foregroundColor(theme.inkSecondary)
-                    Text("· ⌘R · ⌘T · ⌘I · ⌘E")
+                    if let statusLabel {
+                        Text(statusLabel)
+                            .font(.system(size: 9, weight: .medium, design: .monospaced))
+                            .foregroundColor(theme.inkSecondary)
+                    }
+                    Text(statusLabel != nil ? "· ⌘R · ⌘T · ⌘I · ⌘E" : "⌘R · ⌘T · ⌘I · ⌘E")
                         .font(.system(size: 8.5, weight: .medium, design: .monospaced))
                         .foregroundColor(theme.inkMuted)
                 }
@@ -588,18 +776,17 @@ struct DemoPopover: View {
                 .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
                 .foregroundColor(theme.inkSecondary)
         case .subscription:
-            let activePlanSrc: AgentSource = store.dataSources.hasMultipleSources ? store.dataSources.selectedPlanSource : .antigravity
-            let tier = store.activePlanQuotaPhase.snapshot?.planTier ?? (activePlanSrc == .antigravity ? "GOOGLE AI ULTRA" : nil)
-            if let badge = formatPlanTierBadge(tier) {
-                let badgeColor = theme.isMultiColorSpectrum ? theme.accent : theme.accentSecondary
-                HStack(spacing: 4) {
-                    if activePlanSrc == .antigravity {
+            if !store.dataSources.hasMultipleSources {
+                let tier = store.effectiveQuotaPhase(for: .antigravity).snapshot?.planTier ?? store.subscriptionQuota?.planTier ?? "GOOGLE AI ULTRA"
+                if let badge = formatPlanTierBadge(tier) {
+                    let badgeColor = theme.isMultiColorSpectrum ? theme.accent : theme.accentSecondary
+                    HStack(spacing: 4) {
                         DemoAGYLogoShape().fill(badgeColor).frame(width: 8, height: 8)
+                        Text(badge)
+                            .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+                            .foregroundColor(badgeColor)
+                            .lineLimit(1)
                     }
-                    Text(badge)
-                        .font(.system(size: 9.5, weight: .bold, design: .monospaced))
-                        .foregroundColor(badgeColor)
-                        .lineLimit(1)
                 }
             }
         }
@@ -654,6 +841,17 @@ struct DemoNotch: View {
             workspace: "hyperframes",
             surface: "CLI",
             needsConfirm: true
+        )
+        vm.activePresentation = NotchWingPresentation(
+            ownerSessionKey: SessionKey(source: .antigravity, rawId: "b2bb0001-0000-0000-0000-000000000001"),
+            triggerSource: .antigravity,
+            delegationKey: nil,
+            workspace: "hyperframes",
+            surface: "CLI",
+            reason: .parentConfirm,
+            needsConfirm: true,
+            toolTag: "run_command",
+            isDone: false
         )
         vm.waitingToolName = "run_command"
 
@@ -983,14 +1181,89 @@ struct RenderApp {
 
             let allThree: Set<AgentSource> = [.antigravity, .codex, .claudeCode]
             let nowTs = Date()
+            let codexObservedUsage = CodexQuotaParser.buildCodexQuotaUsage(
+                rateLimits: [
+                    "codex": CodexRateLimitEntry(
+                        limitId: "codex", planType: "plus",
+                        primary: .init(usedPercent: 34, windowMinutes: 300, resetsAtEpoch: nowTs.timeIntervalSince1970 + 3.1 * 3600),
+                        secondary: .init(usedPercent: 19, windowMinutes: 10080, resetsAtEpoch: nowTs.timeIntervalSince1970 + 112 * 3600),
+                        eventTimestamp: nowTs.timeIntervalSince1970 - 120
+                    ),
+                    "codex_premium": CodexRateLimitEntry(
+                        limitId: "codex_premium", limitName: "Premium", planType: "plus",
+                        primary: .init(usedPercent: 22, windowMinutes: 10080, resetsAtEpoch: nowTs.timeIntervalSince1970 + 96 * 3600),
+                        eventTimestamp: nowTs.timeIntervalSince1970 - 120
+                    ),
+                ],
+                authPlanTier: "ChatGPT Plus",
+                authEmail: "jiakun@openai.demo",
+                hasAuth: true,
+                now: nowTs
+            )!
             let codexQuota = OAuthUsage(
-                five_hour: OAuthUsageWindow(utilization: 34, resets_at: resetIn(3.1), label: "Codex · 5h"),
-                seven_day: OAuthUsageWindow(utilization: 19, resets_at: resetIn(112), label: "Codex · Weekly"),
-                extra_usage: nil,
-                seven_day_sonnet: nil,
-                limits: nil,
-                accountEmail: "jiakun@openai.demo",
-                planTier: "ChatGPT Plus"
+                codex: codexObservedUsage,
+                five_hour: OAuthUsageWindow(utilization: 0),
+                planTier: codexObservedUsage.planTier,
+                planSnapshot: PlanQuotaSnapshot(codex: codexObservedUsage, planTier: codexObservedUsage.planTier)
+            )
+            let codexScopedOnlyUsage = CodexQuotaParser.buildCodexQuotaUsage(
+                rateLimits: [
+                    "codex_premium": CodexRateLimitEntry(
+                        limitId: "codex_premium", limitName: "Premium", planType: "plus",
+                        primary: .init(usedPercent: 28, windowMinutes: 300, resetsAtEpoch: nowTs.timeIntervalSince1970 + 2.5 * 3600),
+                        eventTimestamp: nowTs.timeIntervalSince1970 - 180
+                    ),
+                ],
+                authPlanTier: "ChatGPT Plus",
+                authEmail: "jiakun@openai.demo",
+                hasAuth: true,
+                now: nowTs
+            )!
+            let codexScopedQuota = OAuthUsage(
+                codex: codexScopedOnlyUsage,
+                five_hour: OAuthUsageWindow(utilization: 0),
+                planTier: codexScopedOnlyUsage.planTier,
+                planSnapshot: PlanQuotaSnapshot(codex: codexScopedOnlyUsage, planTier: codexScopedOnlyUsage.planTier)
+            )
+            let codexExpiredUsage = CodexQuotaParser.buildCodexQuotaUsage(
+                rateLimits: [
+                    "codex": CodexRateLimitEntry(
+                        limitId: "codex", planType: "plus",
+                        primary: .init(usedPercent: 84, windowMinutes: 300, resetsAtEpoch: nowTs.timeIntervalSince1970 - 600),
+                        eventTimestamp: nowTs.timeIntervalSince1970 - 1800
+                    ),
+                ],
+                authPlanTier: "ChatGPT Plus",
+                authEmail: "jiakun@openai.demo",
+                hasAuth: true,
+                now: nowTs
+            )!
+            let codexExpiredQuota = OAuthUsage(
+                codex: codexExpiredUsage,
+                five_hour: OAuthUsageWindow(utilization: 0),
+                planTier: codexExpiredUsage.planTier,
+                planSnapshot: PlanQuotaSnapshot(codex: codexExpiredUsage, planTier: codexExpiredUsage.planTier)
+            )
+            let codexAuthOnlyUsage = CodexQuotaParser.buildCodexQuotaUsage(
+                rateLimits: [:],
+                authPlanTier: "ChatGPT Pro",
+                authEmail: "jiakun@openai.demo",
+                hasAuth: true,
+                now: nowTs
+            )!
+            let codexAuthOnlyQuota = OAuthUsage(
+                codex: codexAuthOnlyUsage,
+                five_hour: OAuthUsageWindow(utilization: 0),
+                planTier: codexAuthOnlyUsage.planTier,
+                planSnapshot: PlanQuotaSnapshot(codex: codexAuthOnlyUsage, planTier: codexAuthOnlyUsage.planTier)
+            )
+            let claudePlanSnap = PlanQuotaSnapshot(
+                fiveHour: PlanQuotaWindowInput(label: "Claude · 5h", utilization: 58, resetsAt: nowTs.addingTimeInterval(1.7 * 3600), durationSeconds: QuotaPaceLogic.fiveHourWindowSeconds, durationTag: "5H"),
+                sevenDay: PlanQuotaWindowInput(label: "Claude · 7d", utilization: 41, resetsAt: nowTs.addingTimeInterval(96 * 3600), durationSeconds: QuotaPaceLogic.sevenDayWindowSeconds, durationTag: "7D"),
+                sevenDaySonnet: PlanQuotaWindowInput(label: "Sonnet · 7d", utilization: 29, resetsAt: nowTs.addingTimeInterval(96 * 3600), durationSeconds: QuotaPaceLogic.sevenDayWindowSeconds, durationTag: "7D"),
+                planTier: "Claude Max",
+                accountEmail: "jiakun@anthropic.demo",
+                hasExtraUsageEnabled: true
             )
             let claudeQuota = OAuthUsage(
                 five_hour: OAuthUsageWindow(utilization: 58, resets_at: resetIn(1.7), label: "Claude · 5h"),
@@ -999,7 +1272,8 @@ struct RenderApp {
                 seven_day_sonnet: OAuthUsageWindow(utilization: 29, resets_at: resetIn(96), label: "Sonnet · Weekly"),
                 limits: nil,
                 accountEmail: "jiakun@anthropic.demo",
-                planTier: "Claude Max"
+                planTier: "Claude Max",
+                planSnapshot: claudePlanSnap
             )
             let multiQuotas: [AgentSource: QuotaPhase<OAuthUsage>] = [
                 .codex: .ready(snapshot: codexQuota, source: .live, updatedAt: nowTs, notice: .none),
@@ -1102,6 +1376,20 @@ struct RenderApp {
                 quotas: [.codex: .ready(snapshot: codexQuota, source: .live, updatedAt: nowTs, notice: .none), .claudeCode: .noAccount]
             )
             check("v31-multi-plan-claude-notoken", DemoPopover(store: planNoTok, loc: Localizer(language: .zhHans), dark: true), budget: mbMax)
+
+            // 5b. Typed Codex state matrix: scoped-only, stale/expired, and OAuth-only unobserved
+            for (tag, snap) in [("scoped", codexScopedQuota), ("expired", codexExpiredQuota), ("auth-only", codexAuthOnlyQuota)] {
+                let cs = makeStore(tab: .subscription, geminiUsed: 42, claudeUsed: 64)
+                cs.setPreviewMultiSource(
+                    state: DataSourceSelectionState(enabledSources: allThree, usageFilter: .all, selectedPlanSource: .codex),
+                    hasLocalData: localMap,
+                    quotas: [
+                        .codex: .ready(snapshot: snap, source: .live, updatedAt: nowTs, notice: .none),
+                        .claudeCode: .ready(snapshot: claudeQuota, source: .live, updatedAt: nowTs, notice: .none),
+                    ]
+                )
+                check("v31-multi-plan-codex-\(tag)", DemoPopover(store: cs, loc: loc, dark: true), budget: mbMax)
+            }
 
             // 6. Multi-source Notch (Plan + Cost)
             let notchMultiPlan = makeStore(tab: .subscription, notch: true, geminiUsed: 42, claudeUsed: 64)

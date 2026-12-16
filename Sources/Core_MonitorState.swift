@@ -212,13 +212,15 @@ public struct MenuBarAnchorState: Equatable, Sendable {
     public private(set) var latestText, displayedText: String
     public private(set) var measuredWidth, appliedWidth: Double
     public private(set) var isPopoverShown, isMenuBarVisible: Bool
+    public private(set) var hasPublishedValue: Bool
 
     public init(initialText: String = "…", initialWidth: Double = 40.0, isMenuBarVisible: Bool = true) {
         let w = max(20.0, initialWidth)
-        (latestText, displayedText, measuredWidth, appliedWidth, isPopoverShown, self.isMenuBarVisible) = (initialText, initialText, w, w, false, isMenuBarVisible)
+        (latestText, displayedText, measuredWidth, appliedWidth, isPopoverShown, self.isMenuBarVisible, hasPublishedValue) = (initialText, initialText, w, w, false, isMenuBarVisible, false)
     }
     public mutating func updateValue(_ text: String) {
         latestText = text
+        hasPublishedValue = true
         if !isPopoverShown { displayedText = text }
     }
     public mutating func updateMeasuredWidth(_ width: Double) {
@@ -235,20 +237,43 @@ public struct MenuBarAnchorState: Equatable, Sendable {
         isMenuBarVisible = visible
         if visible && !isPopoverShown { (displayedText, appliedWidth) = (latestText, measuredWidth) }
     }
-    public static func shouldPublishMenuBarValue(tabRawValue: Int, hasCurrentMonthData: Bool, hasSubscriptionQuota: Bool) -> Bool {
+    public static func shouldPublishMenuBarValue(
+        tabRawValue: Int,
+        hasCurrentMonthData: Bool,
+        hasSubscriptionQuota: Bool,
+        isExternalPlanSource: Bool = false,
+        hasPreviouslyPublished: Bool = false
+    ) -> Bool {
+        if hasPreviouslyPublished { return true }
         switch tabRawValue {
-        case 4: true
-        case 2: hasSubscriptionQuota || hasCurrentMonthData
-        default: hasCurrentMonthData
+        case 4: return true
+        case 2: return isExternalPlanSource || hasSubscriptionQuota || hasCurrentMonthData
+        default: return hasCurrentMonthData
         }
     }
-    public static func shouldPublishMenuBarValue(metric: MenuBarMetricPreference, tabRawValue: Int, hasTodayData: Bool, hasCurrentMonthData: Bool, hasSubscriptionQuota: Bool) -> Bool {
+    public static func shouldPublishMenuBarValue(
+        metric: MenuBarMetricPreference,
+        tabRawValue: Int,
+        hasTodayData: Bool,
+        hasCurrentMonthData: Bool,
+        hasSubscriptionQuota: Bool,
+        isExternalPlanSource: Bool = false,
+        hasPreviouslyPublished: Bool = false
+    ) -> Bool {
+        if hasPreviouslyPublished { return true }
         switch metric {
-        case .followTab: shouldPublishMenuBarValue(tabRawValue: tabRawValue, hasCurrentMonthData: hasCurrentMonthData, hasSubscriptionQuota: hasSubscriptionQuota)
-        case .todayCost: hasTodayData || hasCurrentMonthData
-        case .quota5h: hasSubscriptionQuota
-        case .liveSessions: true
-        case .costAndQuota: hasTodayData || hasCurrentMonthData || hasSubscriptionQuota
+        case .followTab:
+            return shouldPublishMenuBarValue(
+                tabRawValue: tabRawValue,
+                hasCurrentMonthData: hasCurrentMonthData,
+                hasSubscriptionQuota: hasSubscriptionQuota,
+                isExternalPlanSource: isExternalPlanSource,
+                hasPreviouslyPublished: false
+            )
+        case .todayCost: return hasTodayData || hasCurrentMonthData
+        case .quota5h: return hasSubscriptionQuota
+        case .liveSessions: return true
+        case .costAndQuota: return hasTodayData || hasCurrentMonthData || hasSubscriptionQuota
         }
     }
 }
@@ -367,15 +392,19 @@ public struct MenuBarPanelState: Equatable, Sendable {
     public var measuredHeight: Double
     public var activeMenuTrackingDepth: Int
     public var suppressedStatusItemClickUntil: Date?
+    /// One-shot suppression for `.appDeactivated` caused by a deliberate Live secondary focus action (`Parent ↗` / `Focus`) (P0-05).
+    public var suppressNextAppDeactivationDismiss: Bool
     public var isVisibleOrOpening: Bool { phase.isVisibleOrOpening }
     public var isMenuTrackingActive: Bool { activeMenuTrackingDepth > 0 }
 
     public init(
         phase: MenuBarPanelPhase = .closed, animationTokenCounter: UInt64 = 0, anchorMode: PopoverAnchorSessionMode = .none,
-        measuredHeight: Double = MenuBarPanelState.defaultHeight, activeMenuTrackingDepth: Int = 0, suppressedStatusItemClickUntil: Date? = nil
+        measuredHeight: Double = MenuBarPanelState.defaultHeight, activeMenuTrackingDepth: Int = 0, suppressedStatusItemClickUntil: Date? = nil,
+        suppressNextAppDeactivationDismiss: Bool = false
     ) {
         (self.phase, self.animationTokenCounter, self.anchorMode, self.activeMenuTrackingDepth, self.suppressedStatusItemClickUntil) =
             (phase, animationTokenCounter, anchorMode, max(0, activeMenuTrackingDepth), suppressedStatusItemClickUntil)
+        self.suppressNextAppDeactivationDismiss = suppressNextAppDeactivationDismiss
         self.measuredHeight = (measuredHeight.isFinite && measuredHeight > 1) ? max(Self.minHeight, ceil(measuredHeight)) : Self.defaultHeight
     }
     public mutating func consumeSuppressedStatusItemClick(at now: Date) -> Bool {
@@ -387,7 +416,8 @@ public struct MenuBarPanelState: Equatable, Sendable {
 public enum MenuBarPanelEvent: Equatable, Sendable {
     case openRequested(anchorMode: PopoverAnchorSessionMode, height: Double, animated: Bool), openAnimationFinished(token: UInt64)
     case closeRequested(animated: Bool, suppressStatusItemClickUntil: Date?), closeAnimationFinished(token: UInt64), heightMeasured(Double)
-    case menuTrackingBegan, menuTrackingEnded, appDeactivated, outsideClick, escapePressed, terminate
+    case menuTrackingBegan, menuTrackingEnded, beginTransientSecondaryFocus, endTransientSecondaryFocus
+    case appDeactivated, outsideClick, escapePressed, terminate
 }
 public enum MenuBarPanelEffect: Equatable, Sendable {
     case presentPanel(animated: Bool, token: UInt64), dismissPanel(animated: Bool, token: UInt64)
@@ -402,7 +432,7 @@ public enum MenuBarPanelMachine {
             guard anchorMode != .none else { return [] }
             let wasVis = state.phase.isVisibleOrOpening
             if height.isFinite && height > 1 { state.measuredHeight = max(MenuBarPanelState.minHeight, ceil(height)) }
-            (state.anchorMode, state.suppressedStatusItemClickUntil) = (anchorMode, nil)
+            (state.anchorMode, state.suppressedStatusItemClickUntil, state.suppressNextAppDeactivationDismiss) = (anchorMode, nil, false)
             state.animationTokenCounter &+= 1
             let tok = state.animationTokenCounter
             state.phase = animated ? .opening(token: tok) : .open
@@ -429,11 +459,27 @@ public enum MenuBarPanelMachine {
         case .menuTrackingEnded:
             state.activeMenuTrackingDepth = max(0, state.activeMenuTrackingDepth - 1)
             return []
-        case .appDeactivated, .outsideClick, .escapePressed:
+        case .beginTransientSecondaryFocus:
+            if state.phase.isVisibleOrOpening {
+                state.suppressNextAppDeactivationDismiss = true
+            }
+            return []
+        case .endTransientSecondaryFocus:
+            state.suppressNextAppDeactivationDismiss = false
+            return []
+        case .appDeactivated:
+            guard state.phase.isVisibleOrOpening, state.activeMenuTrackingDepth == 0 else { return [] }
+            if state.suppressNextAppDeactivationDismiss {
+                state.suppressNextAppDeactivationDismiss = false
+                return []
+            }
+            return performClose(&state, animated: true, suppressUntil: nil)
+        case .outsideClick, .escapePressed:
+            state.suppressNextAppDeactivationDismiss = false
             guard state.phase.isVisibleOrOpening, state.activeMenuTrackingDepth == 0 else { return [] }
             return performClose(&state, animated: true, suppressUntil: nil)
         case .terminate:
-            (state.activeMenuTrackingDepth, state.suppressedStatusItemClickUntil, state.anchorMode) = (0, nil, .none)
+            (state.activeMenuTrackingDepth, state.suppressedStatusItemClickUntil, state.anchorMode, state.suppressNextAppDeactivationDismiss) = (0, nil, .none, false)
             guard state.phase != .closed else { return [] }
             let wasVis = state.phase.isVisibleOrOpening
             state.animationTokenCounter &+= 1
@@ -442,6 +488,7 @@ public enum MenuBarPanelMachine {
         }
     }
     private static func performClose(_ state: inout MenuBarPanelState, animated: Bool, suppressUntil: Date?) -> [MenuBarPanelEffect] {
+        state.suppressNextAppDeactivationDismiss = false
         switch state.phase {
         case .closed: return []
         case .closing:

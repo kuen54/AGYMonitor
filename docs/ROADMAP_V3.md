@@ -1,6 +1,11 @@
-# AGYMonitor 下一阶段演进方案（v2.3 → v3.1）
+# AGYMonitor 下一阶段演进方案（v2.3 → v3.4 已全部落地）
 
-> 基于 `v2.2.0`（commit `61d3399`）基线与 2026-12-03 本机真实落盘语料制定，定位为从「Antigravity 单生态计价挂件」向「纯原生、零侵入、可按需扩展的本地智能体观测仪器」演进的产品需求与开发节奏文档
+> 基于 `v2.2.0`（commit `61d3399`）基线制定；**截至 `v3.4.0`，本文档规划的三大阶段及后续多设备云同步、120Hz GPU 引擎、多 Harness UX 重构均已完整交付上线**：
+> - ✅ **`v2.3.0`**（第一阶段）：Cost 日期/项目点穿 Top 5 会话、可读黑匣子步骤摘要、只读本地 Git 产出对照
+> - ✅ **`v3.0.0`**（第二阶段）：Zero-Python 纯原生 Swift + `mmap` + `libsqlite3` 扫描引擎，彻底退役常驻 Python 子进程
+> - ✅ **`v3.1.0` / `v3.1.1`**（第三阶段）：可选多源账本（Codex & Claude Code）、分源归档隔离与配额解析
+> - ✅ **`v3.2.0` / `v3.2.1` / `v3.3.0`**（扩展演进）：可选多设备云同步（iCloud Drive / 自定义文件夹）、120Hz ProMotion 纯 GPU `CoreAnimation` 悬停引擎与模块化 `GPUChartEngine`
+> - ✅ **`v3.4.0`**（多 Harness 体验定型）：纯矢量品牌图标（含 OpenAI 六瓣交织 Blossom）、7 套主题全色板统一、全局去系统蓝框与 `≈`、Cost/Tokens 单层源切换、Time 单行 `28pt` 工具栏、Plan 平铺直览与居中 Codex `7D` 表盘、Live Tab 适配 `agy2codex` `app-server` v2（只读 `stream.jsonl` 尾流 + 一键 `codex://threads/<id>`）、磁吸曲线 Hover、UTC 归档 v7 与扫描缓存 v4（详见 `docs/MULTI_HARNESS_UX_SPEC.md` 与 `docs/DELEGATION_MANIFEST_SPEC.md`）
 
 ---
 

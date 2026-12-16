@@ -175,6 +175,70 @@ struct InstrumentTests {
         #expect(InstrumentMath.nearestDay(normalizedX: -.infinity, daysInMonth: 30) == 1)
     }
 
+    @Test("Magnetic hover locks to the exact node throughout the inclusive deadzone", arguments: [28, 29, 30, 31])
+    func magneticDayLock(days: Int) {
+        let step = 1.0 / Double(days - 1)
+        for day in 1...days {
+            let center = InstrumentMath.normalizedDayX(day: day, daysInMonth: days)
+            for offset in [-0.34, -0.33, 0, 0.33, 0.34] {
+                let snap = InstrumentMath.magneticSnapDayPosition(normalizedX: center + offset * step, daysInMonth: days)
+                #expect(snap.snappedDay == day)
+                #expect(snap.snappedNormalizedX == center)
+                #expect(snap.isLockedToNode)
+                #expect(snap.blendToNeighbor == 0)
+            }
+        }
+    }
+
+    @Test("Magnetic pull is symmetric, monotone, bounded and halfway eased at 0.42 steps")
+    func magneticDayPull() {
+        let step = 1.0 / 30.0
+        let center = InstrumentMath.normalizedDayX(day: 16, daysInMonth: 31)
+        for sign in [-1.0, 1.0] {
+            var previous = 0.0
+            for offset in [0.35, 0.38, 0.42, 0.46, 0.499999] {
+                let snap = InstrumentMath.magneticSnapDayPosition(normalizedX: center + sign * offset * step, daysInMonth: 31)
+                let pull = sign * (snap.snappedNormalizedX - center) / step
+                #expect(snap.snappedDay == 16)
+                #expect(!snap.isLockedToNode)
+                #expect(pull > previous && pull <= 0.22)
+                #expect(abs(pull - 0.22 * snap.blendToNeighbor) < 1e-12)
+                if offset == 0.42 {
+                    #expect(abs(snap.blendToNeighbor - 0.5) < 1e-12)
+                    #expect(abs(pull - 0.11) < 1e-12)
+                }
+                previous = pull
+            }
+        }
+    }
+
+    @Test("Magnetic crossover follows nearestDay at the midpoint and relocks at the next deadzone")
+    func magneticDayCrossover() {
+        let before = InstrumentMath.magneticSnapDayPosition(normalizedX: 0.5.nextDown, daysInMonth: 2)
+        let midpoint = InstrumentMath.magneticSnapDayPosition(normalizedX: 0.5, daysInMonth: 2)
+        let after = InstrumentMath.magneticSnapDayPosition(normalizedX: 0.67, daysInMonth: 2)
+        #expect(before.snappedDay == 1 && before.snappedNormalizedX < 0.5)
+        #expect(midpoint.snappedDay == 2 && midpoint.snappedNormalizedX == 0.78)
+        #expect(!midpoint.isLockedToNode && midpoint.blendToNeighbor == 1)
+        #expect(after.snappedDay == 2 && after.snappedNormalizedX == 1)
+        #expect(after.isLockedToNode && after.blendToNeighbor == 0)
+    }
+
+    @Test("Magnetic hover safely clamps invalid days, nonfinite coordinates and plot edges")
+    func magneticDayEdges() {
+        let first = InstrumentMath.magneticSnapDayPosition(normalizedX: 0, daysInMonth: 31)
+        let last = InstrumentMath.magneticSnapDayPosition(normalizedX: 1, daysInMonth: 31)
+        #expect(first.snappedDay == 1 && first.snappedNormalizedX == 0 && first.isLockedToNode)
+        #expect(last.snappedDay == 31 && last.snappedNormalizedX == 1 && last.isLockedToNode)
+        for days in [-1, 0, 1] {
+            #expect(InstrumentMath.magneticSnapDayPosition(normalizedX: 0.9, daysInMonth: days) == first)
+        }
+        for x in [Double.nan, .infinity, -.infinity, -0.1] {
+            #expect(InstrumentMath.magneticSnapDayPosition(normalizedX: x, daysInMonth: 31) == first)
+        }
+        #expect(InstrumentMath.magneticSnapDayPosition(normalizedX: 1.5, daysInMonth: 31) == last)
+    }
+
     @Test("Borehole slices normalize contiguous [0, 1] vertical bounds and enforce minimum slice height")
     func boreholeSlices() {
         #expect(InstrumentMath.buildBoreholeSlices(items: []).isEmpty)
@@ -928,5 +992,462 @@ struct InstrumentTests {
         #expect(InstrumentMath.hitTestRadarNode(x: 120, y: 75, width: 0, height: 150, nodes: [n1], maxRadius: 20) == nil)
         #expect(InstrumentMath.hitTestRadarNode(x: 120, y: 75, width: 400, height: 150, nodes: [n1], maxRadius: 0) == nil)
         #expect(InstrumentMath.hitTestRadarNode(x: .nan, y: 75, width: 400, height: 150, nodes: [n1], maxRadius: 20) == nil)
+    }
+
+    // MARK: - P0-6 & P1-5: Bidirectional External↔AGY Focus & Synthetic "Other" Tail Rollup
+
+    @Test("P0-6: Bidirectional external<->AGY exact-bucket focus isolates missing days, zero-cost-with-tokens days, mixed days, and all-zero Cost curves")
+    func exactBucketFocusBidirectional() {
+        func m(_ id: String, name: String, cost: Double, inp: Int = 1_000, out: Int = 500, cr: Int = 0) -> ModelUsage {
+            ModelUsage(id: id, name: name, cost: cost, messages: 1, inputTokens: inp, outputTokens: out, cacheRead: cr)
+        }
+        func day(_ d: Int, _ models: [ModelUsage]) -> DailyUsage {
+            DailyUsage(
+                dateString: String(format: "2026-12-%02d", d),
+                day: d,
+                cost: models.reduce(0) { $0 + $1.cost },
+                totalTokens: models.reduce(0) { $0 + $1.totalTokens },
+                models: models
+            )
+        }
+
+        // Day 1: Legacy un-normalized AGY raw ID ("gemini-2.5-pro") -> should match AGY carbon ONLY, never gpt_astra.
+        // Day 2: AGY-only day (carbon $12, claude $7, other $4) -> missing-bucket day for gpt_astra / claude_opus / external_other.
+        // Day 3: Mixed day (carbon $12 + gpt_astra $4.50, claude $5 + claude_opus $3, other $2 + external_other $1.50).
+        // Day 4: External-only day (gpt_astra $9, claude_opus $6, external_other $2.50) -> missing-bucket day for AGY carbon / claude / other.
+        // Day 5: Zero-cost-with-tokens day for gpt_astra (cost=$0, inp=10k, cr=40k -> 80% hit) + AGY carbon ($15, 60k tok).
+        let dayLookup: [Int: DailyUsage] = [
+            1: day(1, [m("gemini-2.5-pro", name: "Gemini Pro Legacy", cost: 8.0, inp: 5_000, out: 1_000)]),
+            2: day(2, [
+                m("carbon", name: "Carbon", cost: 12.0, inp: 20_000, out: 5_000, cr: 80_000),
+                m("claude", name: "Claude", cost: 7.0, inp: 10_000, out: 2_000),
+                m("other", name: "Other", cost: 4.0, inp: 4_000, out: 1_000),
+            ]),
+            3: day(3, [
+                m("carbon", name: "Carbon", cost: 12.0, inp: 20_000, out: 4_000),
+                m("gpt_astra", name: "GPT Astra", cost: 4.5, inp: 8_000, out: 2_000, cr: 32_000),
+                m("claude", name: "Claude", cost: 5.0, inp: 6_000, out: 2_000),
+                m("claude_opus", name: "Claude Opus", cost: 3.0, inp: 4_000, out: 1_000),
+                m("other", name: "Other", cost: 2.0, inp: 2_000, out: 500),
+                m("external_other", name: "Other", cost: 1.5, inp: 1_500, out: 500),
+            ]),
+            4: day(4, [
+                m("gpt_astra", name: "GPT Astra", cost: 9.0, inp: 12_000, out: 3_000),
+                m("claude_opus", name: "Claude Opus", cost: 6.0, inp: 9_000, out: 2_000),
+                m("external_other", name: "Other", cost: 2.5, inp: 3_000, out: 1_000),
+            ]),
+            5: day(5, [
+                m("gpt_astra", name: "GPT Astra", cost: 0.0, inp: 10_000, out: 0, cr: 40_000),
+                m("carbon", name: "Carbon", cost: 15.0, inp: 40_000, out: 20_000),
+            ]),
+        ]
+        let baseCostVals = (1...5).map { dayLookup[$0]?.cost ?? 0 }
+        let baseCostMax = baseCostVals.max() ?? 0 // Day 3 = $28.0
+
+        // 1. Focus external `gpt_astra` (fallback .carbon) across Cost & Tokens
+        let astraTarget = ModelFocusTarget.single("gpt_astra")
+        let astraCost = ModelFocusMatcher.focusedDailySeries(target: astraTarget, daysInMonth: 5, dayLookup: dayLookup, isCost: true)
+        #expect(astraCost.values == [0.0, 0.0, 4.5, 9.0, 0.0]) // D1 legacy=0, D2 Carbon-only=0, D3 mixed=4.5, D4 ext-only=9.0, D5 $0-with-tokens=0
+        #expect(astraCost.dayTopCode == ["AST", "AST", "AST", "AST", "AST"]) // Never leaks CRB!
+        #expect(astraCost.dayCacheHit == [nil, nil, nil, nil, nil])
+
+        let astraCostRidge = InstrumentMath.buildTopographicRidges(dailyValues: astraCost.values, layerCount: 4, samplesPerDay: 6)
+        let d2Anchor = ModelFocusMatcher.focusedDayAnchor(day: 2, daysInMonth: 5, baseMaxValue: baseCostMax, focusedRidge: astraCostRidge)
+        let d3Anchor = ModelFocusMatcher.focusedDayAnchor(day: 3, daysInMonth: 5, baseMaxValue: baseCostMax, focusedRidge: astraCostRidge)
+        let d5Anchor = ModelFocusMatcher.focusedDayAnchor(day: 5, daysInMonth: 5, baseMaxValue: baseCostMax, focusedRidge: astraCostRidge)
+        #expect(d2Anchor.y == 0.0) // Missing day pins strictly at y = 0, never dimmed Carbon peak!
+        #expect(abs(d3Anchor.y - (4.5 / baseCostMax)) < 1e-9)
+        #expect(d5Anchor.y == 0.0) // Zero-cost-with-tokens day pins strictly at y = 0 in Cost mode!
+
+        let astraTok = ModelFocusMatcher.focusedDailySeries(target: astraTarget, daysInMonth: 5, dayLookup: dayLookup, isCost: false)
+        #expect(astraTok.values == [0, 0, 42_000, 15_000, 50_000])
+        #expect(astraTok.dayCacheHit[1] == nil) // D2 missing
+        #expect(astraTok.dayCacheHit[2] == 80)  // D3: 32k / (8k + 32k) = 80%
+        #expect(astraTok.dayCacheHit[4] == 80)  // D5: 40k / (10k + 40k) = 80% (zero-cost day still has real tokens & hit%)
+
+        // 2. Reverse direction: focus AGY `carbon` -> NEVER sums `gpt_astra` on D4, DOES match D1 legacy AGY raw ID
+        let carbonCost = ModelFocusMatcher.focusedDailySeries(target: .single("carbon"), daysInMonth: 5, dayLookup: dayLookup, isCost: true)
+        #expect(carbonCost.values == [8.0, 12.0, 12.0, 0.0, 15.0])
+        #expect(carbonCost.dayTopCode == ["CRB", "CRB", "CRB", "CRB", "CRB"])
+
+        // 3. Pair 2: `claude_opus` <-> AGY `claude`
+        let opusCost = ModelFocusMatcher.focusedDailySeries(target: .single("claude_opus"), daysInMonth: 5, dayLookup: dayLookup, isCost: true)
+        #expect(opusCost.values == [0.0, 0.0, 3.0, 6.0, 0.0])
+        #expect(opusCost.dayTopCode == ["OPS", "OPS", "OPS", "OPS", "OPS"])
+
+        let agyClaudeCost = ModelFocusMatcher.focusedDailySeries(target: .single("claude"), daysInMonth: 5, dayLookup: dayLookup, isCost: true)
+        #expect(agyClaudeCost.values == [0.0, 7.0, 5.0, 0.0, 0.0])
+        #expect(agyClaudeCost.dayTopCode == ["CLD", "CLD", "CLD", "CLD", "CLD"])
+
+        // 4. Pair 3: `external_other` <-> AGY `other`
+        let extOtherCost = ModelFocusMatcher.focusedDailySeries(target: .single("external_other"), daysInMonth: 5, dayLookup: dayLookup, isCost: true)
+        #expect(extOtherCost.values == [0.0, 0.0, 1.5, 2.5, 0.0])
+        #expect(extOtherCost.dayTopCode == ["OTH", "OTH", "OTH", "OTH", "OTH"])
+
+        let agyOtherCost = ModelFocusMatcher.focusedDailySeries(target: .single("other"), daysInMonth: 5, dayLookup: dayLookup, isCost: true)
+        #expect(agyOtherCost.values == [0.0, 4.0, 2.0, 0.0, 0.0])
+        #expect(agyOtherCost.dayTopCode == ["OTH", "OTH", "OTH", "OTH", "OTH"])
+
+        // 5. All-zero focused Cost curve (e.g. `gpt_astra` only had zero-cost-with-tokens usage in the month)
+        let zeroCostMonth: [Int: DailyUsage] = [
+            2: day(2, [m("carbon", name: "Carbon", cost: 12.0, inp: 20_000, out: 5_000)]),
+            5: day(5, [m("gpt_astra", name: "GPT Astra", cost: 0.0, inp: 10_000, out: 0, cr: 40_000)]),
+        ]
+        let allZeroAstraCost = ModelFocusMatcher.focusedDailySeries(target: astraTarget, daysInMonth: 5, dayLookup: zeroCostMonth, isCost: true)
+        #expect(allZeroAstraCost.values == [0.0, 0.0, 0.0, 0.0, 0.0])
+        let allZeroRidge = InstrumentMath.buildTopographicRidges(dailyValues: allZeroAstraCost.values, layerCount: 4, samplesPerDay: 6)
+        #expect(allZeroRidge.maxValue == 0.0)
+        for d in 1...5 {
+            let anchor = ModelFocusMatcher.focusedDayAnchor(day: d, daysInMonth: 5, baseMaxValue: 12.0, focusedRidge: allZeroRidge)
+            #expect(anchor.y == 0.0)
+        }
+    }
+
+    @Test("P1-5: capDisplayModels gives synthetic Other tail an isolated ID and exact member set across all 3 real-Other placements")
+    func syntheticOtherTailRollup() throws {
+        func m(_ id: String, cost: Double, tok: Int = 1_000) -> ModelUsage {
+            ModelUsage(id: id, name: id, cost: cost, messages: 1, inputTokens: tok, outputTokens: 0)
+        }
+        func day(_ d: Int, _ models: [ModelUsage]) -> DailyUsage {
+            DailyUsage(
+                dateString: String(format: "2026-12-%02d", d),
+                day: d,
+                cost: models.reduce(0) { $0 + $1.cost },
+                totalTokens: models.reduce(0) { $0 + $1.totalTokens },
+                models: models
+            )
+        }
+
+        let dailyLookup: [Int: DailyUsage] = [
+            1: day(1, [m("other", cost: 50.0), m("carbon", cost: 20.0)]),
+            2: day(2, [m("gpt_luna", cost: 3.0), m("claude_haiku", cost: 2.0), m("carbon", cost: 15.0)]),
+            3: day(3, [m("other", cost: 4.0), m("gpt_luna", cost: 1.5), m("claude_haiku", cost: 0.5)]),
+        ]
+
+        // Case A: Real AGY `other` is in top 5 (rank #3); tail has `gpt_luna` + `claude_haiku`.
+        let caseAModels = [
+            m("carbon", cost: 40), m("argon", cost: 30), m("other", cost: 25),
+            m("claude", cost: 20), m("gpt_astra", cost: 10),
+            m("gpt_luna", cost: 3), m("claude_haiku", cost: 2),
+        ]
+        let caseA = InstrumentMath.capDisplayModels(caseAModels, maxRows: 6, byCost: true)
+        #expect(caseA.count == 6)
+        let realOtherA = try #require(caseA.first { $0.id == "other" })
+        #expect(!realOtherA.focusTarget.isAggregated)
+        #expect(realOtherA.focusTarget.memberIds == ["other"])
+        let tailA = try #require(caseA.last)
+        #expect(tailA.id == "other_strata")
+        #expect(tailA.focusTarget.isAggregated)
+        #expect(tailA.focusTarget.memberIds == ["gpt_luna", "claude_haiku"])
+        #expect(abs(tailA.usage.cost - 5.0) < 1e-9)
+
+        // Focusing real `other` matches ONLY AGY `other`; focusing synthetic tail sums ONLY `gpt_luna` + `claude_haiku`.
+        let realOtherASeries = ModelFocusMatcher.focusedDailySeries(target: realOtherA.focusTarget, daysInMonth: 3, dayLookup: dailyLookup, isCost: true)
+        #expect(realOtherASeries.values == [50.0, 0.0, 4.0])
+        let tailASeries = ModelFocusMatcher.focusedDailySeries(target: tailA.focusTarget, daysInMonth: 3, dayLookup: dailyLookup, isCost: true)
+        #expect(tailASeries.values == [0.0, 5.0, 2.0]) // D1 AGY `other` ($50) is NOT included!
+
+        // Case B: Real AGY `other` is inside the collapsed tail alongside `gpt_luna` + `claude_haiku`.
+        let caseBModels = [
+            m("carbon", cost: 40), m("argon", cost: 30), m("claude", cost: 25),
+            m("gpt_astra", cost: 20), m("claude_opus", cost: 10),
+            m("other", cost: 4), m("gpt_luna", cost: 3), m("claude_haiku", cost: 2),
+        ]
+        let caseB = InstrumentMath.capDisplayModels(caseBModels, maxRows: 6, byCost: true)
+        #expect(caseB.count == 6)
+        let tailB = try #require(caseB.last)
+        #expect(tailB.id == "other_strata") // Dedicated synthetic ID even when real `other` is in tail
+        #expect(tailB.focusTarget.isAggregated)
+        #expect(tailB.focusTarget.memberIds == ["other", "gpt_luna", "claude_haiku"])
+        let tailBSeries = ModelFocusMatcher.focusedDailySeries(target: tailB.focusTarget, daysInMonth: 3, dayLookup: dailyLookup, isCost: true)
+        #expect(tailBSeries.values == [50.0, 5.0, 6.0]) // Sums ALL 3 tail members (other + gpt_luna + claude_haiku)
+
+        // Case C: Real AGY `other` is ABSENT from period; tail has `gpt_luna` + `claude_haiku`.
+        // Must NEVER steal ID "other" or falsely match Day 1's unrelated AGY `other` ($50)!
+        let caseCModels = [
+            m("carbon", cost: 40), m("argon", cost: 30), m("claude", cost: 25),
+            m("gpt_astra", cost: 20), m("claude_opus", cost: 10),
+            m("gpt_luna", cost: 3), m("claude_haiku", cost: 2),
+        ]
+        let caseC = InstrumentMath.capDisplayModels(caseCModels, maxRows: 6, byCost: true)
+        #expect(caseC.count == 6)
+        let tailC = try #require(caseC.last)
+        #expect(tailC.id == "other_strata")
+        #expect(tailC.id != "other")
+        #expect(tailC.focusTarget.isAggregated)
+        #expect(tailC.focusTarget.memberIds == ["gpt_luna", "claude_haiku"])
+        let tailCSeries = ModelFocusMatcher.focusedDailySeries(target: tailC.focusTarget, daysInMonth: 3, dayLookup: dailyLookup, isCost: true)
+        #expect(tailCSeries.values == [0.0, 5.0, 2.0]) // D1 unrelated AGY `other` ($50) stays $0.00!
+
+        // Classic DailyChart per-model matching respects the exact member set too
+        #expect(!ModelFocusMatcher.matches(m("other", cost: 50), target: tailC.focusTarget))
+        #expect(ModelFocusMatcher.matches(m("gpt_luna", cost: 3), target: tailC.focusTarget))
+        #expect(ModelFocusMatcher.matches(m("claude_haiku", cost: 2), target: tailC.focusTarget))
+        #expect(ModelFocusMatcher.matches(m("other", cost: 50), target: tailB.focusTarget))
+
+        // Distinct member sets under the same `other_strata` row ID yield distinct cache keys
+        #expect(tailB.focusTarget.cacheKeyString != tailC.focusTarget.cacheKeyString)
+    }
+
+    @Test("P1-02: allocateSplitBarSegments reserves min visible width first so 1 / 9998 / 1 never collapses tail segment")
+    func splitBarSegmentWidthAllocation() throws {
+        let segs = InstrumentMath.allocateSplitBarSegments(
+            values: [1, 9998, 1],
+            totalWidth: 420.0,
+            gap: 1.5,
+            minSegmentWidth: 2.0
+        )
+        #expect(segs.count == 3)
+        #expect(segs.map(\.index) == [0, 1, 2])
+        for seg in segs {
+            #expect(seg.width >= 2.0 - 1e-9)
+        }
+        // Symmetric ends and exact coverage of totalWidth including 2 × 1.5pt gaps
+        #expect(abs(segs[0].width - segs[2].width) < 1e-9)
+        let totalDrawn = segs.reduce(0.0) { $0 + $1.width } + 3.0
+        #expect(abs(totalDrawn - 420.0) < 1e-9)
+        let last = try #require(segs.last)
+        #expect(abs((last.x + last.width) - 420.0) < 1e-9)
+
+        // Zero, negative, and non-finite entries are omitted without breaking remaining indices
+        let sparse = InstrumentMath.allocateSplitBarSegments(
+            values: [0, 25, -5, .nan, 75],
+            totalWidth: 200.0,
+            gap: 1.5,
+            minSegmentWidth: 2.0
+        )
+        #expect(sparse.map(\.index) == [1, 4])
+        #expect(abs((sparse[1].x + sparse[1].width) - 200.0) < 1e-9)
+    }
+
+    @Test("P1-05: buildTokenFlowLayout rolls up >6 buckets into synthetic other_strata so channel shares never exceed 100%")
+    func tokenFlowTailRollupConservation() throws {
+        let sevenModels = (1...7).map { idx in
+            ModelUsage(
+                id: "m\(idx)",
+                name: "Model \(idx)",
+                cost: Double(8 - idx),
+                messages: 1,
+                inputTokens: 100,
+                outputTokens: 0,
+                cacheRead: 0,
+                cacheWrite: 0
+            )
+        }
+        let layout = InstrumentMath.buildTokenFlowLayout(models: sevenModels, maxModels: 6, nodeGap: 0.042)
+        #expect(layout.leftNodes.count == 6)
+        #expect(layout.totalTokens == 700)
+        #expect(layout.leftNodes.reduce(0) { $0 + $1.value } == 700)
+        let tailNode = try #require(layout.leftNodes.last)
+        #expect(tailNode.id == ModelFocusTarget.aggregatedTailPrefix)
+        #expect(tailNode.value == 200)
+
+        let inNode = try #require(layout.rightNodes.first { $0.id == "ch_\(TokenChannel.input.rawValue)" })
+        #expect(inNode.value == 700)
+        let hoverPct = Int((Double(inNode.value) / Double(layout.totalTokens) * 100.0).rounded())
+        #expect(hoverPct == 100)
+        #expect(layout.links.reduce(0) { $0 + $1.value } == 700)
+
+        // maxModels == 1 also conserves 100% of tokens
+        let singleCap = InstrumentMath.buildTokenFlowLayout(models: sevenModels, maxModels: 1)
+        #expect(singleCap.leftNodes.count == 1)
+        #expect(singleCap.totalTokens == 700)
+        #expect(singleCap.rightNodes.first?.value == 700)
+    }
+
+    @Test("P1-06: chart artwork cache signatures distinguish swapped TokenFlow links and sub-millidollar Daily/Ridge swaps")
+    func chartCacheKeyCollisionCounterexamples() {
+        // Counterexample 1: A/B/C with identical row sums (30, 10, 10), col sums (40, 10),
+        // non-zero value multiset [30, 10, 10], and dominant link A->IN, swapping B & C channels.
+        let modelsBefore = [
+            ModelUsage(id: "carbon", name: "Carbon", cost: 3, messages: 1, inputTokens: 30, outputTokens: 0),
+            ModelUsage(id: "gpt_astra", name: "Astra", cost: 1, messages: 1, inputTokens: 10, outputTokens: 0),
+            ModelUsage(id: "claude_opus", name: "Opus", cost: 1, messages: 1, inputTokens: 0, outputTokens: 10),
+        ]
+        let modelsSwapped = [
+            ModelUsage(id: "carbon", name: "Carbon", cost: 3, messages: 1, inputTokens: 30, outputTokens: 0),
+            ModelUsage(id: "gpt_astra", name: "Astra", cost: 1, messages: 1, inputTokens: 0, outputTokens: 10),
+            ModelUsage(id: "claude_opus", name: "Opus", cost: 1, messages: 1, inputTokens: 10, outputTokens: 0),
+        ]
+        let flowBefore = InstrumentMath.buildTokenFlowLayout(models: modelsBefore)
+        let flowSwapped = InstrumentMath.buildTokenFlowLayout(models: modelsSwapped)
+        #expect(flowBefore.leftNodes.map(\.value) == flowSwapped.leftNodes.map(\.value))
+        #expect(flowBefore.rightNodes.map(\.value) == flowSwapped.rightNodes.map(\.value))
+        #expect(flowBefore.links.map(\.value) == [30, 10, 10])
+        #expect(flowSwapped.links.map(\.value) == [30, 10, 10])
+        #expect(flowBefore.links != flowSwapped.links)
+
+        let sigBefore = InstrumentMath.tokenFlowCacheSignature(
+            layout: flowBefore,
+            styleRevision: 3,
+            leftSourceMasks: [1, 2, 4],
+            dominantLinkId: flowBefore.links.max(by: { $0.value < $1.value })?.id
+        )
+        let sigSwapped = InstrumentMath.tokenFlowCacheSignature(
+            layout: flowSwapped,
+            styleRevision: 3,
+            leftSourceMasks: [1, 2, 4],
+            dominantLinkId: flowSwapped.links.max(by: { $0.value < $1.value })?.id
+        )
+        #expect(sigBefore != sigSwapped)
+
+        // Counterexample 2: Sub-millidollar swap ($0.0001 vs $0.0004) must alter BOTH cache bits AND ridge geometry.
+        let subBefore = [0.0001, 0.0004]
+        let subSwapped = [0.0004, 0.0001]
+        let bitsBefore = InstrumentMath.canonicalPositiveDoubleBitsSeries(subBefore)
+        let bitsSwapped = InstrumentMath.canonicalPositiveDoubleBitsSeries(subSwapped)
+        #expect(bitsBefore != bitsSwapped)
+        #expect(InstrumentMath.canonicalPositiveDoubleBits(-0.0) == 0)
+        #expect(InstrumentMath.canonicalPositiveDoubleBits(0.0) == 0)
+        #expect(InstrumentMath.canonicalPositiveDoubleBits(.nan) == 0)
+        #expect(InstrumentMath.canonicalPositiveDoubleBits(.infinity) == 0)
+
+        let ridgeBefore = InstrumentMath.buildTopographicRidges(dailyValues: subBefore, layerCount: 4, samplesPerDay: 4)
+        let ridgeSwapped = InstrumentMath.buildTopographicRidges(dailyValues: subSwapped, layerCount: 4, samplesPerDay: 4)
+        #expect(ridgeBefore.peakIndex == 1)
+        #expect(ridgeSwapped.peakIndex == 0)
+        #expect(ridgeBefore.dayAnchors != ridgeSwapped.dayAnchors)
+        #expect(abs(ridgeBefore.dayAnchors[0].y - 0.25) < 1e-9)
+        #expect(abs(ridgeSwapped.dayAnchors[0].y - 1.0) < 1e-9)
+    }
+
+    @Test("P1-07: per-day model sources isolate yesterday vs today external_other and focus scope resets on source mask/device rev change")
+    func perDaySourcesAndFocusScopeReset() {
+        let breakdown = UsageSourceBreakdown(
+            requestedSources: [.antigravity, .codex, .claudeCode],
+            entries: [
+                SourceUsageShare(source: .antigravity, costUSD: 5, totalTokens: 100, isAvailable: true),
+                SourceUsageShare(source: .codex, costUSD: 3, totalTokens: 60, isAvailable: true),
+                SourceUsageShare(source: .claudeCode, costUSD: 2, totalTokens: 40, isAvailable: true),
+            ],
+            totalCostUSD: 10,
+            totalTokens: 200,
+            modelSourcesById: ["external_other": [.codex]], // Today-scoped attribution only saw Codex
+            dailyModelSources: [
+                "2026-12-14": ["external_other": [.claudeCode]],
+                "2026-12-15": ["external_other": [.codex]],
+            ]
+        )
+        #expect(breakdown.orderedSources(forDayKey: "2026-12-14", modelId: "external_other") == [.claudeCode])
+        #expect(breakdown.orderedSources(forDayKey: "2026-12-15", modelId: "external_other") == [.codex])
+
+        struct ScopeKey: Equatable {
+            let filter: UsageSourceFilter
+            let effectiveSourcesMask: Int
+            let deviceScopeRevision: UInt64
+        }
+        var inspection = ChartInspectionState<ScopeKey, ModelFocusTarget>(
+            scope: ScopeKey(filter: .all, effectiveSourcesMask: 7, deviceScopeRevision: 1)
+        )
+        inspection.setTarget(.single("carbon"))
+        #expect(inspection.target == .single("carbon"))
+
+        // Disabling Codex while staying in `ALL` changes `effectiveSourcesMask` (7 -> 5) and resets stale focus.
+        let resetByMask = inspection.syncScope(ScopeKey(filter: .all, effectiveSourcesMask: 5, deviceScopeRevision: 1))
+        #expect(resetByMask)
+        #expect(inspection.target == nil)
+
+        // Excluding a remote device bumps `deviceScopeRevision` (1 -> 2) and resets stale focus too.
+        inspection.setTarget(.single("carbon"))
+        let resetByDevice = inspection.syncScope(ScopeKey(filter: .all, effectiveSourcesMask: 5, deviceScopeRevision: 2))
+        #expect(resetByDevice)
+        #expect(inspection.target == nil)
+    }
+
+    @Test("P1-09: SpecimenLogic computes cache grade independently and hides archetype when monthly time data is missing")
+    func specimenIndependentCacheGradeAndMissingTimeArchetype() throws {
+        // Cache grade works purely from tokens without time data
+        let rating = SpecimenLogic.classifyCacheGrade(totalInputTokens: 80_000, totalCacheReadTokens: 920_000)
+        #expect(rating.cacheGrade == "A+")
+        #expect(rating.cacheHitPercent == 92)
+
+        let zeroRating = SpecimenLogic.classifyCacheGrade(totalInputTokens: 0, totalCacheReadTokens: 0)
+        #expect(zeroRating.cacheGrade == "--")
+        #expect(zeroRating.cacheHitPercent == nil)
+
+        // Missing monthly time data MUST return nil instead of fabricating `steadyPilot`
+        let emptyDiurnal = MonthDiurnalProfile(bins: [], maxBinHours: 0, peakWindowStartBin: nil, peakWindowEndBin: nil)
+        let missingTimeArchetype = SpecimenLogic.classifyArchetypeIfTimeAvailable(
+            diurnalProfile: emptyDiurnal,
+            activeHours: 0,
+            totalInputTokens: 80_000,
+            totalCacheReadTokens: 920_000,
+            hasTimeData: false
+        )
+        #expect(missingTimeArchetype == nil)
+
+        // Genuine 0h month WITH valid time data still classifies cleanly
+        let zeroHoursArchetype = try #require(SpecimenLogic.classifyArchetypeIfTimeAvailable(
+            diurnalProfile: emptyDiurnal,
+            activeHours: 0,
+            totalInputTokens: 80_000,
+            totalCacheReadTokens: 920_000,
+            hasTimeData: true
+        ))
+        #expect(zeroHoursArchetype.kind == .steadyPilot)
+        #expect(zeroHoursArchetype.cacheGrade == "A+")
+        #expect(zeroHoursArchetype.cacheHitPercent == 92)
+    }
+
+    @Test("S4: reconcileFocusedTarget rebinds hovered synthetic other_strata memberIds when 5th and 6th models swap ranks")
+    func tokenFlowAggregatedTailMemberRebindOnRankSwap() throws {
+        func m(_ id: String, tok: Int) -> ModelUsage {
+            ModelUsage(id: id, name: id, cost: Double(tok) * 0.001, messages: 1, inputTokens: tok, outputTokens: 0)
+        }
+        func day(_ d: Int, _ models: [ModelUsage]) -> DailyUsage {
+            DailyUsage(
+                dateString: String(format: "2026-12-%02d", d),
+                day: d,
+                cost: models.reduce(0) { $0 + $1.cost },
+                totalTokens: models.reduce(0) { $0 + $1.totalTokens },
+                models: models
+            )
+        }
+
+        // Before refresh: rank #5 = argon (600), rank #6 = claude_sonnet (500), rank #7 = gpt_luna (200).
+        // `other_strata` contains {claude_sonnet, gpt_luna}.
+        let beforeModels = [
+            m("carbon", tok: 2000), m("gpt_astra", tok: 1500), m("claude_opus", tok: 1200),
+            m("gpt_sol", tok: 900), m("argon", tok: 600),
+            m("claude_sonnet", tok: 500), m("gpt_luna", tok: 200),
+        ]
+        // After background refresh in the SAME ALL scope: rank #5 and #6 swap!
+        // Now rank #5 = claude_sonnet (700), rank #6 = argon (600), rank #7 = gpt_luna (200).
+        // `other_strata` still has rowId == "other_strata", but its memberIds changed to {argon, gpt_luna}!
+        let afterModels = [
+            m("carbon", tok: 2000), m("gpt_astra", tok: 1500), m("claude_opus", tok: 1200),
+            m("gpt_sol", tok: 900), m("claude_sonnet", tok: 700),
+            m("argon", tok: 600), m("gpt_luna", tok: 200),
+        ]
+
+        let beforeEntries = InstrumentMath.tokenFlowDisplayEntries(models: beforeModels, maxModels: 6)
+        let afterEntries = InstrumentMath.tokenFlowDisplayEntries(models: afterModels, maxModels: 6)
+        let hoveredTailBefore = try #require(beforeEntries.last?.focusTarget)
+        #expect(hoveredTailBefore.rowId == ModelFocusTarget.aggregatedTailPrefix)
+        #expect(hoveredTailBefore.memberIds == ["claude_sonnet", "gpt_luna"])
+
+        let rebound = try #require(InstrumentMath.reconcileFocusedTarget(
+            hoveredTailBefore,
+            validTargets: afterEntries.map(\.focusTarget),
+            fallbackRowId: hoveredTailBefore.rowId
+        ))
+        #expect(rebound.rowId == ModelFocusTarget.aggregatedTailPrefix)
+        #expect(rebound.memberIds == ["argon", "gpt_luna"])
+        #expect(rebound != hoveredTailBefore)
+
+        // Daily chart focused series switches cleanly from old tail (claude_sonnet=500 on D1) to new tail (argon=600 on D2)!
+        let dailyLookup: [Int: DailyUsage] = [
+            1: day(1, [m("claude_sonnet", tok: 500)]),
+            2: day(2, [m("argon", tok: 600)]),
+            3: day(3, [m("gpt_luna", tok: 200)]),
+        ]
+        let oldSeries = ModelFocusMatcher.focusedDailySeries(target: hoveredTailBefore, daysInMonth: 3, dayLookup: dailyLookup, isCost: false)
+        let newSeries = ModelFocusMatcher.focusedDailySeries(target: rebound, daysInMonth: 3, dayLookup: dailyLookup, isCost: false)
+        #expect(oldSeries.values == [500, 0, 200])
+        #expect(newSeries.values == [0, 600, 200])
+
+        // Disappearing focused row clears cleanly (or uses valid fallback)
+        #expect(InstrumentMath.reconcileFocusedTarget(.single("vanished"), validTargets: afterEntries.map(\.focusTarget)) == nil)
+        #expect(InstrumentMath.reconcileFocusedTarget(.single("vanished"), validTargets: afterEntries.map(\.focusTarget), fallbackRowId: "carbon")?.rowId == "carbon")
     }
 }

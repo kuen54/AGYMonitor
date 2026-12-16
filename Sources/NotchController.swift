@@ -134,7 +134,6 @@ final class NotchController: NSObject {
     private var globalMonitor, localMonitor: Any?
     private var rebuildWork, idleCacheTrimWork, wingTimer: DispatchWorkItem?
     private var wingState = NotchLiveWingState()
-    private var waitingToolBySession: [String: String] = [:]
     private var sessionWingObserver: AnyCancellable?
     private var activePanelActivity: NSObjectProtocol?
 
@@ -171,7 +170,6 @@ final class NotchController: NSObject {
         idleCacheTrimWork.cancelAndClear()
         wingTimer.cancelAndClear()
         wingState = NotchLiveWingState()
-        waitingToolBySession.removeAll()
         sessionWingObserver?.cancel()
         sessionWingObserver = nil
         removeMouseMonitor()
@@ -246,18 +244,24 @@ final class NotchController: NSObject {
     private func createInstance(displayId: CGDirectDisplayID, ns: NotchScreen) -> NotchInstance {
         let isOpen = coordinator.displays[displayId]?.isOpen ?? false
         let mode: NotchPanelBackingMode = isOpen ? .expanded : .compact
-        let frame = mode == .expanded ? expandedPanelFrame(for: ns) : compactPanelFrame(for: ns, hasActiveWing: wingState.activeWing != nil)
+        let hasWing = (wingState.activePresentation != nil || wingState.activeWing != nil)
+        let frame = mode == .expanded ? expandedPanelFrame(for: ns) : compactPanelFrame(for: ns, hasActiveWing: hasWing)
         let panel = NotchPanel(contentRect: frame)
         let inst = NotchInstance(displayId: displayId, panel: panel, screen: ns, backingMode: mode)
         syncScreenMetrics(inst, ns)
         inst.vm.isOpen = isOpen
         inst.vm.activeWing = wingState.activeWing
-        inst.vm.waitingToolName = activeWingToolName()
+        inst.vm.activePresentation = wingState.activePresentation
+        inst.vm.waitingToolName = wingState.activePresentation?.toolTag
         inst.vm.onAcquireModalLock = { [weak self, weak inst] lock in if let i = inst { self?.dispatch(i, event: .modalLockAcquired(lock)) } }
         inst.vm.onReleaseModalLock = { [weak self, weak inst] lock in
             guard let self = self, let i = inst else { return }
             let s = self.pointerSample(for: i)
             self.dispatch(i, event: .modalLockReleased(lock, pointer: s), pointer: s)
+        }
+        inst.vm.onTapWingPresentation = { [weak self, weak inst] presentation in
+            guard let self = self, let i = inst else { return }
+            self.handleTapWingPresentation(presentation, on: i)
         }
         inst.vm.onTapWing = { [weak self] in self?.handleTapWing(sessionId: $0) }
         inst.vm.onRequestClose = { [weak self, weak inst] in if let i = inst { self?.dispatch(i, event: .explicitClose) } }
@@ -290,6 +294,7 @@ final class NotchController: NSObject {
         inst.vm.onGeometryChanged = nil
         inst.vm.onAcquireModalLock = nil
         inst.vm.onReleaseModalLock = nil
+        inst.vm.onTapWingPresentation = nil
         inst.vm.onTapWing = nil
         inst.vm.onRequestClose = nil
         inst.panel.onCancelOperation = nil
@@ -323,8 +328,9 @@ final class NotchController: NSObject {
     }
 
     private func ensureBacking(_ mode: NotchPanelBackingMode, for inst: NotchInstance, display: Bool) {
+        let hasWing = (inst.vm.activePresentation != nil || inst.vm.activeWing != nil)
         let target = mode == .expanded ? expandedPanelFrame(for: inst.screen)
-            : compactPanelFrame(for: inst.screen, geometry: inst.vm.geometry, hasActiveWing: inst.vm.activeWing != nil)
+            : compactPanelFrame(for: inst.screen, geometry: inst.vm.geometry, hasActiveWing: hasWing)
         inst.backingMode = mode
         if inst.panel.frame != target { inst.panel.setFrame(target, display: display) }
     }
@@ -340,7 +346,8 @@ final class NotchController: NSObject {
 
     private func syncCompactFrameIfNeeded(for inst: NotchInstance) {
         guard inst.backingMode == .compact, !inst.vm.isOpen, coordinator.displays[inst.displayId]?.isOpen == false else { return }
-        let t = compactPanelFrame(for: inst.screen, geometry: inst.vm.geometry, hasActiveWing: inst.vm.activeWing != nil), c = inst.panel.frame
+        let hasWing = (inst.vm.activePresentation != nil || inst.vm.activeWing != nil)
+        let t = compactPanelFrame(for: inst.screen, geometry: inst.vm.geometry, hasActiveWing: hasWing), c = inst.panel.frame
         if t.width > c.width + 0.5 || t.height > c.height + 0.5 || abs(t.midX - c.midX) > 0.5 || abs(t.maxY - c.maxY) > 0.5 {
             inst.shrinkWork.cancelAndClear()
             inst.panel.setFrame(t, display: true)
@@ -386,7 +393,7 @@ final class NotchController: NSObject {
             inContentRect: NSMouseInRect(mouse, r.contentRect, false),
             inRevealEdge: NSMouseInRect(mouse, r.revealEdgeRect, false),
             inRevealBand: NSMouseInRect(mouse, r.revealBandRect, false),
-            inClickableWing: !state(for: inst).isOpen && inst.vm.activeWing != nil && NSMouseInRect(mouse, r.closedWingRect, false)
+            inClickableWing: !state(for: inst).isOpen && (inst.vm.activePresentation != nil || inst.vm.activeWing != nil) && NSMouseInRect(mouse, r.closedWingRect, false)
         )
     }
 
@@ -547,7 +554,7 @@ final class NotchController: NSObject {
 
     private func hoverRect(_ inst: NotchInstance, frame f: NSRect, base: NSRect, wing pill: NSRect) -> NSRect {
         guard !state(for: inst).isOpen else { return base }
-        if inst.vm.activeWing != nil {
+        if inst.vm.activePresentation != nil || inst.vm.activeWing != nil {
             let minX = min(base.minX, pill.minX)
             return NSRect(x: minX, y: base.minY, width: max(40, f.midX + inst.screen.closedNotchSize.width / 2 + 8 - minX), height: base.height)
         }
@@ -573,29 +580,48 @@ final class NotchController: NSObject {
 
     private func installSessionWingObserver() {
         sessionWingObserver?.cancel()
-        sessionWingObserver = Publishers.CombineLatest3(store.sessionStore.$sessions, store.sessionStore.$doneUnseen, store.sessionStore.$labels)
+        sessionWingObserver = store.sessionStore.$liveSnapshot
+            .removeDuplicates()
             .receive(on: RunLoop.main)
-            .sink { [weak self] sessions, doneUnseen, labels in
+            .sink { [weak self] snapshot in
                 guard let self = self, self.coordinator.isStarted else { return }
-                var toolMap: [String: String] = [:]
-                let snaps = sessions.map { s -> NotchWingSessionSnapshot in
-                    if s.status == .waiting, let tool = s.waitingToolName, !tool.isEmpty { toolMap[s.sessionId] = tool }
-                    let ws = labels[s.cwd] ?? SessionLogic.basename(s.cwd)
-                    return NotchWingSessionSnapshot(
-                        sessionId: s.sessionId, workspace: ws.isEmpty ? "session" : ws,
-                        surface: SessionSurfaceBadge.from(entrypoint: s.entrypoint, surface: s.surface)?.rawValue,
-                        isWaiting: s.status == .waiting, needsConfirm: s.waitReason == .needsConfirmation,
-                        isDoneUnseen: doneUnseen.contains(s.sessionId)
+                let res = snapshot.resolution
+                let topLevel = SessionLogic.topLevelSessions(res.sessions)
+                let snaps = topLevel.map { s -> NotchWingSessionSnapshot in
+                    let sk = s.sessionKey
+                    let ws = snapshot.labels[s.cwd] ?? SessionLogic.basename(s.cwd)
+                    return NotchWingSessionSnapshot.make(
+                        session: s,
+                        originalParent: res.originalParentStates[sk],
+                        delegations: res.delegationsByParent[sk] ?? [],
+                        orphanDelegation: res.orphanBySessionKey[sk],
+                        workspace: ws.isEmpty ? "session" : ws,
+                        isDoneUnseen: snapshot.doneUnseenKeys.contains(sk)
                     )
                 }
-                self.waitingToolBySession = toolMap
                 self.applyWingEvent(.sessionsUpdated(snaps, now: Date()))
             }
     }
 
+    private func handleTapWingPresentation(_ presentation: NotchWingPresentation, on inst: NotchInstance) {
+        guard coordinator.isStarted else { return }
+        switch NotchLiveWingMachine.tapRoute(for: presentation) {
+        case .jumpOwner(let ownerKey):
+            store.sessionStore.jump(sessionKey: ownerKey)
+            applyWingEvent(.dismissedExactPresentation(presentation))
+        case .revealDelegation(let ownerKey, let delegationKey):
+            // P0-08: Dismiss ONLY if this exact presentation is still active; only switch/reveal if ownership & round still match!
+            applyWingEvent(.dismissedExactPresentation(presentation))
+            if store.sessionStore.requestRevealDelegation(ownerSessionKey: ownerKey, delegationKey: delegationKey) {
+                store.selectedTab = .session
+                dispatch(inst, event: .explicitReveal)
+            }
+        }
+    }
+
     private func handleTapWing(sessionId: String) {
         guard coordinator.isStarted else { return }
-        if let match = store.sessionStore.sessions.first(where: { $0.sessionId == sessionId }) { store.sessionStore.jump(match) }
+        store.sessionStore.jump(legacySessionId: sessionId)
         applyWingEvent(.dismissed(sessionId: sessionId))
     }
 
@@ -611,10 +637,11 @@ final class NotchController: NSObject {
             case .cancelDoneRetract: wingTimer.cancelAndClear()
             }
         }
-        let toolName = activeWingToolName()
+        let toolName = wingState.activePresentation?.toolTag
         var changed = false
-        for inst in instances.values where inst.vm.activeWing != wingState.activeWing || inst.vm.waitingToolName != toolName {
+        for inst in instances.values where inst.vm.activeWing != wingState.activeWing || inst.vm.activePresentation != wingState.activePresentation || inst.vm.waitingToolName != toolName {
             inst.vm.activeWing = wingState.activeWing
+            inst.vm.activePresentation = wingState.activePresentation
             inst.vm.waitingToolName = toolName
             inst.cachedHitRects = nil
             syncCompactFrameIfNeeded(for: inst)
@@ -622,11 +649,6 @@ final class NotchController: NSObject {
             changed = true
         }
         if changed { applyPanelState() }
-    }
-
-    private func activeWingToolName() -> String? {
-        guard case .waiting(let sid, _, _, _) = wingState.activeWing else { return nil }
-        return waitingToolBySession[sid]
     }
 
     private func applyPanelState() {

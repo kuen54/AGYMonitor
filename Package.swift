@@ -23,6 +23,7 @@ let package = Package(
             exclude: [
                 "AGYLogo.swift",
                 "AITitleReader.swift",
+                "AgentSourceGlyph.swift",
                 "AppDelegate.swift",
                 "CloudSyncService.swift",
                 "CraftEngine.swift",

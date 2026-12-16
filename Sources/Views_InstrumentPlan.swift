@@ -8,7 +8,7 @@ struct PlanVernierItem {
     let title: String
     let usedPercent: Int
     let resetAt: Date?
-    let windowDurationSeconds: TimeInterval
+    let windowDurationSeconds: TimeInterval?
     let useSecondaryAccent: Bool
     let projection: QuotaBurnProjection?
     var remainingPercent: Int { max(0, min(100, 100 - usedPercent)) }
@@ -16,18 +16,22 @@ struct PlanVernierItem {
 
 struct PlanWeeklyVernierStrip: View {
     let items: [PlanVernierItem]
+    var now: Date = Date()
     var topologyDriver: ActiveTopologyDriver = .idle
+    var compact = false
+    var stacked = false
 
     @Environment(\.localizer) private var loc
     @Environment(\.agyTheme) private var theme
     @Environment(\.telemetryPanelVisible) private var isPanelVisible
+    @Environment(\.telemetryStaticRender) private var isStaticRender
     @Environment(\.craftHapticsEnabled) private var hapticsEnabled
     @State private var hoveredIndex: Int?
 
     var body: some View {
-        let now = Date()
-        let rows: [[(offset: Int, item: PlanVernierItem)]] = stride(from: 0, to: items.count, by: 2).map { start in
-            let end = min(items.count, start + 2)
+        let columns = stacked ? 1 : 2
+        let rows: [[(offset: Int, item: PlanVernierItem)]] = stride(from: 0, to: items.count, by: columns).map { start in
+            let end = min(items.count, start + columns)
             return (start..<end).map { ($0, items[$0]) }
         }
         VStack(spacing: 0) {
@@ -37,29 +41,31 @@ struct PlanWeeklyVernierStrip: View {
                     let idx = pair.offset
                     let entry = pair.item
                     let remaining = entry.remainingPercent
-                    let isWeekly = entry.windowDurationSeconds >= QuotaPaceLogic.sevenDayWindowSeconds
-                    let pace = QuotaPaceLogic.compute(
-                        usedPercent: entry.usedPercent,
-                        resetAt: entry.resetAt,
-                        windowDurationSeconds: entry.windowDurationSeconds,
-                        now: now
-                    )
+                    let isWeekly = QuotaPaceLogic.isWeeklyWindowDuration(entry.windowDurationSeconds ?? 0)
+                    let pace = entry.windowDurationSeconds.flatMap { dur in
+                        QuotaPaceLogic.compute(
+                            usedPercent: entry.usedPercent,
+                            resetAt: entry.resetAt,
+                            windowDurationSeconds: dur,
+                            now: now
+                        )
+                    }
                     let familyAccent = quotaFamilyAccent(useSecondaryAccent: entry.useSecondaryAccent, theme: theme)
                     let alertCol: Color? = remaining >= 30 ? nil : (remaining >= 10 ? theme.signalAmber : theme.signalRed)
                     let etaBadge = entry.projection.flatMap {
-                        formatQuotaBurnETABadge(projection: $0, driver: topologyDriver, includeDays: isWeekly, includeTopology: topologyDriver.isMultiAgent)
+                        formatQuotaBurnETABadge(projection: $0, driver: topologyDriver, includeDays: isWeekly, includeTopology: false)
                     }
                     let etaAlertCol = entry.projection.map {
                         quotaBurnAlertColor(projection: $0, remaining: remaining, windowSec: entry.windowDurationSeconds, theme: theme)
                     }
                     let helpTip = formatQuotaBurnTooltip(projection: entry.projection, driver: topologyDriver, includeDays: isWeekly)
 
-                    VStack(alignment: .leading, spacing: 5) {
+                    VStack(alignment: .leading, spacing: compact ? 2 : 5) {
                         HStack(alignment: .firstTextBaseline, spacing: 4) {
-                            monoText(entry.title, 8, color: theme.inkSecondary, tracking: 0.7).lineLimit(1)
+                            monoText(entry.title, 8, color: theme.inkSecondary, tracking: 0.7).lineLimit(1).truncationMode(.middle)
                             Spacer(minLength: 2)
                             if let r = entry.resetAt {
-                                monoText(String(format: loc("planResetShortFmt"), formatQuotaResetDuration(r).uppercased()), 7.5, color: theme.inkMuted, tabular: true)
+                                monoText(String(format: loc("planResetShortFmt"), formatQuotaResetDuration(r, now: now).uppercased()), 7.5, color: theme.inkMuted, tabular: true)
                             }
                         }
                         HStack(alignment: .firstTextBaseline, spacing: 3) {
@@ -79,19 +85,23 @@ struct PlanWeeklyVernierStrip: View {
                             paceMarkerColor: (pace?.isOverPaceWarning == true) ? theme.signalAmber : familyAccent,
                             isOverPace: pace?.isOverPaceWarning == true, ticks: 48, barSeed: idx + 1, theme: theme
                         )
-                        .equatable().frame(height: 18)
+                        .equatable().frame(height: compact ? 14 : 18)
                     }
-                    .frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 14).padding(.vertical, 9)
+                    .frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 14).padding(.vertical, compact ? 4 : 9)
                     .background(hoveredIndex == idx ? theme.surfaceRaised.opacity(theme.isDark ? 0.20 : 0.32) : Color.clear)
-                    .contentShape(Rectangle())
-                    .help(helpTip)
-                    .onHover { inside in
-                        if inside, hoveredIndex != idx {
-                            hoveredIndex = idx
-                            let warn = pace?.isOverPaceWarning == true || entry.projection?.willExhaustBeforeReset == true || remaining < 30
-                            CraftEngine.shared.perform(warn ? .orbitalDeficitWarn : .creditsTick, enabled: hapticsEnabled)
-                        } else if !inside, hoveredIndex == idx { hoveredIndex = nil }
-                    }
+                    .modifier(PlanStaticSafeHoverModifier(
+                        isStaticRender: isStaticRender,
+                        helpText: helpTip,
+                        onHoverChanged: { inside in
+                            if inside, hoveredIndex != idx {
+                                hoveredIndex = idx
+                                let warn = pace?.isOverPaceWarning == true || entry.projection?.willExhaustBeforeReset == true || remaining < 30
+                                CraftEngine.shared.perform(warn ? .orbitalDeficitWarn : .creditsTick, enabled: hapticsEnabled)
+                            } else if !inside, hoveredIndex == idx {
+                                hoveredIndex = nil
+                            }
+                        }
+                    ))
                 }
             }
         }
@@ -100,148 +110,182 @@ struct PlanWeeklyVernierStrip: View {
     }
 }
 
-struct MultiSourceQuotaOverviewCellData: Equatable {
-    let source: AgentSource
-    let remainingPercent: Int?
-    let windowTag: String?
-    let etaText: String?
-    let etaUrgent: Bool
-    let isLoading: Bool
-    let hasError: Bool
-}
+// MARK: - Static-Render-Safe Plan Interaction Modifiers (P1-8)
 
-struct MultiSourceQuotaOverviewStrip: View {
-    let cells: [MultiSourceQuotaOverviewCellData]
-    let selectedSource: AgentSource
-    let onSelect: (AgentSource) -> Void
+struct PlanStaticSafeHoverModifier: ViewModifier {
+    let isStaticRender: Bool
+    let helpText: String
+    var onHoverChanged: ((Bool) -> Void)? = nil
 
-    @Environment(\.agyTheme) private var theme
-    @Environment(\.telemetryStaticRender) private var isStaticRender
-    @Environment(\.telemetryReduceMotion) private var reduceMotion
-    @Environment(\.craftHapticsEnabled) private var hapticsEnabled
-    @Namespace private var planOverviewNS
-    @State private var hoveredSource: AgentSource?
-
-    var body: some View {
-        let anim: Animation? = isStaticRender ? nil : (reduceMotion ? TelemetryMotion.reduced : TelemetryMotion.popoverTabIndicator)
-        DividedRow(items: cells, dividerOpacity: 0.80) { _, cell in
-            let selected = (cell.source == selectedSource)
-            let hovered = (cell.source == hoveredSource)
-            let barCol: Color = {
-                guard let rem = cell.remainingPercent else {
-                    return cell.hasError ? theme.signalAmber : theme.hairlineStrong
-                }
-                return rem >= 30 ? theme.accent : (rem >= 10 ? theme.signalAmber : theme.signalRed)
-            }()
-            let etaCol = cell.etaUrgent ? theme.signalRed : theme.signalAmber
-
-            VStack(alignment: .leading, spacing: 3.5) {
-                HStack(spacing: 4) {
-                    if selected {
-                        Rectangle().fill(theme.accent).frame(width: 4, height: 4)
-                    } else {
-                        Circle().fill(cell.remainingPercent != nil ? barCol.opacity(0.75) : theme.inkMuted.opacity(0.45))
-                            .frame(width: 3.5, height: 3.5)
-                    }
-                    monoText(cell.source.shortLabel, 8.2, weight: selected ? .semibold : .medium,
-                             color: selected ? theme.inkPrimary : (hovered ? theme.inkPrimary.opacity(0.88) : theme.inkSecondary),
-                             tracking: 0.7).lineLimit(1)
-                    Spacer(minLength: 2)
-                    if let tag = cell.windowTag {
-                        monoText(tag, 7, color: theme.inkMuted, tracking: 0.4).fixedSize()
-                    }
-                }
-                HStack(alignment: .firstTextBaseline, spacing: 4) {
-                    if let rem = cell.remainingPercent {
-                        monoText("\(rem)%", 14, weight: selected ? .medium : .light,
-                                 color: rem < 30 ? barCol : theme.inkPrimary, tabular: true)
-                    } else if cell.isLoading {
-                        monoText("…", 13, weight: .light, color: theme.accent)
-                    } else {
-                        monoText("—", 13, weight: .light, color: theme.inkMuted)
-                    }
-                    Spacer(minLength: 2)
-                    if let eta = cell.etaText {
-                        monoText("▲ \(eta)", 7.2, weight: .semibold, color: etaCol, tabular: true)
-                            .lineLimit(1).minimumScaleFactor(0.8)
-                    }
-                }
-                GeometryReader { geo in
-                    ZStack(alignment: .leading) {
-                        Rectangle().fill(theme.hairline.opacity(theme.isDark ? 0.85 : 0.75))
-                        if let rem = cell.remainingPercent, rem > 0 {
-                            let frac = max(0, min(1, CGFloat(rem) / 100.0))
-                            Rectangle().fill(barCol).frame(width: max(2, geo.size.width * frac))
-                        }
-                    }
-                }
-                .frame(height: 2)
-                .allowsHitTesting(false)
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if isStaticRender {
+            content
+        } else if let onHoverChanged {
+            if helpText.isEmpty {
+                content.contentShape(Rectangle()).onHover(perform: onHoverChanged)
+            } else {
+                content.contentShape(Rectangle()).help(helpText).onHover(perform: onHoverChanged)
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(.horizontal, 11).padding(.top, 7).padding(.bottom, 7)
-            .background(ZStack(alignment: .bottom) {
-                if selected {
-                    Rectangle().fill(theme.surfaceRaised.opacity(theme.isDark ? 0.42 : 0.65))
-                        .matchedGeometryEffect(id: "planSrcPlate", in: planOverviewNS)
-                    Rectangle().fill(theme.accent).frame(height: 1.5)
-                        .matchedGeometryEffect(id: "planSrcRule", in: planOverviewNS)
-                } else if hovered {
-                    Rectangle().fill(theme.surfaceRaised.opacity(0.32))
-                }
-            })
-            .contentShape(Rectangle())
-            .accessibilityElement(children: .ignore)
-            .accessibilityLabel("\(cell.source.displayName) \(cell.remainingPercent.map { "\($0)%" } ?? "—")")
-            .accessibilityAddTraits(selected ? [.isButton, .isSelected] : .isButton)
-            .pointingCursor("plan-src-\(cell.source.rawValue)") { inside in
-                hoveredSource = inside ? cell.source : (hoveredSource == cell.source ? nil : hoveredSource)
-            }
-            .onTapGesture {
-                guard selectedSource != cell.source else { return }
-                CraftEngine.shared.perform(.tabDetent, enabled: hapticsEnabled && !isStaticRender)
-                onSelect(cell.source)
+        } else {
+            if helpText.isEmpty {
+                content
+            } else {
+                content.contentShape(Rectangle()).help(helpText)
             }
         }
-        .animation(anim, value: selectedSource)
-        .onDisappear { hoveredSource = nil }
+    }
+}
+
+struct PlanStaticSafeTapModifier: ViewModifier {
+    let isStaticRender: Bool
+    let cursorToken: String?
+    let enabled: Bool
+    let helpText: String
+    let a11yLabel: String
+    let a11yActionName: String?
+    let isSelected: Bool
+    let onHoverChanged: ((Bool) -> Void)?
+    let onTap: () -> Void
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if isStaticRender {
+            content
+        } else {
+            let interactive = content
+                .contentShape(Rectangle())
+                .modifier(OptionalPointingCursor(token: cursorToken, enabled: enabled, onHoverChanged: onHoverChanged))
+                .onTapGesture {
+                    guard enabled else { return }
+                    onTap()
+                }
+                .modifier(OptionalHelpModifier(text: helpText))
+                .modifier(KeyboardActivatableModifier(enabled: enabled, onActivate: onTap))
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel(a11yLabel)
+                .accessibilityAddTraits(isSelected ? [.isButton, .isSelected] : .isButton)
+                .accessibilityAction {
+                    guard enabled else { return }
+                    onTap()
+                }
+                .disabled(!enabled)
+
+            if let actionName = a11yActionName, !actionName.isEmpty {
+                interactive.accessibilityAction(named: Text(actionName)) {
+                    guard enabled else { return }
+                    onTap()
+                }
+            } else {
+                interactive
+            }
+        }
+    }
+
+    private struct OptionalPointingCursor: ViewModifier {
+        let token: String?
+        let enabled: Bool
+        let onHoverChanged: ((Bool) -> Void)?
+
+        @ViewBuilder
+        func body(content: Content) -> some View {
+            if let token {
+                content.pointingCursor(token, enabled: enabled, onHoverChanged: onHoverChanged)
+            } else if let onHoverChanged {
+                content.onHover { onHoverChanged($0 && enabled) }
+            } else {
+                content
+            }
+        }
+    }
+
+    private struct OptionalHelpModifier: ViewModifier {
+        let text: String
+
+        @ViewBuilder
+        func body(content: Content) -> some View {
+            if text.isEmpty {
+                content
+            } else {
+                content.help(text)
+            }
+        }
+    }
+
+    private struct KeyboardActivatableModifier: ViewModifier {
+        let enabled: Bool
+        let onActivate: () -> Void
+
+        @ViewBuilder
+        func body(content: Content) -> some View {
+            if #available(macOS 14.0, *) {
+                content
+                    .focusable(enabled)
+                    .focusEffectDisabled(true)
+                    .onKeyPress(keys: [.return, .space]) { _ in
+                        guard enabled else { return .ignored }
+                        onActivate()
+                        return .handled
+                    }
+            } else {
+                content
+            }
+        }
     }
 }
 
 struct OrbitalPlanDeck: View {
-    let quota: OAuthUsage
-    let geminiWeeklyLimits: [OAuthUsageLimit]
-    let claudeWeeklyLimits: [OAuthUsageLimit]
-    let hasGemini5h: Bool
-    let hasClaude5h: Bool
-    var gemini5hProjection: QuotaBurnProjection? = nil
-    var claude5hProjection: QuotaBurnProjection? = nil
-    var geminiWeeklyProjection: QuotaBurnProjection? = nil
-    var claudeWeeklyProjection: QuotaBurnProjection? = nil
+    let gemini5h: PlanWindowSummary?
+    let partner5h: PlanWindowSummary?
+    let geminiWeekly: [PlanWindowSummary]
+    let partnerWeekly: [PlanWindowSummary]
+    var now: Date = Date()
     var topologyDriver: ActiveTopologyDriver = .idle
+    var compact = false
 
     @Environment(\.localizer) private var loc
     @Environment(\.agyTheme) private var theme
 
     var body: some View {
-        let hasWeekly = !geminiWeeklyLimits.isEmpty || !claudeWeeklyLimits.isEmpty
+        let hasGemini5h = gemini5h != nil
+        let hasPartner5h = partner5h != nil
+        let hasWeekly = !geminiWeekly.isEmpty || !partnerWeekly.isEmpty
         VStack(spacing: 0) {
-            if hasGemini5h || hasClaude5h {
+            if hasGemini5h || hasPartner5h {
                 HStack(spacing: 0) {
-                    if hasGemini5h {
-                        OrbitalQuotaDial(indexTag: "05.1", title: stripLeadingIndexPrefix(loc("planGeminiFamily")), codes: "CRB · ARG · NEO",
-                                         usedPercent: quota.five_hour.displayPercent, resetAt: quota.fiveHourResetDate,
-                                         windowDurationSeconds: QuotaPaceLogic.fiveHourWindowSeconds, dialSeed: 11,
-                                         projection: gemini5hProjection, topologyDriver: topologyDriver)
-                            .frame(maxWidth: .infinity)
+                    if let g5 = gemini5h {
+                        OrbitalQuotaDial(
+                            indexTag: compact ? nil : "05.1",
+                            title: compact ? "GEMINI · 5H" : stripLeadingIndexPrefix(loc("planGeminiFamily")),
+                            codes: "CRB · ARG · NEO",
+                            usedPercent: g5.usedPercent,
+                            resetAt: g5.resetAt,
+                            windowDurationSeconds: g5.durationSeconds ?? QuotaPaceLogic.fiveHourWindowSeconds,
+                            dialSeed: 11,
+                            projection: g5.burnProjection,
+                            now: now,
+                            topologyDriver: topologyDriver,
+                            size: compact ? .compact : .standard
+                        )
+                        .frame(maxWidth: .infinity)
                     }
-                    if hasGemini5h && hasClaude5h { Rectangle().fill(theme.hairline.opacity(0.85)).frame(width: 1) }
-                    if hasClaude5h {
-                        OrbitalQuotaDial(indexTag: "05.2", title: stripLeadingIndexPrefix(loc("planClaudeFamily")), codes: "CLD · OTH",
-                                         usedPercent: quota.seven_day.displayPercent, resetAt: quota.sevenDayResetDate,
-                                         windowDurationSeconds: QuotaPaceLogic.fiveHourWindowSeconds, dialSeed: 29, useSecondaryAccent: true,
-                                         projection: claude5hProjection, topologyDriver: topologyDriver)
-                            .frame(maxWidth: .infinity)
+                    if hasGemini5h && hasPartner5h { Rectangle().fill(theme.hairline.opacity(0.85)).frame(width: 1) }
+                    if let p5 = partner5h {
+                        OrbitalQuotaDial(
+                            indexTag: compact ? nil : "05.2",
+                            title: compact ? "\(loc("planAGYPartnerShort")) · 5H" : stripLeadingIndexPrefix(loc("planClaudeFamily")),
+                            codes: "CLD · OTH",
+                            usedPercent: p5.usedPercent,
+                            resetAt: p5.resetAt,
+                            windowDurationSeconds: p5.durationSeconds ?? QuotaPaceLogic.fiveHourWindowSeconds,
+                            dialSeed: 29,
+                            useSecondaryAccent: true,
+                            projection: p5.burnProjection,
+                            now: now,
+                            topologyDriver: topologyDriver,
+                            size: compact ? .compact : .standard
+                        )
+                        .frame(maxWidth: .infinity)
                     }
                 }
                 .fixedSize(horizontal: false, vertical: true)
@@ -249,15 +293,27 @@ struct OrbitalPlanDeck: View {
             }
             if hasWeekly {
                 let items: [PlanVernierItem] =
-                    geminiWeeklyLimits.map {
-                        PlanVernierItem(title: "GEMINI · 7D", usedPercent: $0.displayPercent, resetAt: $0.resetDate,
-                                        windowDurationSeconds: QuotaPaceLogic.sevenDayWindowSeconds, useSecondaryAccent: false, projection: geminiWeeklyProjection)
+                    geminiWeekly.map {
+                        PlanVernierItem(
+                            title: "GEMINI · 7D",
+                            usedPercent: $0.usedPercent,
+                            resetAt: $0.resetAt,
+                            windowDurationSeconds: $0.durationSeconds,
+                            useSecondaryAccent: false,
+                            projection: $0.burnProjection
+                        )
                     }
-                    + claudeWeeklyLimits.map {
-                        PlanVernierItem(title: "CLAUDE · 7D", usedPercent: $0.displayPercent, resetAt: $0.resetDate,
-                                        windowDurationSeconds: QuotaPaceLogic.sevenDayWindowSeconds, useSecondaryAccent: true, projection: claudeWeeklyProjection)
+                    + partnerWeekly.map {
+                        PlanVernierItem(
+                            title: loc("planAGYPartnerWeeklyTitle"),
+                            usedPercent: $0.usedPercent,
+                            resetAt: $0.resetAt,
+                            windowDurationSeconds: $0.durationSeconds,
+                            useSecondaryAccent: true,
+                            projection: $0.burnProjection
+                        )
                     }
-                PlanWeeklyVernierStrip(items: items, topologyDriver: topologyDriver)
+                PlanWeeklyVernierStrip(items: items, now: now, topologyDriver: topologyDriver, compact: compact)
             }
         }
     }
@@ -266,10 +322,24 @@ struct OrbitalPlanDeck: View {
 // MARK: - Single Swiss Drafting Protractor Gauge
 
 struct OrbitalQuotaDial: View {
-    let indexTag: String, title: String, codes: String, usedPercent: Int, resetAt: Date?, windowDurationSeconds: TimeInterval, dialSeed: Int
+    enum Size {
+        case standard, compact
+
+        var canvasHeight: CGFloat {
+            switch self {
+            case .standard: return 132
+            case .compact: return 104
+            }
+        }
+    }
+
+    let indexTag: String?
+    let title: String, codes: String?, usedPercent: Int, resetAt: Date?, windowDurationSeconds: TimeInterval, dialSeed: Int
     var useSecondaryAccent: Bool = false
     var projection: QuotaBurnProjection? = nil
+    var now: Date = Date()
     var topologyDriver: ActiveTopologyDriver = .idle
+    var size: Size = .standard
 
     @Environment(\.localizer) private var loc
     @Environment(\.agyTheme) private var theme
@@ -279,49 +349,83 @@ struct OrbitalQuotaDial: View {
     @Environment(\.craftHapticsEnabled) private var hapticsEnabled
     @State private var isHovered = false
 
+    private var fallbackWindowLabel: String {
+        guard windowDurationSeconds.isFinite,
+              windowDurationSeconds > 0,
+              windowDurationSeconds <= PlanSummaryBuilder.maxFormattableDurationSeconds else {
+            return "—"
+        }
+        if QuotaPaceLogic.isWeeklyWindowDuration(windowDurationSeconds) {
+            return loc("planWindow7d")
+        }
+        if windowDurationSeconds == QuotaPaceLogic.fiveHourWindowSeconds {
+            return loc("planWindow5h")
+        }
+        let mins = Int((windowDurationSeconds / 60.0).rounded())
+        if mins.isMultiple(of: 1440) { return "\(mins / 1440)D" }
+        if mins.isMultiple(of: 60) { return "\(mins / 60)H" }
+        return "\(mins)M"
+    }
+
     var body: some View {
         let remaining = max(0, 100 - usedPercent), remFrac = max(0.0, min(1.0, Double(remaining) / 100.0))
         let dialAccent = quotaFamilyAccent(useSecondaryAccent: useSecondaryAccent, theme: theme)
         let status = quotaStatusColor(remaining: remaining, useSecondaryAccent: useSecondaryAccent, theme: theme)
-        let pace = QuotaPaceLogic.compute(usedPercent: usedPercent, resetAt: resetAt, windowDurationSeconds: windowDurationSeconds, now: Date())
+        let isWeekly = QuotaPaceLogic.isWeeklyWindowDuration(windowDurationSeconds)
+        let pace = QuotaPaceLogic.compute(usedPercent: usedPercent, resetAt: resetAt, windowDurationSeconds: windowDurationSeconds, now: now)
         let etaBadge = projection.flatMap {
-            formatQuotaBurnETABadge(projection: $0, driver: topologyDriver, includeDays: false, includeTopology: true)
+            formatQuotaBurnETABadge(projection: $0, driver: topologyDriver, includeDays: isWeekly, includeTopology: false)
         }
-        let helpTip = formatQuotaBurnTooltip(projection: projection, driver: topologyDriver, includeDays: false)
+        let helpTip = formatQuotaBurnTooltip(projection: projection, driver: topologyDriver, includeDays: isWeekly)
         let angles = InstrumentMath.orbitalGaugeAngles(remainingFraction: remFrac, paceExpectedRemainingFraction: pace?.expectedRemainingFraction, isOverPaceWarning: pace?.isOverPaceWarning == true)
         let artKey = TelemetryArtKey("orbitalDial",
                                      ints: [usedPercent, angles.paceAngle.map { Int(($0 / 0.04).rounded()) } ?? -999,
                                             pace?.isOverPaceWarning == true ? 1 : 0, dialSeed, useSecondaryAccent ? 1 : 0],
                                      theme: theme.cacheKey)
 
-        VStack(spacing: 4) {
-            VStack(alignment: .leading, spacing: 2) {
-                HStack(spacing: 5) {
-                    monoText(indexTag, 8, weight: .semibold, color: dialAccent.opacity(0.9))
-                    monoText(title, 8.5, weight: .medium, color: theme.inkPrimary, tracking: 0.6).lineLimit(1)
-                }
-                monoText(codes, 7.5, color: theme.inkMuted, tracking: 0.4).lineLimit(1)
+        let compact = size != .standard
+        let scale = size.canvasHeight / 132
+        VStack(spacing: compact ? 2 : 4) {
+            let labels = HStack(spacing: 5) {
+                if let indexTag { monoText(indexTag, 8, weight: .semibold, color: dialAccent.opacity(0.9)) }
+                monoText(title, 8.5, weight: .medium, color: theme.inkPrimary, tracking: compact ? 0.2 : 0.6).lineLimit(1)
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
+            let modelCodes = codes.map { monoText($0, 7.5, color: theme.inkMuted, tracking: 0.4).lineLimit(1) }
+            if codes == nil {
+                labels
+            } else if compact {
+                HStack(spacing: 4) {
+                    labels
+                    Spacer(minLength: 0)
+                    modelCodes
+                }
+                .minimumScaleFactor(0.85)
+            } else {
+                VStack(alignment: .leading, spacing: 2) {
+                    labels
+                    modelCodes
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
 
             ZStack {
-                CachedTelemetryArtwork(key: artKey, width: 152, height: 132) { protractorCanvas(remFrac: remFrac, angles: angles, statusColor: status) }
+                CachedTelemetryArtwork(key: artKey, width: 152 * scale, height: size.canvasHeight) { protractorCanvas(remFrac: remFrac, angles: angles, statusColor: status) }
                     .allowsHitTesting(false)
                 VStack(spacing: 1) {
                     HStack(alignment: .firstTextBaseline, spacing: 1.5) {
                         monoText("%", 10, weight: .light, color: .clear).accessibilityHidden(true)
-                        monoText("\(remaining)", remaining >= 100 ? 24 : 26, weight: .ultraLight, color: remaining < 30 ? status : theme.inkPrimary, tabular: true)
+                        monoText("\(remaining)", (remaining >= 100 ? 24 : 26) * scale, weight: .ultraLight, color: remaining < 30 ? status : theme.inkPrimary, tabular: true)
                             .contentTransition((isStaticRender || reduceMotion) ? .identity : .numericText())
                         monoText("%", 10, weight: .light, color: theme.inkSecondary)
                     }
                     monoText("LEFT", 7, color: theme.inkMuted, tracking: 1.0).padding(.leading, 1)
                 }
-                .offset(y: 7.5)
+                .offset(y: 7.5 * scale)
             }
-            .frame(height: 132)
+            .frame(height: size.canvasHeight)
 
             HStack(spacing: 4) {
-                monoText(resetAt.map { String(format: loc("planResetShortFmt"), formatQuotaResetDuration($0).uppercased()) } ?? loc("planWindow5h"),
+                monoText(resetAt.map { String(format: loc("planResetShortFmt"), formatQuotaResetDuration($0, now: now, includeDays: isWeekly).uppercased()) } ?? fallbackWindowLabel,
                          8, color: theme.inkMuted, tabular: true).lineLimit(1)
                 Spacer(minLength: 2)
                 if let proj = projection, let eta = etaBadge {
@@ -333,24 +437,32 @@ struct OrbitalQuotaDial: View {
                 }
             }
         }
-        .padding(.horizontal, 14).padding(.top, 11).padding(.bottom, 10)
-        .background(isHovered ? theme.surfaceRaised.opacity(theme.isDark ? 0.20 : 0.32) : Color.clear).contentShape(Rectangle())
-        .help(helpTip)
-        .onHover { inside in
-            guard isHovered != inside else { return }
-            isHovered = inside
-            if inside {
-                let warn = pace?.isOverPaceWarning == true || projection?.willExhaustBeforeReset == true || remaining < 30
-                CraftEngine.shared.perform(warn ? .orbitalDeficitWarn : .orbitalDialInspect, enabled: hapticsEnabled)
+        .padding(.horizontal, compact ? 9 : 14)
+        .padding(.top, compact ? 4 : 11).padding(.bottom, compact ? 4 : 10)
+        .background(isHovered ? theme.surfaceRaised.opacity(theme.isDark ? 0.20 : 0.32) : Color.clear)
+        .modifier(PlanStaticSafeHoverModifier(
+            isStaticRender: isStaticRender,
+            helpText: helpTip,
+            onHoverChanged: { inside in
+                guard isHovered != inside else { return }
+                isHovered = inside
+                if inside {
+                    let warn = pace?.isOverPaceWarning == true || projection?.willExhaustBeforeReset == true || remaining < 30
+                    CraftEngine.shared.perform(warn ? .orbitalDeficitWarn : .orbitalDialInspect, enabled: hapticsEnabled)
+                }
             }
-        }
+        ))
         .onChange(of: isPanelVisible) { if !$0 { isHovered = false } }
         .onDisappear { isHovered = false }
     }
 
     private func protractorCanvas(remFrac: Double, angles: OrbitalGaugeAngles, statusColor: Color) -> some View {
         Canvas { context, size in
-            drawProtractor(in: context, size: size, remFrac: remFrac, angles: angles, statusColor: statusColor)
+            // Keep the tick labels, projection marker and center lines in the same design space.
+            let scale = size.height / 132
+            context.scaleBy(x: scale, y: scale)
+            drawProtractor(in: context, size: CGSize(width: 152, height: 132),
+                           remFrac: remFrac, angles: angles, statusColor: statusColor)
         }
     }
 

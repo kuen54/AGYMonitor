@@ -106,7 +106,29 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    private var secondaryFocusResetWork: DispatchWorkItem?
+
     private func installObserversAndBindings() {
+        store.sessionStore.onSecondaryFocusWillActivate = { [weak self] in
+            guard let self = self else { return }
+            self.secondaryFocusResetWork.cancelAndClear()
+            self.dispatchPanel(.beginTransientSecondaryFocus)
+            // R2 P1-1: Bounded safety ceiling so an interrupted external activation can never leak the exemption.
+            self.secondaryFocusResetWork.schedule(after: 3.0) { [weak self] in
+                self?.dispatchPanel(.endTransientSecondaryFocus)
+            }
+        }
+        store.sessionStore.onSecondaryFocusDidFinish = { [weak self] didActivate in
+            guard let self = self else { return }
+            self.secondaryFocusResetWork.cancelAndClear()
+            if !didActivate {
+                self.dispatchPanel(.endTransientSecondaryFocus)
+            } else {
+                self.secondaryFocusResetWork.schedule(after: 0.45) { [weak self] in
+                    self?.dispatchPanel(.endTransientSecondaryFocus)
+                }
+            }
+        }
         let nc = NotificationCenter.default
         appObservers = [
             nc.addObserver(forName: NSMenu.didBeginTrackingNotification, object: nil, queue: .main) { [weak self] _ in
@@ -133,15 +155,27 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
         let liveTPS = store.sessionStore.$liveTPS.map { $0.shouldShowInMenuBar ? LiveTPSTracker.formatCompactTPS($0.currentTPS) : nil }.removeDuplicates()
         let sessionSig = store.sessionStore.$sessions
-            .map { "\($0.count)|\($0.contains { $0.status == .busy })|\($0.contains { $0.status == .waiting })" }
+            .map { sessions -> String in
+                let top = SessionLogic.topLevelSessions(sessions)
+                return "\(top.count)|\(top.contains { $0.status == .busy })|\(top.contains(where: \.needsAttention))"
+            }
             .removeDuplicates().combineLatest(liveTPS)
 
+        let planSig = Publishers.CombineLatest4(
+            store.$dataSources.map { ($0.selectedPlanSource, $0.enabledSourcesMask) }.removeDuplicates { $0 == $1 },
+            store.$sourceQuotaStates.removeDuplicates(),
+            store.$subscriptionQuota.removeDuplicates(),
+            store.$quotaClockRevision.removeDuplicates()
+        )
+
         cancellables = [
-            Publishers.CombineLatest4(store.$currentMonthData, store.$selectedTab, store.$language, store.$subscriptionQuota)
+            Publishers.CombineLatest4(store.$currentMonthData, store.$selectedTab, store.$language, planSig)
                 .combineLatest(store.$today, store.$menuBarMetric, store.$timeTodaySeconds).combineLatest(sessionSig).receive(on: RunLoop.main)
                 .sink { [weak self] _, pair in
-                    guard let self = self, self.store.canDisplayMenuBarValue else { return }
-                    let base = self.store.menuBarValue
+                    guard let self = self else { return }
+                    let published = self.menuBarAnchor.hasPublishedValue
+                    guard self.store.canDisplayMenuBarValue(hasPreviouslyPublished: published) else { return }
+                    let base = self.store.menuBarValue(hasPreviouslyPublished: published)
                     self.menuBarAnchor.updateValue(pair.1.map { "\(base) · \($0)" } ?? base)
                     if self.menuBarModel.text != self.menuBarAnchor.displayedText { self.menuBarModel.text = self.menuBarAnchor.displayedText }
                 },
@@ -509,6 +543,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        secondaryFocusResetWork.cancelAndClear()
         idleCacheTrimWork.cancelAndClear()
         cancellables.forEach { $0.cancel() }
         cancellables.removeAll()
@@ -530,6 +565,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         dispatchBrainWatcher(.wakeReceived)
         store.handleSystemWakeForUpdates()
         store.handleSystemWakeForCloudSync()
+        store.handleSystemWakeForQuota()
     }
 
     @objc private func handleStatusItemClick() {
@@ -565,11 +601,14 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             menu.addItem(parent)
         }
 
-        let waiting = store.sessionStore.sessions.filter { $0.status == .waiting }
+        let liveSnap = store.sessionStore.liveSnapshot
+        let waiting = liveSnap.topLevelSessions.filter(\.needsAttention)
         if !waiting.isEmpty {
             for s in waiting {
-                let title = store.sessionStore.titles[s.sessionId] ?? store.sessionStore.labels[s.cwd] ?? SessionLogic.basename(s.cwd)
-                addItem("▲ \(String(format: loc("jumpWaitingPrefix"), title))") { [weak self] in self?.store.sessionStore.jump(s) }
+                let title = liveSnap.titlesByKey[s.sessionKey] ?? liveSnap.labels[s.cwd] ?? SessionLogic.basename(s.cwd)
+                addItem("▲ \(String(format: loc("jumpWaitingPrefix"), title))") { [weak self] in
+                    self?.store.sessionStore.jump(sessionKey: s.sessionKey)
+                }
             }
             menu.addItem(.separator())
         }

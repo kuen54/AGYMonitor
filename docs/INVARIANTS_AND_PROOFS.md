@@ -277,7 +277,25 @@ Every counterexample below is a **genuine, reproducible violation of an implicit
 
 ---
 
-## 5. Verification Command & Reproducibility
+## 5. v3.4.0 Formal Proof Expansion (`AGYCore` + Multi-Harness & Security Invariants)
+
+As of **`v3.4.0`**, the executable verification suite expanded to **543 Swift tests across 40 suites** (including **45 formal proof tests** emitting **47 `FORMAL_METRIC` rows** with `0` violations, `0` unrecoverable states, and `0` truncations) plus **66 Python parity, symbolic, and style tests**:
+
+- **Domain 16 — Typed `SessionDeckMachine`, Targeted Replay & Notch Trigger-Source BFS Proofs** (`Tests/AGYCoreTests/FormalInvariantTests.swift`):
+  - Exhaustively explores typed `SessionKey` / `DelegationKey` selection, `.initialUnselected | .selected | .selectionInvalidated` lifecycle, single inline detail drawer mutual exclusion, `expandedMoreParents` scroll-target generation cancellation, immutable `DelegationActionFingerprint` staleness guards, and Notch trigger-source priority / 120s acoustic deduplication (`0` violations).
+- **Multi-Harness Authorization & Sandboxing Invariants**:
+  - Atomic lock-protected `(enabledSources, sourceAuthEpoch)` revocation via `ExternalAuthGuard.runCritical` across `SessionMonitor`, `SessionReplayService`, `UsageStore`, and `ExternalUsageScanner`.
+  - Read-only `DelegationTailReader` sandbox: canonical `<delegationsDir>/jobs/<safeJobId>/` containment ignoring untrusted JSON `jobDir`, `O_NOFOLLOW` symlink rejection, `O_NONBLOCK` + `S_IFREG` FIFO/socket rejection, `<= 24 KiB` bounded tail reads, and round isolation.
+  - Strict `codex://threads/<threadId>` deep-link validator rejecting synthetic temporary IDs, path traversal (`..`, `/`), query/fragment injection (`?`, `#`, `%`), whitespace, and control characters.
+- **UTC Archive v7 & Native Scan Cache v4**:
+  - Persisted optional `utcIntervals` & `extraTimeLayers` preserving DST fall-back 25h / spring-forward 23h and ±2-day date-line migrations (`Pago Pago ↔ Kiritimati`), plus non-cascading two-phase local/Cloud Sync persistence with `dirtyPendingMonths` retry.
+  - Scan cache `v4` (`scan-cache-v4.bin`) exact `stem` + byte-level `memcmp` verification on DB/WAL snapshots and `.abortIOError` guard preventing WAL-only `> 32 KiB` `SQLITE_IOERR` fallback to `immutable=1`.
+- **Instrument Geometry & Palette Proofs**:
+  - `InstrumentMath.magneticSnapDayPosition` deadzone locking (`|u| <= 0.34`), monotone smoothstep transition pull, and exact midpoint crossover continuity; `Tests/test_agent_source_style.py` proving OpenAI 6-petal Blossom `.winding`/`.evenOdd` & `flippedForCoreAnimation` parity and pairwise distinctness across all 21 Studio Theme variants (`7 presets × Light/Dark/Notch`).
+
+---
+
+## 6. Verification Command & Reproducibility
 
 ```bash
 # Run full project verification gate (Info.plist lint + py_compile + all Python & Swift suites)

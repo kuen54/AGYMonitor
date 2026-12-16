@@ -40,11 +40,15 @@ struct TelemetryStepper: View {
 
 struct PanelHeightKey: Hashable, Sendable {
     let tab: DisplayTab, visualMode: TelemetryVisualMode, timeRange: TimeRange?, isCurrentMonth: Bool, periodScope: UsagePeriodScope?
-    let contentPhase: Int, sessionDeckMode: SessionDeckMode, sessionFilter: SessionStatusFilter, sessionBucket: Int, replayBucket: Int, monthWeekRows: Int
+    let contentPhase: Int, sessionDeckMode: SessionDeckMode, replayBucket: Int, monthWeekRows: Int
+    let liveLayoutSignature: LiveLayoutSignature?
+    let hasLiveJumpHint: Bool
+    let hasReplayTargetNotice: Bool
     let hasDrillDown: Bool
     let enabledSourcesMask: Int
     let usageFilterRaw: String
-    let planSourceRaw: String
+    let planBucket: PlanFlatLayoutBucket?
+    let planDisclosureExpanded: Bool
 
     static func isReplayTransientLoading(_ s: ReplayStoreState) -> Bool {
         s.timelinePhase.isLoading || (s.indexPhase.isLoading && s.missions.isEmpty && s.timelinePhase.timeline == nil)
@@ -56,18 +60,46 @@ struct PanelHeightKey: Hashable, Sendable {
         return s.timelinePhase.isLoading ? max(prev, 1) : 0
     }
 
+    static func defaultLiveLayoutSignature(
+        for snapshot: LiveSessionSnapshot,
+        availableListHeightPt: Double? = nil,
+        usesLargeTypeForChildren: Bool = false
+    ) -> LiveLayoutSignature {
+        LiveProjection.build(
+            resolution: snapshot.resolution,
+            labels: snapshot.labels,
+            doneUnseenKeys: snapshot.doneUnseenKeys,
+            filter: .all,
+            availableListHeightPt: availableListHeightPt,
+            usesLargeTypeForChildren: usesLargeTypeForChildren
+        ).layoutSignature
+    }
+
     static func replayContentPhase(for s: ReplayStoreState) -> Int { (isReplayTransientLoading(s) || s.activeReplay != nil) ? 0 : 1 }
-    var shouldPersistToMemory: Bool { contentPhase == 0 && !hasDrillDown && !(tab == .session && sessionDeckMode == .live && sessionFilter != .all) }
+    var shouldPersistToMemory: Bool {
+        contentPhase == 0
+            && !hasDrillDown
+            && !planDisclosureExpanded
+            && !(tab == .session && sessionDeckMode == .live && (hasLiveJumpHint || liveLayoutSignature?.shouldPersistSharedHeight == false))
+            && !(tab == .session && sessionDeckMode == .blackBox && hasReplayTargetNotice)
+    }
 
     static func make(
         store: UsageStore, tabOverride: DisplayTab? = nil, timeRangeOverride: TimeRange? = nil,
-        sessionDeckModeOverride: SessionDeckMode? = nil, sessionFilterOverride: SessionStatusFilter? = nil,
-        liveSessionBucketOverride: Int? = nil, replayBucketOverride: Int? = nil, replayContentPhaseOverride: Int? = nil
+        sessionDeckModeOverride: SessionDeckMode? = nil,
+        liveLayoutSignatureOverride: LiveLayoutSignature? = nil,
+        liveHasJumpHintOverride: Bool? = nil,
+        liveAvailableListHeightPt: Double? = nil,
+        liveUsesLargeTypeForChildren: Bool = false,
+        replayBucketOverride: Int? = nil, replayContentPhaseOverride: Int? = nil,
+        replayHasTargetNoticeOverride: Bool? = nil
     ) -> PanelHeightKey {
         let tab = tabOverride ?? store.selectedTab, range = timeRangeOverride ?? store.timeRange
         let isCurMo = (tab == .cost || tab == .tokens) ? store.isCurrentMonth : (tab == .time ? (range == .year || store.isCurrentMonth) : true)
         let deckMode: SessionDeckMode = tab == .session ? (sessionDeckModeOverride ?? store.sessionStore.deckMode) : .live
         let isLive = (tab == .session && deckMode == .live), isBB = (tab == .session && deckMode == .blackBox)
+
+        let planBucket: PlanFlatLayoutBucket? = (tab == .subscription) ? store.activePlanLayoutBucket : nil
 
         let phase: Int = {
             switch tab {
@@ -83,23 +115,31 @@ struct PanelHeightKey: Hashable, Sendable {
                     }
                 }
                 return (store.isCurrentMonth ? store.effectiveCurrentMonthPhase.value?.time != nil : store.effectiveHistoricalMonthPhase.value?.time != nil) ? 0 : 1
-            case .subscription: return store.activePlanQuotaPhase.snapshot != nil ? 0 : 1
+            case .subscription: return planBucket?.contentPhase ?? 1
             case .session:      return isBB ? (replayContentPhaseOverride ?? replayContentPhase(for: store.sessionStore.replayState)) : 0
             }
         }()
+
+        let liveSig: LiveLayoutSignature? = isLive
+            ? (liveLayoutSignatureOverride ?? defaultLiveLayoutSignature(for: store.sessionStore.liveSnapshot, availableListHeightPt: liveAvailableListHeightPt, usesLargeTypeForChildren: liveUsesLargeTypeForChildren))
+            : nil
+        let liveHint: Bool = isLive ? (liveHasJumpHintOverride ?? (store.sessionStore.jumpHint != nil)) : false
+        let replayNotice: Bool = isBB ? (replayHasTargetNoticeOverride ?? (store.sessionStore.activeReplayTargetNotice != nil)) : false
 
         return PanelHeightKey(
             tab: tab, visualMode: store.visualMode, timeRange: tab == .time ? range : nil, isCurrentMonth: isCurMo,
             periodScope: (isCurMo && (tab == .cost || tab == .tokens)) ? store.selectedPeriodScope : nil,
             contentPhase: phase, sessionDeckMode: deckMode,
-            sessionFilter: isLive ? (sessionFilterOverride ?? .all) : .all,
-            sessionBucket: isLive ? (liveSessionBucketOverride ?? min(store.sessionStore.sessions.count, 6)) : 0,
             replayBucket: isBB ? (replayBucketOverride ?? replayBucket(for: store.sessionStore.replayState)) : 0,
             monthWeekRows: (tab == .time && range == .month) ? TimeLogic.weeksOfMonth(year: store.viewingYear, month: store.viewingMonth).count : 0,
+            liveLayoutSignature: liveSig,
+            hasLiveJumpHint: liveHint,
+            hasReplayTargetNotice: replayNotice,
             hasDrillDown: (tab == .cost || tab == .tokens) && store.costDrillDown.isExpanded,
             enabledSourcesMask: store.dataSources.enabledSourcesMask,
-            usageFilterRaw: (store.dataSources.hasMultipleSources && (tab == .cost || tab == .tokens)) ? store.dataSources.usageFilter.rawValue : "",
-            planSourceRaw: (store.dataSources.hasMultipleSources && tab == .subscription) ? store.dataSources.selectedPlanSource.rawValue : ""
+            usageFilterRaw: (store.dataSources.hasMultipleSources && (tab == .cost || tab == .tokens || tab == .time)) ? store.dataSources.usageFilter.rawValue : "",
+            planBucket: planBucket,
+            planDisclosureExpanded: tab == .subscription && store.isPlanAuthDisclosureExpanded
         )
     }
 }
@@ -124,10 +164,11 @@ private enum PopoverHeightMemory {
 }
 
 private struct ReplayLayoutSignal: Equatable {
-    let isTransientLoading: Bool, settledBucket: Int, settledContentPhase: Int
+    let isTransientLoading: Bool, settledBucket: Int, settledContentPhase: Int, hasTargetNotice: Bool
     init(state: ReplayStoreState) {
         let loading = PanelHeightKey.isReplayTransientLoading(state)
         self.isTransientLoading = loading
+        self.hasTargetNotice = (state.targetNotice != nil)
         if loading {
             settledBucket = 0
             settledContentPhase = 0
@@ -150,49 +191,65 @@ struct PopoverView: View {
     var onClose: (() -> Void)? = nil
 
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.sizeCategory) private var sizeCategory
     @Environment(\.telemetryStaticRender) private var isStaticRender
     @Environment(\.popoverHostScreenHeight) private var popoverHostScreenHeight
     @Environment(\.notchViewModel) private var notchVM
     @State private var heightState: PanelHeightState<PanelHeightKey>
     @State private var tabTransition: TabTransitionState<DisplayTab>
     @State private var sessionDeckMode: SessionDeckMode
-    @State private var liveSessionBucket: Int
-    @State private var activeLiveFilter: SessionStatusFilter = .all
+    @State private var liveLayoutSignature: LiveLayoutSignature
+    @State private var liveHasJumpHint: Bool
     @State private var replayLayoutBucket: Int
     @State private var replayContentPhase: Int
+    @State private var replayHasTargetNotice: Bool
     @State private var isReplayLoading: Bool
     @State private var latestContentHeights: [PanelHeightKey: CGFloat] = [:]
     @State private var reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
     @StateObject private var shortcutMonitor = PopoverKeyboardShortcutMonitor()
 
     private static let canonicalTabOrder: [DisplayTab] = [.cost, .tokens, .time, .session, .subscription]
+    private static let maxLocalHeightCacheEntries = 64
 
     init(store: UsageStore, onQuit: @escaping () -> Void, onClose: (() -> Void)? = nil) {
         self.store = store
         _updateService = ObservedObject(wrappedValue: store.updateService)
         self.onQuit = onQuit
         self.onClose = onClose
-        let tab = store.selectedTab, deckMode = store.sessionStore.deckMode, liveBucket = min(store.sessionStore.sessions.count, 6)
+        let tab = store.selectedTab, deckMode = store.sessionStore.deckMode
+        let liveSig = PanelHeightKey.defaultLiveLayoutSignature(for: store.sessionStore.liveSnapshot)
+        let liveHint = (store.sessionStore.jumpHint != nil)
         let replay = store.sessionStore.replayState, rBucket = PanelHeightKey.replayBucket(for: replay), rPhase = PanelHeightKey.replayContentPhase(for: replay)
-        let initialKey = PanelHeightKey.make(store: store, tabOverride: tab, sessionDeckModeOverride: deckMode, sessionFilterOverride: .all,
-                                             liveSessionBucketOverride: liveBucket, replayBucketOverride: rBucket, replayContentPhaseOverride: rPhase)
+        let rNotice = (replay.targetNotice != nil)
+        let initialKey = PanelHeightKey.make(store: store, tabOverride: tab, sessionDeckModeOverride: deckMode,
+                                             liveLayoutSignatureOverride: liveSig, liveHasJumpHintOverride: liveHint,
+                                             replayBucketOverride: rBucket, replayContentPhaseOverride: rPhase,
+                                             replayHasTargetNoticeOverride: rNotice)
         _heightState = State(initialValue: PanelHeightState(initialKey: initialKey, defaultHeight: 460.0, memory: PopoverHeightMemory.snapshot()))
         _tabTransition = State(initialValue: TabTransitionState(initial: tab))
         _sessionDeckMode = State(initialValue: deckMode)
-        _liveSessionBucket = State(initialValue: liveBucket)
+        _liveLayoutSignature = State(initialValue: liveSig)
+        _liveHasJumpHint = State(initialValue: liveHint)
         _replayLayoutBucket = State(initialValue: rBucket)
         _replayContentPhase = State(initialValue: rPhase)
+        _replayHasTargetNotice = State(initialValue: rNotice)
         _isReplayLoading = State(initialValue: PanelHeightKey.isReplayTransientLoading(replay))
     }
 
     private func heightKey(
-        tab: DisplayTab? = nil, sessionDeckMode deck: SessionDeckMode? = nil, sessionFilter filter: SessionStatusFilter? = nil,
-        liveSessionBucket live: Int? = nil, replayBucket rBucket: Int? = nil, replayContentPhase rPhase: Int? = nil
+        tab: DisplayTab? = nil, sessionDeckMode deck: SessionDeckMode? = nil,
+        liveLayoutSignature liveSig: LiveLayoutSignature? = nil, liveHasJumpHint liveHint: Bool? = nil,
+        replayBucket rBucket: Int? = nil, replayContentPhase rPhase: Int? = nil,
+        replayHasTargetNotice rNotice: Bool? = nil
     ) -> PanelHeightKey {
         PanelHeightKey.make(
             store: store, tabOverride: tab ?? tabTransition.activeId, sessionDeckModeOverride: deck ?? sessionDeckMode,
-            sessionFilterOverride: filter ?? activeLiveFilter, liveSessionBucketOverride: live ?? liveSessionBucket,
-            replayBucketOverride: rBucket ?? replayLayoutBucket, replayContentPhaseOverride: rPhase ?? replayContentPhase
+            liveLayoutSignatureOverride: liveSig ?? liveLayoutSignature,
+            liveHasJumpHintOverride: liveHint ?? liveHasJumpHint,
+            liveAvailableListHeightPt: liveAvailableListHeightPt,
+            liveUsesLargeTypeForChildren: usesLargeTypeForChildren,
+            replayBucketOverride: rBucket ?? replayLayoutBucket, replayContentPhaseOverride: rPhase ?? replayContentPhase,
+            replayHasTargetNoticeOverride: rNotice ?? replayHasTargetNotice
         )
     }
 
@@ -213,6 +270,12 @@ struct PopoverView: View {
             isNotch: isNotch, notchClosedHeight: Double(notchVM?.closedNotchSize.height ?? 32), hasUpdateBanner: updateService.state.bannerDisplay != .none
         ))
     }
+    /// Available Live list viewport height after subtracting fixed filter strip (30pt) and Instrument Radar (190pt) (P1-6).
+    private var liveAvailableListHeightPt: Double {
+        let chromePt: Double = 30.0 + (store.visualMode == .instrument ? 190.0 : 0.0)
+        return max(120.0, Double(maxContentHeight) - chromePt)
+    }
+    private var usesLargeTypeForChildren: Bool { sizeCategory.isAccessibilityCategory || sizeCategory >= .extraLarge }
     private var headerAccessoryTransitionId: String {
         switch tabTransition.activeId {
         case .cost, .tokens: return "monthStepper"
@@ -232,8 +295,11 @@ struct PopoverView: View {
             TelemetryTabBar(items: visibleTabs, selection: $store.selectedTab, sessionStore: store.sessionStore, loc: loc)
 
             ZStack(alignment: .top) {
-                ScrollView(showsIndicators: scrollable) {
-                    tabContent(for: activeTab, key: activeKey).frame(maxWidth: .infinity, alignment: .top)
+                ScrollViewReader { scrollProxy in
+                    ScrollView(showsIndicators: scrollable) {
+                        tabContent(for: activeTab, key: activeKey, scrollProxy: scrollProxy)
+                            .frame(maxWidth: .infinity, alignment: .top)
+                    }
                 }
                 .id("\(activeTab.rawValue)-\(activeTab == .session ? sessionDeckMode.rawValue : "")")
                 .transition(TelemetryMotion.tabContentTransition(direction: tabTransition.direction, isNotch: isNotch, reduceMotion: reduceMotion))
@@ -255,9 +321,12 @@ struct PopoverView: View {
             if store.isPanelVisible { CraftEngine.shared.perform(.tabDetent, enabled: instrumentHapticsEnabled) }
             var next = tabTransition
             next.transition(to: nextTab, in: Self.canonicalTabOrder)
-            if nextTab != .session || tabTransition.activeId != .session { activeLiveFilter = .all }
+            if nextTab != .session || tabTransition.activeId != .session {
+                liveLayoutSignature = PanelHeightKey.defaultLiveLayoutSignature(for: store.sessionStore.liveSnapshot, availableListHeightPt: liveAvailableListHeightPt, usesLargeTypeForChildren: usesLargeTypeForChildren)
+                liveHasJumpHint = (store.sessionStore.jumpHint != nil)
+            }
             tabTransition = next
-            applyPanelHeightSwitch(to: heightKey(tab: nextTab, sessionFilter: .all))
+            applyPanelHeightSwitch(to: heightKey(tab: nextTab))
         }
         .onChange(of: store.visualMode) { nextMode in
             applyPanelHeightSwitch(to: currentHeightKey)
@@ -272,23 +341,30 @@ struct PopoverView: View {
             if store.isPanelVisible && store.selectedTab == .time { CraftEngine.shared.perform(.tabDetent, enabled: instrumentHapticsEnabled) }
         }
         .onChange(of: currentHeightKey) { applyPanelHeightSwitch(to: $0) }
-        .onReceive(store.sessionStore.$sessions.map { min($0.count, 6) }.removeDuplicates()) { b in
-            liveSessionBucket = b
-            if tabTransition.activeId == .session && sessionDeckMode == .live { applyPanelHeightSwitch(to: heightKey(liveSessionBucket: b)) }
+        .onReceive(store.sessionStore.$liveSnapshot.removeDuplicates()) { snap in
+            // While away from Live tab, pre-seed the default .all signature with current host viewport height.
+            if tabTransition.activeId != .session || sessionDeckMode != .live {
+                let sig = PanelHeightKey.defaultLiveLayoutSignature(for: snap, availableListHeightPt: liveAvailableListHeightPt, usesLargeTypeForChildren: usesLargeTypeForChildren)
+                if liveLayoutSignature != sig { liveLayoutSignature = sig }
+            }
         }
         .onReceive(store.sessionStore.$deckMode.removeDuplicates()) { mode in
             sessionDeckMode = mode
-            if mode != .live { activeLiveFilter = .all }
+            if mode != .live {
+                liveLayoutSignature = PanelHeightKey.defaultLiveLayoutSignature(for: store.sessionStore.liveSnapshot, availableListHeightPt: liveAvailableListHeightPt, usesLargeTypeForChildren: usesLargeTypeForChildren)
+                liveHasJumpHint = false
+            }
             if tabTransition.activeId == .session {
-                applyPanelHeightSwitch(to: heightKey(sessionDeckMode: mode, sessionFilter: mode == .live ? activeLiveFilter : .all))
+                applyPanelHeightSwitch(to: heightKey(sessionDeckMode: mode))
             }
         }
         .onReceive(store.sessionStore.$replayState.map(ReplayLayoutSignal.init).removeDuplicates()) { s in
             isReplayLoading = s.isTransientLoading
             replayLayoutBucket = s.isTransientLoading ? max(replayLayoutBucket, 1) : s.settledBucket
             replayContentPhase = s.isTransientLoading ? 0 : s.settledContentPhase
+            replayHasTargetNotice = s.hasTargetNotice
             if tabTransition.activeId == .session && sessionDeckMode == .blackBox {
-                applyPanelHeightSwitch(to: heightKey(replayBucket: replayLayoutBucket, replayContentPhase: replayContentPhase))
+                applyPanelHeightSwitch(to: heightKey(replayBucket: replayLayoutBucket, replayContentPhase: replayContentPhase, replayHasTargetNotice: replayHasTargetNotice))
             }
         }
         .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification)) { _ in
@@ -313,6 +389,9 @@ struct PopoverView: View {
         guard !(tabTransition.activeId == .session && sessionDeckMode == .blackBox && isReplayLoading) else { return }
         for (key, h) in heights where h.isFinite && h > 1 {
             if let existing = latestContentHeights[key], abs(existing - h) <= 0.5 { continue }
+            if latestContentHeights[key] == nil && latestContentHeights.count >= Self.maxLocalHeightCacheEntries {
+                latestContentHeights = latestContentHeights.filter { $0.key == activeKey }
+            }
             latestContentHeights[key] = h
         }
         guard let next = heights[activeKey], next.isFinite, next > 1 else { return }
@@ -346,7 +425,7 @@ struct PopoverView: View {
     }
 
     @ViewBuilder
-    private func tabContent(for tab: DisplayTab, key: PanelHeightKey) -> some View {
+    private func tabContent(for tab: DisplayTab, key: PanelHeightKey, scrollProxy: ScrollViewProxy) -> some View {
         Group {
             switch tab {
             case .time: TimeTabView(store: store)
@@ -359,18 +438,33 @@ struct PopoverView: View {
                             visualMode: store.visualMode,
                             isActiveTab: store.selectedTab == .session,
                             showSourceBadges: store.dataSources.hasMultipleSources,
-                            onClose: onClose
-                        ) { f in
-                            guard activeLiveFilter != f else { return }
-                            activeLiveFilter = f
-                            if tabTransition.activeId == .session && sessionDeckMode == .live { applyPanelHeightSwitch(to: heightKey(sessionFilter: f)) }
-                        }
+                            availableListHeightPt: liveAvailableListHeightPt,
+                            onClose: onClose,
+                            onLayoutSignatureChange: { sig, hasHint in
+                                guard liveLayoutSignature != sig || liveHasJumpHint != hasHint else { return }
+                                liveLayoutSignature = sig
+                                liveHasJumpHint = hasHint
+                                if tabTransition.activeId == .session && sessionDeckMode == .live {
+                                    applyPanelHeightSwitch(to: heightKey(liveLayoutSignature: sig, liveHasJumpHint: hasHint))
+                                }
+                            },
+                            onRequestScrollToRow: { targetRow in
+                                guard !isStaticRender else { return }
+                                if reduceMotion {
+                                    scrollProxy.scrollTo(targetRow, anchor: .center)
+                                } else {
+                                    withAnimation(.easeOut(duration: 0.16)) {
+                                        scrollProxy.scrollTo(targetRow, anchor: .center)
+                                    }
+                                }
+                            }
+                        )
                     case .subscription: SubscriptionView(store: store)
                     case .cost, .tokens, .time:
                         UsageOverviewSection(
                             store: store,
                             metricOverride: tab,
-                            gitOutcomes: store.workspaceGitOutcomes,
+                            gitOutcomes: store.activeWorkspaceGitOutcomes,
                             drillDownPhase: store.costDrillDown.phase,
                             onToggleDay: { store.toggleDayDrillDown(day: $0, daily: $1) },
                             onToggleWorkspace: { store.toggleWorkspaceDrillDown($0) },
@@ -413,21 +507,19 @@ struct PopoverView: View {
         case .time:
             if store.timeRange == .year {
                 TelemetryStepper(label: String(store.viewingTimeYear), canDecrement: true,
-                                 canIncrement: store.viewingTimeYear < AppDate.gregorian.component(.year, from: Date()),
+                                 canIncrement: store.viewingTimeYear < store.currentCalendarYear,
                                  onDecrement: { store.navigateTimeYear(offset: -1) }, onIncrement: { store.navigateTimeYear(offset: 1) })
             } else { monthStepper }
         case .session: LiveHeaderCountView(sessionStore: store.sessionStore)
         case .subscription:
-            let activePlanSrc: AgentSource = store.dataSources.hasMultipleSources ? store.dataSources.selectedPlanSource : .antigravity
-            let tier = store.activePlanQuotaPhase.snapshot?.planTier
-                ?? (activePlanSrc == .antigravity ? store.subscriptionQuota?.planTier : nil)
-            if let badge = formatPlanTierBadge(tier) {
-                let c = theme.isMultiColorSpectrum ? theme.accent : theme.accentSecondary
-                HStack(spacing: 4) {
-                    if activePlanSrc == .antigravity {
+            if !store.dataSources.hasMultipleSources {
+                let tier = store.effectiveQuotaPhase(for: .antigravity).snapshot?.planTier ?? store.subscriptionQuota?.planTier
+                if let badge = formatPlanTierBadge(tier) {
+                    let c = theme.isMultiColorSpectrum ? theme.accent : theme.accentSecondary
+                    HStack(spacing: 4) {
                         LogoShape().fill(c).frame(width: 8, height: 8)
+                        monoText(badge, 9.5, weight: .bold, color: c).lineLimit(1)
                     }
-                    monoText(badge, 9.5, weight: .bold, color: c).lineLimit(1)
                 }
             }
         }
@@ -447,7 +539,11 @@ struct PopoverView: View {
                 Rectangle().fill(theme.hairline).frame(width: 1, height: 11)
                 OptionsMenu(store: store, loc: loc, onClose: onClose)
                 Rectangle().fill(theme.hairline).frame(width: 1, height: 11)
-                ToolbarIconButton(systemName: "arrow.clockwise", helpText: loc("refresh"), isSpinning: store.isLoading) { store.refresh(force: true) }
+                ToolbarIconButton(
+                    systemName: "arrow.clockwise",
+                    helpText: store.dataSources.hasMultipleSources ? loc("refreshAllSources") : loc("refresh"),
+                    isSpinning: store.isLoading
+                ) { store.refresh(force: true) }
                 Rectangle().fill(theme.hairline).frame(width: 1, height: 11)
                 ToolbarIconButton(systemName: "power", helpText: loc("quit"), action: onQuit)
             }
@@ -456,20 +552,24 @@ struct PopoverView: View {
     }
 
     private var statusText: some View {
-        HStack(spacing: 6) {
+        let label: String? = {
+            if store.isLoading { return nil }
+            if store.selectedTab == .subscription {
+                return store.activePlanUpdatedAt.map { String(format: loc("updated"), timeAgo($0, loc)).uppercased() }
+            }
+            if !store.isCurrentMonth && [.cost, .tokens, .time].contains(store.selectedTab) {
+                return loc("cachedData").uppercased()
+            }
+            return store.lastUpdate.map { String(format: loc("updated"), timeAgo($0, loc)).uppercased() }
+        }()
+        return HStack(spacing: 6) {
             if store.isLoading {
                 Circle().fill(theme.accent).frame(width: 4.5, height: 4.5)
                 monoText(loc("syncing"), 9.5, weight: .semibold, color: theme.accent)
-            } else {
-                let subUpdatedAt = store.activePlanUpdatedAt
-                let label: String? = (store.selectedTab == .subscription && subUpdatedAt != nil)
-                    ? String(format: loc("updated"), timeAgo(subUpdatedAt!, loc)).uppercased()
-                    : ((!store.isCurrentMonth && [.cost, .tokens, .time].contains(store.selectedTab))
-                       ? loc("cachedData").uppercased()
-                       : store.lastUpdate.map { String(format: loc("updated"), timeAgo($0, loc)).uppercased() })
-                if let label { monoText(label, 9, weight: .medium, color: theme.inkSecondary) }
+            } else if let label {
+                monoText(label, 9, weight: .medium, color: theme.inkSecondary)
             }
-            monoText("· ⌘R · ⌘T · ⌘I · ⌘E", 8.5, weight: .medium, color: theme.inkMuted)
+            monoText((store.isLoading || label != nil) ? "· ⌘R · ⌘T · ⌘I · ⌘E" : "⌘R · ⌘T · ⌘I · ⌘E", 8.5, weight: .medium, color: theme.inkMuted)
         }
     }
 }
@@ -527,7 +627,6 @@ private final class PopoverKeyboardShortcutMonitor: ObservableObject {
             if !store.dismissActiveDrillDownIfNeeded() { onClose?() }
             return true
         }
-
         guard mods == .command, let key = event.charactersIgnoringModifiers?.lowercased() else { return false }
         switch key {
         case "1": selectTab(0, store: store)
@@ -542,6 +641,7 @@ private final class PopoverKeyboardShortcutMonitor: ObservableObject {
         case "i": store.toggleVisualMode()
         case "e":
             onClose?()
+            _ = store.prepareSpecimenExport(year: store.viewingYear, month: store.viewingMonth)
             SpecimenWindowController.shared.present(store: store)
         default:
             return false
@@ -569,8 +669,9 @@ private struct LiveHeaderTagView: View {
     @Environment(\.agyTheme) private var theme
 
     var body: some View {
-        let waiting = sessionStore.sessions.filter { $0.status == .waiting }.count
-        let busy = sessionStore.sessions.filter { $0.status == .busy }.count
+        let topLevel = sessionStore.topLevelSessions
+        let waiting = topLevel.filter(\.needsAttention).count
+        let busy = topLevel.filter { $0.status == .busy }.count
         if waiting > 0 {
             DiamondTagBadge(text: String(format: loc("waitTagFmt"), waiting), color: theme.signalAmber, fontSize: 8.5, tracking: 0.4)
                 .contentShape(Rectangle()).onTapGesture(perform: onTap)

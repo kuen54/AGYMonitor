@@ -789,7 +789,7 @@ if !geminiDir.isEmpty {
     }
     out["swift_native_scanner_cold"] = ["median_ms": rCold.medianMs, "min_ms": rCold.minMs, "digest": rCold.digest]
 
-    // Prime scan-cache-v3.bin once, then benchmark warm cached scans
+    // Prime scan-cache-v4.bin once, then benchmark warm cached scans
     let cacheFile = (cacheDir as NSString).appendingPathComponent(NativeUsageScanner.scanCacheFileName)
     try? FileManager.default.removeItem(atPath: cacheFile)
     _ = scanner.scanRange(

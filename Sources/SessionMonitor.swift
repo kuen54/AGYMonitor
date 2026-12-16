@@ -14,15 +14,27 @@ struct SessionTarget: Equatable {
 }
 
 struct SessionScan: Equatable {
+    var scannedAt: Double = 0
     var sessions: [SessionInfo]
+    var resolution: DelegationResolution = .empty
     var labels: [String: String]
     var anyDoneUnseen = false
     var doneUnseenIds: Set<String> = []
+    var doneUnseenKeys: Set<SessionKey> = []
     var targets: [String: SessionTarget] = [:]
+    var targetsByKey: [SessionKey: SessionTarget] = [:]
     var titles: [String: String] = [:]
+    var titlesByKey: [SessionKey: String] = [:]
     var instructions: [String: String] = [:]
+    var instructionsByKey: [SessionKey: String] = [:]
     var contextSnapshots: [String: SessionContextSnapshot] = [:]
+    var contextSnapshotsByKey: [SessionKey: SessionContextSnapshot] = [:]
     var liveTPS: LiveTPSSnapshot = .idle
+    var enabledSources: Set<AgentSource> = [.antigravity]
+    var sourceAuthEpoch: UInt64 = 0
+    var rawObservedSessions: [SessionInfo] = []
+    var delegationManifests: [DelegationManifestRecord] = []
+    var alivePids: Set<Int> = []
     static let empty = SessionScan(sessions: [], labels: [:])
 }
 
@@ -32,17 +44,27 @@ final class SessionMonitor {
     private typealias SubFile = (size: Int64, mtime: Double, record: SubagentRecord?)
 
     private let onChange: (SessionScan) -> Void
-    private let homeDir = NSHomeDirectory(), envDataDir: String?
+    private let homeDir: String, envDataDir: String?
     private let queue = DispatchQueue(label: "com.kuen54.AGYMonitor.sessions", qos: .utility)
+
+    private struct SourceAuthSnapshot: Equatable {
+        var enabledSources: Set<AgentSource>
+        var epoch: UInt64
+    }
 
     private let fsWatcher = FSWatcher(), runGenLock = NSLock()
     private var fsCoalesceWork: DispatchWorkItem?, pollTimer: DispatchSourceTimer?
     private var lifecycle = SessionMonitorLifecycleState(), activeRunGeneration = 0, pendingStopCount = 0, isMonitorRunning = false
 
     private var lastScan: SessionScan?
-    private var enabledSources: Set<AgentSource> = [.antigravity]
+    private var sourceAuth = SourceAuthSnapshot(enabledSources: [.antigravity], epoch: 0)
+    /// Optional diagnostic/test hooks (nil in production; zero overhead when unset).
+    var onAfterAGYPhaseBeforeExternal: (() -> Void)?
+    var onExternalIOAttempt: ((AgentSource, String, String) -> Void)?
     private var labelCache: [String: String] = [:], transcriptCache: [String: TranscriptCacheEntry] = [:]
+    private var codexTitles = SessionLogic.CodexLiveTitleCache()
     private var codexSessionCache: [String: CodexSessionCacheEntry] = [:]
+    private var delegationManifestCache: [String: (size: Int64, mtime: Double, record: DelegationManifestRecord?)] = [:]
     private var claudeTranscriptCache: [String: ClaudeTranscriptCacheEntry] = [:]
     private var claudeTranscriptGlobMiss: [String: Double] = [:]
     private static let claudeTranscriptGlobRetry: TimeInterval = 20.0
@@ -54,9 +76,9 @@ final class SessionMonitor {
     private var cachedDBRows: [String: ConvMeta] = [:], cachedDBHealthy = false
     private var cachedJSONStamp: (mtime: Double, size: Int64) = (0, -1), cachedJSONRows: [String: ConvMeta] = [:]
     private var cachedMergedMeta: [String: ConvMeta] = [:], mergedMetaDirty = true
-    private var targetCache: [String: (pid: Int, target: SessionTarget)] = [:]
+    private var targetCache: [SessionKey: (pid: Int, target: SessionTarget)] = [:]
     private var terminalInfoCache: [String: (bundleId: String?, name: String?)] = [:], ttyDevCache: [dev_t: String] = [:]
-    private var doneUnseenState = DoneUnseenState(), tpsTracker = LiveTPSTracker()
+    private var doneUnseenState = DoneUnseenKeyedState(), tpsTracker = LiveTPSTracker()
     private var hasRelievedInitialMemory = false
 
     private struct TranscriptCacheEntry {
@@ -107,7 +129,8 @@ final class SessionMonitor {
         var chatGPTApp, codexApp: (pid: Int, bundlePath: String)?
     }
 
-    init(sessionsDir: String? = nil, projectsDir: URL? = nil, onChange: @escaping (SessionScan) -> Void) {
+    init(sessionsDir: String? = nil, projectsDir: URL? = nil, homeDir: String = NSHomeDirectory(), onChange: @escaping (SessionScan) -> Void) {
+        self.homeDir = homeDir
         self.onChange = onChange
         envDataDir = projectsDir?.path
         _ = sessionsDir
@@ -130,24 +153,62 @@ final class SessionMonitor {
         }
     }
 
-    private func canPublishOnMain(generation: Int) -> Bool { runGenLock.withLock { isMonitorRunning && activeRunGeneration == generation } }
+    private func currentSourceAuth() -> SourceAuthSnapshot {
+        runGenLock.withLock { sourceAuth }
+    }
+
+    private func currentAuthEpoch() -> UInt64 {
+        runGenLock.withLock { sourceAuth.epoch }
+    }
+
+    private func isScanCurrent(generation: Int, authEpoch: UInt64, requiring source: AgentSource? = nil) -> Bool {
+        runGenLock.withLock {
+            guard isMonitorRunning && activeRunGeneration == generation && sourceAuth.epoch == authEpoch else {
+                return false
+            }
+            if let source, !sourceAuth.enabledSources.contains(source) {
+                return false
+            }
+            return true
+        }
+    }
+
+    private func canPublishOnMain(generation: Int, authEpoch: UInt64) -> Bool {
+        isScanCurrent(generation: generation, authEpoch: authEpoch)
+    }
+
     func start() { queue.async { [weak self] in self?.dispatchLifecycle(.start(now: Date())) } }
     func setActive(_ active: Bool) { queue.async { [weak self] in self?.dispatchLifecycle(.setActive(active, now: Date())) } }
 
-    func setEnabledSources(_ sources: Set<AgentSource>) {
+    func setEnabledSources(_ sources: Set<AgentSource>, authEpoch: UInt64? = nil) {
         var normalized = sources
         normalized.insert(.antigravity)
+        let (nextEpoch, changed): (UInt64, Bool) = runGenLock.withLock {
+            let prevSources = sourceAuth.enabledSources
+            let e = authEpoch ?? (sourceAuth.epoch &+ 1)
+            sourceAuth = SourceAuthSnapshot(enabledSources: normalized, epoch: e)
+            return (e, prevSources != normalized)
+        }
         queue.async { [weak self] in
-            guard let self = self, self.enabledSources != normalized else { return }
-            self.enabledSources = normalized
+            guard let self = self else { return }
             if !normalized.contains(.codex) {
                 self.codexSessionCache.removeAll(keepingCapacity: false)
+                self.codexTitles = .init()
+                self.targetCache = self.targetCache.filter { $0.key.source != .codex }
             }
             if !normalized.contains(.claudeCode) {
                 self.claudeTranscriptCache.removeAll(keepingCapacity: false)
                 self.claudeTranscriptGlobMiss.removeAll(keepingCapacity: false)
+                self.targetCache = self.targetCache.filter { $0.key.source != .claudeCode }
             }
-            guard self.lifecycle.isStarted else { return }
+            if changed || authEpoch != nil {
+                self.lastScan = nil
+                // R3 P1-1: Reset aggregate TPS tracker & cwd label cache on source auth change so
+                // disabled external TPS peaks/sparklines & cwd paths never resurface on the next AGY scan.
+                self.tpsTracker.reset()
+                self.labelCache.removeAll(keepingCapacity: false)
+            }
+            guard self.lifecycle.isStarted, self.currentAuthEpoch() == nextEpoch else { return }
             self.dispatchLifecycle(.reconcileWatchedDirs(self.existingWatchCandidateDirs()))
             self.performScan()
         }
@@ -165,39 +226,59 @@ final class SessionMonitor {
     func trimIdleCaches() {
         queue.async { [weak self] in
             guard let self = self else { return }
-            let liveIds = Set(self.lastScan?.sessions.map(\.sessionId) ?? [])
-            self.transcriptCache = self.transcriptCache.filter { liveIds.contains($0.key) }
-            self.conversationDBCache = self.conversationDBCache.filter { liveIds.contains($0.key) }
-            self.annotationCache = self.annotationCache.filter { liveIds.contains($0.key) }
-            self.swarmCache = self.swarmCache.filter { liveIds.contains($0.key) }
-            self.subagentDirCache = self.subagentDirCache.filter { liveIds.contains($0.key) }
-            if !self.enabledSources.contains(.codex) {
+            let liveSessions = self.lastScan?.sessions ?? []
+            let liveAgyIds = Set(liveSessions.lazy.filter { $0.source == .antigravity }.map(\.sessionId))
+            let liveCodexIds = Set(liveSessions.lazy.filter { $0.source == .codex }.map(\.sessionId))
+            let liveClaudeIds = Set(liveSessions.lazy.filter { $0.source == .claudeCode }.map(\.sessionId))
+            self.transcriptCache = self.transcriptCache.filter { liveAgyIds.contains($0.key) }
+            self.conversationDBCache = self.conversationDBCache.filter { liveAgyIds.contains($0.key) }
+            self.annotationCache = self.annotationCache.filter { liveAgyIds.contains($0.key) }
+            self.swarmCache = self.swarmCache.filter { liveAgyIds.contains($0.key) }
+            self.subagentDirCache = self.subagentDirCache.filter { liveAgyIds.contains($0.key) }
+            let enabled = self.currentSourceAuth().enabledSources
+            if !enabled.contains(.codex) {
                 self.codexSessionCache.removeAll(keepingCapacity: false)
+                self.codexTitles = .init()
             } else {
                 self.codexSessionCache = self.codexSessionCache.filter { entry in
-                    entry.value.summary.sessionId.map(liveIds.contains) ?? false
+                    entry.value.summary.sessionId.map(liveCodexIds.contains) ?? false
                 }
             }
-            if !self.enabledSources.contains(.claudeCode) {
+            if !enabled.contains(.claudeCode) {
                 self.claudeTranscriptCache.removeAll(keepingCapacity: false)
                 self.claudeTranscriptGlobMiss.removeAll(keepingCapacity: false)
             } else {
-                self.claudeTranscriptCache = self.claudeTranscriptCache.filter { liveIds.contains($0.key) }
-                self.claudeTranscriptGlobMiss = self.claudeTranscriptGlobMiss.filter { liveIds.contains($0.key) }
+                self.claudeTranscriptCache = self.claudeTranscriptCache.filter { liveClaudeIds.contains($0.key) }
+                self.claudeTranscriptGlobMiss = self.claudeTranscriptGlobMiss.filter { liveClaudeIds.contains($0.key) }
             }
             _ = sqlite3_release_memory(Int32.max)
             malloc_zone_pressure_relief(nil, 0)
         }
     }
 
-    func markSeen(sessionId: String) {
+    func markSeen(sessionKey: SessionKey) {
         queue.async { [weak self] in
-            guard let self = self, self.lifecycle.isStarted, self.doneUnseenState.markSeen(sessionId), var scan = self.lastScan else { return }
-            scan.doneUnseenIds = self.doneUnseenState.ids
+            guard let self = self, self.lifecycle.isStarted, self.doneUnseenState.markSeen(sessionKey), var scan = self.lastScan else { return }
+            scan.doneUnseenKeys = self.doneUnseenState.keys
+            scan.doneUnseenIds = self.doneUnseenState.legacyIds
             scan.anyDoneUnseen = self.doneUnseenState.anyUnseen
             self.lastScan = scan
             let gen = self.lifecycle.runGeneration
-            DispatchQueue.main.async { [weak self] in if self?.canPublishOnMain(generation: gen) == true { self?.onChange(scan) } }
+            let epoch = scan.sourceAuthEpoch
+            DispatchQueue.main.async { [weak self] in if self?.canPublishOnMain(generation: gen, authEpoch: epoch) == true { self?.onChange(scan) } }
+        }
+    }
+
+    func markSeen(sessionId: String) {
+        queue.async { [weak self] in
+            guard let self = self, self.lifecycle.isStarted, self.doneUnseenState.markSeenLegacy(sessionId), var scan = self.lastScan else { return }
+            scan.doneUnseenKeys = self.doneUnseenState.keys
+            scan.doneUnseenIds = self.doneUnseenState.legacyIds
+            scan.anyDoneUnseen = self.doneUnseenState.anyUnseen
+            self.lastScan = scan
+            let gen = self.lifecycle.runGeneration
+            let epoch = scan.sourceAuthEpoch
+            DispatchQueue.main.async { [weak self] in if self?.canPublishOnMain(generation: gen, authEpoch: epoch) == true { self?.onChange(scan) } }
         }
     }
 
@@ -232,11 +313,16 @@ final class SessionMonitor {
 
     private func existingWatchCandidateDirs() -> [String] {
         let convs = [AGYSurface.desktop, .ide].map { (AGYLocator.surfaceRoot(home: homeDir, surface: $0) as NSString).appendingPathComponent("conversations") }
-        var dirs = [AGYLocator.surfaceRoot(home: homeDir, surface: .cli)] + AGYLocator.brainDirs(home: homeDir, envDataDir: envDataDir) + convs
-        if enabledSources.contains(.codex) {
+        let delegDir = AGYLocator.delegationsDir(
+            home: homeDir,
+            envDelegationsDir: AGYLocator.resolvedDelegationsEnvDir(environment: ProcessInfo.processInfo.environment)
+        )
+        let enabled = currentSourceAuth().enabledSources
+        var dirs = [AGYLocator.surfaceRoot(home: homeDir, surface: .cli), delegDir] + AGYLocator.brainDirs(home: homeDir, envDataDir: envDataDir) + convs
+        if enabled.contains(.codex) {
             dirs.append(AGYLocator.codexSessionsDir(home: homeDir, envCodexHome: ProcessInfo.processInfo.environment["CODEX_HOME"]))
         }
-        if enabledSources.contains(.claudeCode) {
+        if enabled.contains(.claudeCode) {
             let envClaude = ProcessInfo.processInfo.environment["CLAUDE_CONFIG_DIR"]
             dirs.append(AGYLocator.claudeSessionsDir(home: homeDir, envConfigDir: envClaude))
             dirs.append(AGYLocator.claudeProjectsDir(home: homeDir, envConfigDir: envClaude))
@@ -255,14 +341,20 @@ final class SessionMonitor {
 
     private func performScan(now: Double = Date().timeIntervalSince1970) {
         let gen = lifecycle.runGeneration
-        guard lifecycle.isStarted, canPublishOnMain(generation: gen) else { return }
-        let scan: SessionScan = autoreleasepool {
-            var s = computeScan(now: now)
+        let (canStart, authSnap): (Bool, SourceAuthSnapshot) = runGenLock.withLock {
+            (isMonitorRunning && activeRunGeneration == gen, sourceAuth)
+        }
+        guard lifecycle.isStarted, canStart else { return }
+        let scanOpt: SessionScan? = autoreleasepool {
+            guard var s = computeScan(now: now, generation: gen, authSnapshot: authSnap) else { return nil }
+            guard isScanCurrent(generation: gen, authEpoch: authSnap.epoch) else { return nil }
             doneUnseenState.step(sessions: s.sessions, now: now)
-            s.doneUnseenIds = doneUnseenState.ids
+            s.doneUnseenKeys = doneUnseenState.keys
+            s.doneUnseenIds = doneUnseenState.legacyIds
             s.anyDoneUnseen = doneUnseenState.anyUnseen
             return s
         }
+        guard let scan = scanOpt, isScanCurrent(generation: gen, authEpoch: authSnap.epoch) else { return }
         if !hasRelievedInitialMemory {
             hasRelievedInitialMemory = true
             _ = sqlite3_release_memory(Int32.max)
@@ -270,7 +362,7 @@ final class SessionMonitor {
         }
         if scan != lastScan {
             lastScan = scan
-            DispatchQueue.main.async { [weak self] in if self?.canPublishOnMain(generation: gen) == true { self?.onChange(scan) } }
+            DispatchQueue.main.async { [weak self] in if self?.canPublishOnMain(generation: gen, authEpoch: authSnap.epoch) == true { self?.onChange(scan) } }
         }
         dispatchLifecycle(.scanCompleted(liveCount: scan.sessions.count, anyBusy: scan.sessions.contains { $0.status == .busy } || scan.liveTPS.isWorking))
         dispatchLifecycle(.reconcileWatchedDirs(existingWatchCandidateDirs()))
@@ -290,11 +382,11 @@ final class SessionMonitor {
         return (true, (isRunningMeta(m) && ageMs < 15 * 60 * 1000) || (app != nil && m.stepCount > 0 && ageMs >= 0 && ageMs < 2 * 3600 * 1000), app?.pid ?? 0)
     }
 
-    private func computeScan(now: Double) -> SessionScan {
+    private func computeScan(now: Double, generation: Int, authSnapshot: SourceAuthSnapshot) -> SessionScan? {
         let nowMs = now * 1000.0, nativeSnap = snapshotProcTableNative()
         let procTable = !nativeSnap.table.isEmpty ? nativeSnap.table : SessionLogic.parseProcTable(ProcessRunner.run("/bin/ps", ["-Ao", "pid=,ppid=,tty=,comm="])?.output ?? "")
         let procStartTimes = nativeSnap.startTimes
-        let running = discoverRunningProcesses(procTable: procTable), cliFacts = inspectCLIProcesses(pids: running.agyPids)
+        let running = discoverRunningProcesses(procTable: procTable, enabledSources: authSnapshot.enabledSources), cliFacts = inspectCLIProcesses(pids: running.agyPids)
         var cliLockOwners: [String: (pid: Int, cwd: String)] = [:], locklessCLIs: [(pid: Int, cwd: String)] = []
         for pid in running.agyPids.sorted() {
             guard let fact = cliFacts[pid] else { continue }
@@ -426,10 +518,17 @@ final class SessionMonitor {
             candidates.append(Candidate(id: "proc-\(item.pid)", pid: item.pid, cwd: item.cwd, surface: "antigravity-cli", meta: nil))
         }
 
-        // Resolve status, titles, instructions, context & TPS telemetry
-        var built: [SessionInfo] = [], titles: [String: String] = [:], instructions: [String: String] = [:], contextSnaps: [String: SessionContextSnapshot] = [:]
+        // Resolve status, titles, instructions, context & TPS telemetry (keyed strictly by SessionKey!)
+        var built: [SessionInfo] = []
+        var titlesByKey: [SessionKey: String] = [:]
+        var instructionsByKey: [SessionKey: String] = [:]
+        var contextSnapsByKey: [SessionKey: SessionContextSnapshot] = [:]
         var busyForTPS = Set<String>(), samplesBySession: [String: [OutputTokenSample]] = [:], genBySession: [String: LiveGeneratingStep] = [:], hintBySession: [String: String] = [:]
         var activeBusyWorkers = Set<String>(), liveIds = Set<String>()
+
+        func tpsKey(source: AgentSource, rawId: String) -> String {
+            source == .antigravity ? rawId : "\(source.rawValue)\u{001F}\(rawId)"
+        }
 
         func recordTelemetry(_ sid: String, _ tx: TranscriptCacheEntry?, _ db: ConversationDBTelemetry?) {
             busyForTPS.insert(sid)
@@ -441,6 +540,7 @@ final class SessionMonitor {
 
         for c in candidates {
             liveIds.insert(c.id)
+            let agyKey = SessionKey(source: .antigravity, rawId: c.id)
             let synth = c.id.hasPrefix("proc-"), tx = synth ? nil : (preloadedTx[c.id] ?? readCachedTranscript(sessionId: c.id))
             let hasWorkers = swarmBusyCoords.contains(c.id)
             let rootDB = synth ? nil : (preloadedDB[c.id] ?? readCachedConversationDBTelemetry(sessionId: c.id, modelHint: tx?.tailSummary.latestModel, maxActivityAgeForOpen: nil, now: now))
@@ -470,7 +570,7 @@ final class SessionMonitor {
                 let cacheHit = tx?.tailSummary.latestCacheHitRatio ?? rootDB?.latestCacheHitRatio
                 let lastPlannerAt = rootDB?.lastPlannerCompletedAt ?? tx?.tailSummary.lastPlannerTimestamp
                 let compactions = max(rootDB?.compactionCount ?? 0, tx?.tailSummary.checkpointCount ?? 0)
-                contextSnaps[c.id] = SessionContextSnapshot.make(
+                contextSnapsByKey[agyKey] = SessionContextSnapshot.make(
                     model: modelStr, usedTokens: used, cacheHitRatio: cacheHit,
                     runtimeContextLimit: rootDB?.runtimeContextLimit,
                     lastPlannerTurnAt: lastPlannerAt, now: Date(timeIntervalSince1970: now),
@@ -487,9 +587,11 @@ final class SessionMonitor {
                 let (wtx, wdb) = childState(wid)
                 recordTelemetry(wid, wtx, wdb)
             }
-            if let t = AITitleReader.resolveTitle(annotation: synth ? nil : cachedAnnotationTitle(sessionId: c.id), dbTitle: c.meta?.title.trimmingCharacters(in: .whitespacesAndNewlines), swarmTitle: swarmTitles[c.id], fallbacks: [tx?.title]) { titles[c.id] = t }
-            if let inst = tx?.instruction, !inst.isEmpty { instructions[c.id] = inst }
-            else if let prev = TranscriptParse.cleaned(c.meta?.preview), !prev.isEmpty { instructions[c.id] = prev }
+            if let t = AITitleReader.resolveTitle(annotation: synth ? nil : cachedAnnotationTitle(sessionId: c.id), dbTitle: c.meta?.title.trimmingCharacters(in: .whitespacesAndNewlines), swarmTitle: swarmTitles[c.id], fallbacks: [tx?.title]) {
+                titlesByKey[agyKey] = t
+            }
+            if let inst = tx?.instruction, !inst.isEmpty { instructionsByKey[agyKey] = inst }
+            else if let prev = TranscriptParse.cleaned(c.meta?.preview), !prev.isEmpty { instructionsByKey[agyKey] = prev }
 
             let txSec = tx?.tailSummary.lastStepAt.map(\.timeIntervalSince1970) ?? tx?.mtime ?? 0
             let bestMs = max(c.meta?.updatedAtMs ?? 0, max(txSec, rootDB?.lastObservedActivityAt ?? 0) * 1000)
@@ -500,7 +602,8 @@ final class SessionMonitor {
                 startedAt: validMs, updatedAt: validMs, statusUpdatedAt: validMs, version: nil, kind: "interactive",
                 entrypoint: c.surface == AGYSurface.cli.rawValue ? "cli" : c.surface, surface: c.surface,
                 waitingToolName: resolved.waitingToolName, hasError: resolved.hasError, faultReason: resolved.faultReason,
-                swarmWorkerCount: swarmWorkers
+                swarmWorkerCount: swarmWorkers,
+                liveActivity: status == .busy ? tx?.tailSummary.liveActivity : nil
             ))
         }
 
@@ -511,41 +614,108 @@ final class SessionMonitor {
             recordTelemetry(cid, ctx, cdb)
         }
 
-        // Optional read-only external harness discovery (ONLY when enabled!)
-        if enabledSources.contains(.codex) {
+        // Read lightweight AGY delegations directory (read-only, stat-cached) so AGY -> Codex
+        // badges, radar links, and takeover commands work even before ~/.codex ledger opt-in.
+        let delegationManifests = loadCachedDelegationManifests()
+        let alivePids = Set(procTable.keys)
+        let activeDelegationManifests = SessionLogic.latestDelegations(delegationManifests).filter {
+            $0.childSource == .codex && SessionLogic.isManifestLiveActive($0, alivePids: alivePids, now: now)
+        }
+
+        onAfterAGYPhaseBeforeExternal?()
+        guard isScanCurrent(generation: generation, authEpoch: authSnapshot.epoch) else { return nil }
+
+        var codexSummaries: [String: SessionLogic.CodexLiveSessionSummary] = [:]
+        // Optional read-only external harness discovery (ONLY when enabled AND auth epoch is still current!)
+        if authSnapshot.enabledSources.contains(.codex) {
+            let isCodexCurrent: () -> Bool = { [self] in
+                self.isScanCurrent(generation: generation, authEpoch: authSnapshot.epoch, requiring: .codex)
+            }
+            guard isCodexCurrent() else { return nil }
             collectCodexSessions(
                 pids: running.codexPids,
                 procTable: procTable,
+                procStartTimes: procStartTimes,
+                activeManifests: activeDelegationManifests,
                 now: now,
+                isCurrent: isCodexCurrent,
                 built: &built,
-                titles: &titles,
-                instructions: &instructions,
-                contextSnaps: &contextSnaps,
-                busyForTPS: &busyForTPS,
-                samplesBySession: &samplesBySession,
-                hintBySession: &hintBySession
+                summaries: &codexSummaries
             )
-        } else if !codexSessionCache.isEmpty {
+            guard isScanCurrent(generation: generation, authEpoch: authSnapshot.epoch) else { return nil }
+        } else if !currentSourceAuth().enabledSources.contains(.codex), !codexSessionCache.isEmpty {
             codexSessionCache.removeAll(keepingCapacity: false)
         }
 
-        if enabledSources.contains(.claudeCode) {
+        var claudeTPSBySession: [String: (samples: [OutputTokenSample], modelHint: String?)] = [:]
+        if authSnapshot.enabledSources.contains(.claudeCode) {
+            let isClaudeCurrent: () -> Bool = { [self] in
+                self.isScanCurrent(generation: generation, authEpoch: authSnapshot.epoch, requiring: .claudeCode)
+            }
+            guard isClaudeCurrent() else { return nil }
             collectClaudeSessions(
                 claudePids: running.claudePids,
                 procTable: procTable,
                 procStartTimes: procStartTimes,
                 now: now,
+                isCurrent: isClaudeCurrent,
                 built: &built,
-                titles: &titles,
-                instructions: &instructions,
-                contextSnaps: &contextSnaps,
-                busyForTPS: &busyForTPS,
-                samplesBySession: &samplesBySession,
-                hintBySession: &hintBySession
+                titlesByKey: &titlesByKey,
+                instructionsByKey: &instructionsByKey,
+                contextSnapsByKey: &contextSnapsByKey,
+                claudeTPSBySession: &claudeTPSBySession
             )
-        } else if !claudeTranscriptCache.isEmpty || !claudeTranscriptGlobMiss.isEmpty {
+            guard isScanCurrent(generation: generation, authEpoch: authSnapshot.epoch) else { return nil }
+        } else if !currentSourceAuth().enabledSources.contains(.claudeCode),
+                  (!claudeTranscriptCache.isEmpty || !claudeTranscriptGlobMiss.isEmpty) {
             claudeTranscriptCache.removeAll(keepingCapacity: false)
             claudeTranscriptGlobMiss.removeAll(keepingCapacity: false)
+        }
+
+        let rawResolution = SessionLogic.reconcileDelegationsDetailed(
+            sessions: built,
+            manifests: delegationManifests,
+            alivePids: alivePids,
+            authorizedOrphanSources: authSnapshot.enabledSources.subtracting([.antigravity]),
+            now: now
+        )
+        // Resolve metadata and TPS ONLY after delegation reconciliation (P1-5: draining/waiting/faulted
+        // Claude or Codex sessions never pollute live TPS!).
+        let activeByJob = Dictionary(uniqueKeysWithValues: activeDelegationManifests.map { ($0.jobId, $0) })
+        for s in rawResolution.sessions {
+            let sk = s.sessionKey
+            let sid = s.sessionId
+            if let t = s.title, !t.isEmpty, titlesByKey[sk] == nil { titlesByKey[sk] = t }
+            let isDraining = rawResolution.drainingChildKeys.contains(sk)
+            if s.source == .claudeCode {
+                if !isDraining && s.status == .busy && !s.hasError, let cTps = claudeTPSBySession[sid] {
+                    let tk = tpsKey(source: .claudeCode, rawId: sid)
+                    busyForTPS.insert(tk)
+                    if !cTps.samples.isEmpty { samplesBySession[tk] = cTps.samples }
+                    if let m = cTps.modelHint, !m.isEmpty { hintBySession[tk] = m }
+                }
+                continue
+            }
+            guard s.source == .codex, let sum = codexSummaries[sid] else { continue }
+            if let title = codexTitles.resolve(sessionId: sid, parsedTitle: sum.title) {
+                titlesByKey[sk] = title
+            }
+            if let inst = sum.instruction { instructionsByKey[sk] = inst }
+            let model = sum.model ?? s.delegationJobId.flatMap { activeByJob[$0]?.model }
+            if let used = sum.contextUsedTokens {
+                contextSnapsByKey[sk] = SessionContextSnapshot.make(
+                    model: model ?? "gpt-codex", usedTokens: used, cacheHitRatio: sum.cacheHitRatio,
+                    runtimeContextLimit: sum.contextWindowTokens,
+                    lastPlannerTurnAt: sum.lastModelResponseAt.map(Date.init(timeIntervalSince1970:)),
+                    now: Date(timeIntervalSince1970: now), isLive: true
+                )
+            }
+            if !isDraining && s.status == .busy && !s.hasError {
+                let tk = tpsKey(source: .codex, rawId: sid)
+                busyForTPS.insert(tk)
+                if !sum.recentOutputSamples.isEmpty { samplesBySession[tk] = sum.recentOutputSamples }
+                if let model { hintBySession[tk] = model }
+            }
         }
 
         let retained = liveIds.union(activeBusyWorkers).union(candChildren).union(probedLockless)
@@ -555,9 +725,68 @@ final class SessionMonitor {
         swarmCache = swarmCache.filter { liveOrRecentRoots.contains($0.key) }
         subagentDirCache = subagentDirCache.filter { enqueued.contains($0.key) }
 
+        guard isScanCurrent(generation: generation, authEpoch: authSnapshot.epoch) else { return nil }
         let liveTPS = tpsTracker.update(busySessionIds: busyForTPS, subagentIds: activeBusyWorkers, samplesBySession: samplesBySession, generatingBySession: genBySession, modelHintBySession: hintBySession, now: now)
-        let ordered = SessionLogic.dedupBySessionId(built).sorted { $0.cwd != $1.cwd ? $0.cwd < $1.cwd : $0.sessionId < $1.sessionId }
-        return SessionScan(sessions: ordered, labels: resolveLabels(for: ordered), targets: gatherTargets(for: ordered, procTable: procTable, running: running), titles: titles, instructions: instructions, contextSnapshots: contextSnaps, liveTPS: liveTPS)
+        let ordered = SessionLogic.dedupBySessionKey(rawResolution.sessions).sorted {
+            if $0.cwd != $1.cwd { return $0.cwd < $1.cwd }
+            if $0.source != $1.source { return $0.source.rawValue < $1.source.rawValue }
+            return $0.sessionId < $1.sessionId
+        }
+        let orderedResolution = DelegationResolution(
+            sessions: ordered,
+            originalParentStates: rawResolution.originalParentStates,
+            originalParentActivities: rawResolution.originalParentActivities,
+            originalParentWaitReasons: rawResolution.originalParentWaitReasons,
+            delegationsByParent: rawResolution.delegationsByParent,
+            orphanDelegations: rawResolution.orphanDelegations,
+            itemByKey: rawResolution.itemByKey,
+            itemByChildSessionKey: rawResolution.itemByChildSessionKey,
+            orphanBySessionKey: rawResolution.orphanBySessionKey,
+            drainingChildKeys: rawResolution.drainingChildKeys,
+            observedSessionKeys: rawResolution.observedSessionKeys,
+            syntheticSessionKeys: rawResolution.syntheticSessionKeys
+        )
+        // R3 P0-2: Only gather interactive OS/TTY targets for real observed pre-reconciliation sessions
+        // (never inheriting a supervisor PID's terminal target onto a synthetic manifest placeholder!).
+        let observedForTargets = ordered.filter {
+            rawResolution.observedSessionKeys.contains($0.sessionKey)
+                && !rawResolution.syntheticSessionKeys.contains($0.sessionKey)
+        }
+        let targetsByKey = gatherTargets(for: observedForTargets, procTable: procTable, running: running)
+        let rawIdCounts = Dictionary(ordered.map { ($0.sessionId, 1) }, uniquingKeysWith: +)
+        func projectUnambiguous<V>(_ map: [SessionKey: V]) -> [String: V] {
+            var out: [String: V] = [:]
+            for (k, v) in map where (rawIdCounts[k.rawId] ?? 0) <= 1 {
+                out[k.rawId] = v
+            }
+            return out
+        }
+        func projectBestEffort<V>(_ map: [SessionKey: V]) -> [String: V] {
+            var out: [String: V] = [:]
+            for (k, v) in map where k.source != .antigravity { out[k.rawId] = v }
+            for (k, v) in map where k.source == .antigravity { out[k.rawId] = v }
+            return out
+        }
+        return SessionScan(
+            scannedAt: now,
+            sessions: ordered,
+            resolution: orderedResolution,
+            labels: resolveLabels(for: ordered),
+            targets: projectUnambiguous(targetsByKey),
+            targetsByKey: targetsByKey,
+            titles: projectBestEffort(titlesByKey),
+            titlesByKey: titlesByKey,
+            instructions: projectBestEffort(instructionsByKey),
+            instructionsByKey: instructionsByKey,
+            contextSnapshots: projectBestEffort(contextSnapsByKey),
+            contextSnapshotsByKey: contextSnapsByKey,
+            liveTPS: liveTPS,
+            enabledSources: authSnapshot.enabledSources,
+            sourceAuthEpoch: authSnapshot.epoch,
+            rawObservedSessions: built,
+            delegationManifests: delegationManifests,
+            alivePids: alivePids
+        )
     }
 
     // MARK: - Native Darwin libproc Discovery (+ lsof fallback)
@@ -608,7 +837,7 @@ final class SessionMonitor {
         return name
     }
 
-    private func discoverRunningProcesses(procTable: [Int: SessionLogic.ProcRow]) -> RunningSurfaceApps {
+    private func discoverRunningProcesses(procTable: [Int: SessionLogic.ProcRow], enabledSources: Set<AgentSource>) -> RunningSurfaceApps {
         var out = RunningSurfaceApps()
         let wantCodex = enabledSources.contains(.codex)
         let wantClaude = enabledSources.contains(.claudeCode)
@@ -641,14 +870,16 @@ final class SessionMonitor {
         return cwd.isEmpty ? nil : cwd
     }
 
-    private func inspectCodexProcesses(pids: [Int], codexSessionsDir: String) -> [Int: (cwd: String, jsonlPaths: [String])] {
-        guard !pids.isEmpty else { return [:] }
+    private func inspectCodexProcesses(pids: [Int], codexSessionsDir: String, isCurrent: () -> Bool) -> [Int: (cwd: String, jsonlPaths: [String])] {
+        guard !pids.isEmpty, isCurrent() else { return [:] }
         let vnodeSz = Int32(MemoryLayout<proc_vnodepathinfo>.stride)
         let fdStride = MemoryLayout<proc_fdinfo>.stride
         let vfdSz = Int32(MemoryLayout<vnode_fdinfowithpath>.stride)
         var facts: [Int: (cwd: String, jsonlPaths: [String])] = [:]
 
         for pid in pids {
+            guard isCurrent() else { return [:] }
+            onExternalIOAttempt?(.codex, "proc", "pid:\(pid)")
             let cPid = pid_t(pid)
             var vnode = proc_vnodepathinfo()
             let cwd: String = (proc_pidinfo(cPid, PROC_PIDVNODEPATHINFO, 0, &vnode, vnodeSz) == vnodeSz)
@@ -681,103 +912,182 @@ final class SessionMonitor {
         return facts
     }
 
-    private func readCachedCodexSession(at path: String) -> CodexSessionCacheEntry? {
+    private func readCachedCodexSession(at path: String, isCurrent: () -> Bool) -> CodexSessionCacheEntry? {
+        guard isCurrent() else { return nil }
+        onExternalIOAttempt?(.codex, "file", path)
         guard let st = AppFS.stat(path), !st.isDir, st.size > 0 else { return nil }
         if let hit = codexSessionCache[path], hit.size == st.size, hit.mtime == st.mtime { return hit }
-        guard let ht = AppFS.readHeadTailData(at: path, headBytes: 32 * 1024, tailBytes: 256 * 1024) else { return nil }
+        guard isCurrent() else { return nil }
+        // On first observation the prompt may already be outside both live slices.
+        // Do a bounded wider head read once, then keep the normal polling budget.
+        let previous = codexSessionCache[path]
+        let priorSize = previous?.size ?? 0
+        let cold = priorSize > st.size || (priorSize <= 256 * 1024 && previous?.summary.title == nil)
+        let headBytes = cold && st.size > 256 * 1024 ? 2 * 1024 * 1024 : 32 * 1024
+        guard isCurrent(), let ht = AppFS.readHeadTailData(at: path, headBytes: headBytes, tailBytes: 256 * 1024) else { return nil }
         let summary = SessionLogic.parseCodexLiveSession(headData: ht.head, tailData: ht.tail, fileMtime: st.mtime, homeDir: homeDir)
         let entry = CodexSessionCacheEntry(path: path, size: st.size, mtime: st.mtime, summary: summary)
-        codexSessionCache[path] = entry
+        if isCurrent() { codexSessionCache[path] = entry }
         return entry
+    }
+
+    private func loadCachedDelegationManifests() -> [DelegationManifestRecord] {
+        let dir = AGYLocator.delegationsDir(
+            home: homeDir,
+            envDelegationsDir: AGYLocator.resolvedDelegationsEnvDir(environment: ProcessInfo.processInfo.environment)
+        )
+        guard AppFS.isDir(dir), let entries = try? FileManager.default.contentsOfDirectory(atPath: dir) else {
+            if !delegationManifestCache.isEmpty { delegationManifestCache.removeAll(keepingCapacity: false) }
+            return []
+        }
+        var seenPaths = Set<String>()
+        var records: [DelegationManifestRecord] = []
+        for name in entries.sorted() where name.hasSuffix(".json") && !name.hasPrefix(".") {
+            let fullPath = (dir as NSString).appendingPathComponent(name)
+            guard let st = AppFS.stat(fullPath), !st.isDir, st.size > 0, st.size <= 256 * 1024 else { continue }
+            seenPaths.insert(fullPath)
+            if let hit = delegationManifestCache[fullPath], hit.size == st.size, hit.mtime == st.mtime {
+                if let rec = hit.record { records.append(rec) }
+                continue
+            }
+            let parsed = (try? Data(contentsOf: URL(fileURLWithPath: fullPath))).flatMap {
+                SessionLogic.parseDelegationManifestJSON($0, expectedFilename: name, manifestDir: dir)
+            }
+            delegationManifestCache[fullPath] = (st.size, st.mtime, parsed)
+            if let rec = parsed { records.append(rec) }
+        }
+        if delegationManifestCache.count != seenPaths.count {
+            delegationManifestCache = delegationManifestCache.filter { seenPaths.contains($0.key) }
+        }
+        return records
+    }
+
+    private func locateCodexRolloutJSONL(threadId: String, sessionsDir: String, startedAt: Date?, isCurrent: () -> Bool) -> String? {
+        guard isCurrent(), AGYLocator.isSafeConversationId(threadId), AppFS.isDir(sessionsDir) else { return nil }
+        let fm = FileManager.default
+        let anchors: [Date] = [Date(), startedAt].compactMap { $0 }
+        var dayDirs: [String] = []
+        var seenDirs = Set<String>()
+        for tz in [TimeZone.autoupdatingCurrent, TimeZone(secondsFromGMT: 0)!] {
+            var cal = AppDate.gregorian
+            cal.timeZone = tz
+            for base in anchors {
+                for delta in [0, -1, 1] {
+                    guard isCurrent() else { return nil }
+                    guard let d = cal.date(byAdding: .day, value: delta, to: base) else { continue }
+                    let comps = cal.dateComponents([.year, .month, .day], from: d)
+                    guard let y = comps.year, let mo = comps.month, let day = comps.day else { continue }
+                    let dir = (((sessionsDir as NSString).appendingPathComponent(String(format: "%04d", y)) as NSString)
+                        .appendingPathComponent(String(format: "%02d", mo)) as NSString)
+                        .appendingPathComponent(String(format: "%02d", day))
+                    if seenDirs.insert(dir).inserted, AppFS.isDir(dir) { dayDirs.append(dir) }
+                }
+            }
+        }
+        for dir in dayDirs {
+            guard isCurrent() else { return nil }
+            onExternalIOAttempt?(.codex, "dir", dir)
+            guard let files = try? fm.contentsOfDirectory(atPath: dir) else { continue }
+            if let hit = files.sorted(by: >).first(where: { $0.hasSuffix(".jsonl") && $0.contains(threadId) }) {
+                return (dir as NSString).appendingPathComponent(hit)
+            }
+        }
+        return nil
     }
 
     private func collectCodexSessions(
         pids: [Int],
         procTable: [Int: SessionLogic.ProcRow],
+        procStartTimes: [Int: Double],
+        activeManifests: [DelegationManifestRecord],
         now: Double,
+        isCurrent: () -> Bool,
         built: inout [SessionInfo],
-        titles: inout [String: String],
-        instructions: inout [String: String],
-        contextSnaps: inout [String: SessionContextSnapshot],
-        busyForTPS: inout Set<String>,
-        samplesBySession: inout [String: [OutputTokenSample]],
-        hintBySession: inout [String: String]
+        summaries: inout [String: SessionLogic.CodexLiveSessionSummary]
     ) {
+        guard isCurrent() else { return }
         let envCodexHome = ProcessInfo.processInfo.environment["CODEX_HOME"]
         let sessionsDir = AGYLocator.codexSessionsDir(home: homeDir, envCodexHome: envCodexHome)
-        let facts = inspectCodexProcesses(pids: pids.sorted(), codexSessionsDir: sessionsDir)
+        let facts = inspectCodexProcesses(pids: pids.sorted(), codexSessionsDir: sessionsDir, isCurrent: isCurrent)
+        guard isCurrent() else { return }
         var livePaths = Set<String>()
-        var seenIds = Set<String>()
 
-        for pid in pids.sorted() {
-            guard let fact = facts[pid] else { continue }
-            let resolvedTarget = SessionLogic.resolveCodexTarget(table: procTable, pid: pid)
-            let surface = resolvedTarget.isDesktopApp ? "codex-app" : "codex"
-            let entrypoint = resolvedTarget.isDesktopApp ? "codex-app" : "cli"
+        // Collect actual observations only. Never apply manifest metadata, including
+        // the start time or the CLI surface, to every FD of the same process.
+        func observe(path: String, pid: Int, cwd: String, desktop: Bool, expectedThread: String? = nil) {
+            guard isCurrent() else { return }
+            livePaths.insert(path)
+            guard let entry = readCachedCodexSession(at: path, isCurrent: isCurrent) else { return }
+            let sum = entry.summary
+            let stem = ((path as NSString).lastPathComponent as NSString).deletingPathExtension
+            let sid = sum.sessionId ?? (stem.isEmpty ? "codex-\(pid)" : stem)
+            guard expectedThread == nil || expectedThread == sid, summaries[sid] == nil else { return }
+            summaries[sid] = sum
+            let resolved = sum.resolvedStatus(fileMtime: entry.mtime, now: now)
+            let activity = sum.lastActivityAt ?? entry.mtime
+            let updated = activity > AITitleReader.minValidEpochSec ? activity * 1000 : nil
+            let fault = sum.hasError && resolved.status != .busy && resolved.status != .waiting
+            built.append(SessionInfo(
+                pid: pid, sessionId: sid, cwd: sum.cwd ?? (cwd.isEmpty ? homeDir : cwd),
+                status: resolved.status, waitingFor: resolved.waitingFor,
+                startedAt: procStartTimes[pid].map { $0 * 1000 },
+                updatedAt: updated, statusUpdatedAt: updated, kind: "interactive",
+                entrypoint: desktop ? "codex-app" : "cli", surface: desktop ? "codex-app" : "codex",
+                waitingToolName: resolved.waitingToolName, hasError: fault,
+                faultReason: fault ? sum.faultReason : nil, source: .codex,
+                liveActivity: resolved.status == .busy ? sum.liveActivity : nil
+            ))
+        }
 
-            if !fact.jsonlPaths.isEmpty {
-                for path in fact.jsonlPaths {
-                    livePaths.insert(path)
-                    guard let entry = readCachedCodexSession(at: path) else { continue }
-                    let sum = entry.summary
-                    let stem = ((path as NSString).lastPathComponent as NSString).deletingPathExtension
-                    let sid = sum.sessionId ?? (stem.isEmpty ? "codex-\(pid)" : stem)
-                    guard seenIds.insert(sid).inserted else { continue }
-
-                    let resolved = sum.resolvedStatus(fileMtime: entry.mtime, now: now)
-                    let cwd = sum.cwd ?? (!fact.cwd.isEmpty ? fact.cwd : homeDir)
-                    let actSec = sum.lastActivityAt ?? entry.mtime
-                    let validMs: Double? = actSec > AITitleReader.minValidEpochSec ? (actSec * 1000.0) : nil
-
-                    if let used = sum.contextUsedTokens {
-                        contextSnaps[sid] = SessionContextSnapshot.make(
-                            model: sum.model ?? "gpt-codex",
-                            usedTokens: used,
-                            cacheHitRatio: sum.cacheHitRatio,
-                            runtimeContextLimit: sum.contextWindowTokens,
-                            lastPlannerTurnAt: actSec > AITitleReader.minValidEpochSec ? Date(timeIntervalSince1970: actSec) : nil,
-                            now: Date(timeIntervalSince1970: now),
-                            isLive: true
-                        )
-                    }
-                    if resolved.status == .busy {
-                        busyForTPS.insert(sid)
-                        if !sum.recentOutputSamples.isEmpty { samplesBySession[sid] = sum.recentOutputSamples }
-                        if let m = sum.model, !m.isEmpty { hintBySession[sid] = m }
-                    }
-                    if let t = sum.title, !t.isEmpty { titles[sid] = t }
-                    if let inst = sum.instruction, !inst.isEmpty { instructions[sid] = inst }
-
-                    built.append(SessionInfo(
-                        pid: pid, sessionId: sid, cwd: cwd, status: resolved.status, waitingFor: resolved.waitingFor,
-                        startedAt: validMs, updatedAt: validMs, statusUpdatedAt: validMs,
-                        kind: "interactive", entrypoint: entrypoint, surface: surface,
-                        waitingToolName: resolved.waitingToolName, source: .codex
-                    ))
+        let orderedPids = pids.sorted()
+        for pid in orderedPids {
+            guard isCurrent() else { return }
+            guard let fact = facts[pid], !fact.jsonlPaths.isEmpty else { continue }
+            let desktop = SessionLogic.resolveCodexTarget(table: procTable, pid: pid).isDesktopApp
+            for path in fact.jsonlPaths.sorted() {
+                guard isCurrent() else { return }
+                observe(path: path, pid: pid, cwd: fact.cwd, desktop: desktop)
+            }
+        }
+        // A path located from a manifest must never preempt a real open FD.
+        for pid in orderedPids {
+            guard isCurrent() else { return }
+            guard let fact = facts[pid], fact.jsonlPaths.isEmpty else { continue }
+            let desktop = SessionLogic.resolveCodexTarget(table: procTable, pid: pid).isDesktopApp
+            let jobs = activeManifests.filter { $0.childPid == pid }
+            if !jobs.isEmpty {
+                // Headless jobs without a readable rollout are synthesized by reconciliation.
+                for job in jobs {
+                    guard isCurrent() else { return }
+                    guard let tid = job.childThreadId, summaries[tid] == nil,
+                          let path = locateCodexRolloutJSONL(threadId: tid, sessionsDir: sessionsDir, startedAt: job.startedAt, isCurrent: isCurrent) else { continue }
+                    observe(path: path, pid: pid, cwd: fact.cwd, desktop: false, expectedThread: tid)
                 }
-            } else if (resolvedTarget.isDesktopApp || SessionLogic.devTTY(procTable[pid]?.tty) != nil), !fact.cwd.isEmpty {
-                let sid = "codex-proc-\(pid)"
-                guard seenIds.insert(sid).inserted else { continue }
+            } else if (desktop || SessionLogic.devTTY(procTable[pid]?.tty) != nil), !fact.cwd.isEmpty {
                 built.append(SessionInfo(
-                    pid: pid, sessionId: sid, cwd: fact.cwd, status: .idle,
-                    kind: "interactive", entrypoint: entrypoint, surface: surface, source: .codex
+                    pid: pid, sessionId: "codex-proc-\(pid)", cwd: fact.cwd, status: .idle,
+                    kind: "interactive", entrypoint: desktop ? "codex-app" : "cli",
+                    surface: desktop ? "codex-app" : "codex", source: .codex
                 ))
             }
         }
-        if !codexSessionCache.isEmpty {
+        if isCurrent() {
             codexSessionCache = codexSessionCache.filter { livePaths.contains($0.key) }
         }
     }
 
-    private func locateClaudeTranscript(sessionId: String, projectsDir: String) -> String? {
-        guard AGYLocator.isSafeConversationId(sessionId), AppFS.isDir(projectsDir) else { return nil }
+    private func locateClaudeTranscript(sessionId: String, projectsDir: String, isCurrent: () -> Bool) -> String? {
+        guard isCurrent(), AGYLocator.isSafeConversationId(sessionId), AppFS.isDir(projectsDir) else { return nil }
         let fm = FileManager.default
         let targetName = "\(sessionId).jsonl"
         let direct = (projectsDir as NSString).appendingPathComponent(targetName)
         if let st = AppFS.stat(direct), !st.isDir { return direct }
+        guard isCurrent() else { return nil }
+        onExternalIOAttempt?(.claudeCode, "dir", projectsDir)
         guard let subdirs = try? fm.contentsOfDirectory(atPath: projectsDir) else { return nil }
         var best: (path: String, mtime: Double)?
         for dir in subdirs where !dir.hasPrefix(".") {
+            guard isCurrent() else { return nil }
             let cand = ((projectsDir as NSString).appendingPathComponent(dir) as NSString).appendingPathComponent(targetName)
             if let st = AppFS.stat(cand), !st.isDir {
                 if best == nil || st.mtime > best!.mtime { best = (cand, st.mtime) }
@@ -791,14 +1101,14 @@ final class SessionMonitor {
         procTable: [Int: SessionLogic.ProcRow],
         procStartTimes: [Int: Double],
         now: Double,
+        isCurrent: () -> Bool,
         built: inout [SessionInfo],
-        titles: inout [String: String],
-        instructions: inout [String: String],
-        contextSnaps: inout [String: SessionContextSnapshot],
-        busyForTPS: inout Set<String>,
-        samplesBySession: inout [String: [OutputTokenSample]],
-        hintBySession: inout [String: String]
+        titlesByKey: inout [SessionKey: String],
+        instructionsByKey: inout [SessionKey: String],
+        contextSnapsByKey: inout [SessionKey: SessionContextSnapshot],
+        claudeTPSBySession: inout [String: (samples: [OutputTokenSample], modelHint: String?)]
     ) {
+        guard isCurrent() else { return }
         let envCfg = ProcessInfo.processInfo.environment["CLAUDE_CONFIG_DIR"]
         let sessionsDir = AGYLocator.claudeSessionsDir(home: homeDir, envConfigDir: envCfg)
         let projectsDir = AGYLocator.claudeProjectsDir(home: homeDir, envConfigDir: envCfg)
@@ -806,21 +1116,26 @@ final class SessionMonitor {
 
         var parsed: [SessionInfo] = []
         var hadRegistryFiles = false
+        onExternalIOAttempt?(.claudeCode, "dir", sessionsDir)
         if let names = try? fm.contentsOfDirectory(atPath: sessionsDir) {
             let jsonNames = names.filter { $0.hasSuffix(".json") }
             hadRegistryFiles = !jsonNames.isEmpty
             for name in jsonNames {
+                guard isCurrent() else { return }
                 let path = (sessionsDir as NSString).appendingPathComponent(name)
+                onExternalIOAttempt?(.claudeCode, "file", path)
                 guard let data = fm.contents(atPath: path),
                       let info = SessionLogic.parse(jsonData: data),
                       SessionLogic.listable(info) else { continue }
                 parsed.append(info)
             }
         }
+        guard isCurrent() else { return }
 
         var liveClaude: [SessionInfo] = []
         if !parsed.isEmpty {
             for s in parsed {
+                guard isCurrent() else { return }
                 guard processExists(s.pid) else { continue }
                 if let row = procTable[s.pid], !SessionLogic.isClaudeProcess(comm: row.comm) { continue }
                 if let startEpoch = procStartTimes[s.pid], let recordedMs = s.startedAt {
@@ -837,6 +1152,7 @@ final class SessionMonitor {
             }
         } else if !hadRegistryFiles {
             for pid in claudePids.sorted() {
+                guard isCurrent() else { return }
                 let cwd = procCwdNative(pid) ?? ""
                 let startedMs = procStartTimes[pid].map { $0 * 1000.0 }
                 liveClaude.append(SessionInfo(
@@ -847,10 +1163,12 @@ final class SessionMonitor {
             }
         }
 
-        let unique = SessionLogic.dedupBySessionId(liveClaude)
+        let unique = SessionLogic.dedupBySessionKey(liveClaude)
         var liveClaudeIds = Set<String>()
 
         for s in unique {
+            guard isCurrent() else { return }
+            let sk = s.sessionKey
             liveClaudeIds.insert(s.sessionId)
             built.append(s)
             if s.sessionId.hasPrefix("cc-proc-") { continue }
@@ -861,18 +1179,21 @@ final class SessionMonitor {
                    now - lastMiss < Self.claudeTranscriptGlobRetry {
                     continue
                 }
-                path = locateClaudeTranscript(sessionId: s.sessionId, projectsDir: projectsDir)
+                path = locateClaudeTranscript(sessionId: s.sessionId, projectsDir: projectsDir, isCurrent: isCurrent)
+                guard isCurrent() else { return }
                 if path == nil {
                     claudeTranscriptGlobMiss[s.sessionId] = now
                     continue
                 }
                 claudeTranscriptGlobMiss.removeValue(forKey: s.sessionId)
             }
-            guard let p = path, let st = AppFS.stat(p), !st.isDir else { continue }
+            guard isCurrent(), let p = path, let st = AppFS.stat(p), !st.isDir else { continue }
             let entry: ClaudeTranscriptCacheEntry
             if let hit = claudeTranscriptCache[s.sessionId], hit.path == p, hit.size == st.size, hit.mtime == st.mtime {
                 entry = hit
             } else {
+                guard isCurrent() else { return }
+                onExternalIOAttempt?(.claudeCode, "file", p)
                 let sum = AITitleReader.summary(inFileAt: p, needInstruction: true, fileMtime: st.mtime)
                 let cleanTitle = sum.title.flatMap { raw -> String? in
                     let t = ReplayLogic.sanitizeSessionTitle(raw, homeDir: homeDir)
@@ -883,12 +1204,12 @@ final class SessionMonitor {
                     return t.isEmpty ? nil : t
                 }
                 entry = ClaudeTranscriptCacheEntry(path: p, size: st.size, mtime: st.mtime, title: cleanTitle, instruction: cleanInst, summary: sum)
-                claudeTranscriptCache[s.sessionId] = entry
+                if isCurrent() { claudeTranscriptCache[s.sessionId] = entry }
             }
-            if let t = entry.title { titles[s.sessionId] = t }
-            if let i = entry.instruction { instructions[s.sessionId] = i }
+            if let t = entry.title { titlesByKey[sk] = t }
+            if let i = entry.instruction { instructionsByKey[sk] = i }
             if let used = entry.summary.latestContextUsedTokens {
-                contextSnaps[s.sessionId] = SessionContextSnapshot.make(
+                contextSnapsByKey[sk] = SessionContextSnapshot.make(
                     model: entry.summary.latestModel ?? "claude",
                     usedTokens: used,
                     cacheHitRatio: entry.summary.latestCacheHitRatio,
@@ -897,15 +1218,13 @@ final class SessionMonitor {
                     isLive: true
                 )
             }
-            if s.status == .busy {
-                busyForTPS.insert(s.sessionId)
-                if !entry.summary.recentOutputSamples.isEmpty {
-                    samplesBySession[s.sessionId] = entry.summary.recentOutputSamples
-                }
-                if let m = entry.summary.latestModel, !m.isEmpty { hintBySession[s.sessionId] = m }
-            }
+            claudeTPSBySession[s.sessionId] = (
+                samples: entry.summary.recentOutputSamples,
+                modelHint: entry.summary.latestModel
+            )
         }
 
+        guard isCurrent() else { return }
         if !claudeTranscriptCache.isEmpty {
             claudeTranscriptCache = claudeTranscriptCache.filter { liveClaudeIds.contains($0.key) }
         }
@@ -1365,26 +1684,28 @@ final class SessionMonitor {
 
     // MARK: - Jump Targeting & Zero-Subprocess Git Labels
 
-    private func gatherTargets(for sessions: [SessionInfo], procTable: [Int: SessionLogic.ProcRow], running: RunningSurfaceApps) -> [String: SessionTarget] {
+    private func gatherTargets(for sessions: [SessionInfo], procTable: [Int: SessionLogic.ProcRow], running: RunningSurfaceApps) -> [SessionKey: SessionTarget] {
         guard !sessions.isEmpty else {
             targetCache.removeAll()
             return [:]
         }
-        let live = Set(sessions.map(\.sessionId))
-        var result: [String: SessionTarget] = [:]
+        let live = Set(sessions.map(\.sessionKey))
+        var result: [SessionKey: SessionTarget] = [:]
         for s in sessions {
+            let sk = s.sessionKey
             let surface = s.surface ?? s.entrypoint ?? "cli"
             if surface == "antigravity" || surface == "antigravity-ide" {
                 let isIDE = surface == "antigravity-ide", app = isIDE ? running.ideApp : running.desktopApp
                 let info = terminalAppInfo(bundlePath: app?.bundlePath ?? (isIDE ? "/Applications/Antigravity IDE.app" : "/Applications/Antigravity.app"))
-                result[s.sessionId] = SessionTarget(tty: nil, terminal: .unknown, appName: info.name ?? (isIDE ? "Antigravity IDE" : "Antigravity"), bundleId: info.bundleId, appPid: app?.pid, multiplexed: false, cwd: s.cwd, surface: surface)
+                result[sk] = SessionTarget(tty: nil, terminal: .unknown, appName: info.name ?? (isIDE ? "Antigravity IDE" : "Antigravity"), bundleId: info.bundleId, appPid: app?.pid, multiplexed: false, cwd: s.cwd, surface: surface)
             } else if s.source == .codex {
-                if let hit = targetCache[s.sessionId], hit.pid == s.pid {
-                    result[s.sessionId] = hit.target
+                let isDelegated = (s.delegationJobId != nil || s.kind == "delegated")
+                if let hit = targetCache[sk], hit.pid == s.pid, !(isDelegated && hit.target.surface == "codex-app") {
+                    result[sk] = hit.target
                 } else {
                     let resolved = SessionLogic.resolveCodexTarget(table: procTable, pid: s.pid)
                     let pt = resolved.procTarget
-                    if resolved.isDesktopApp || surface == "codex-app" {
+                    if !isDelegated && (resolved.isDesktopApp || surface == "codex-app") {
                         let fallbackApp = running.codexApp ?? running.chatGPTApp
                         let bundlePath = pt.appBundlePath ?? fallbackApp?.bundlePath ?? "/Applications/ChatGPT.app"
                         let info = terminalAppInfo(bundlePath: bundlePath)
@@ -1394,8 +1715,8 @@ final class SessionMonitor {
                             appPid: pt.appPid ?? fallbackApp?.pid, multiplexed: false,
                             cwd: s.cwd, surface: "codex-app"
                         )
-                        result[s.sessionId] = target
-                        if pt.pidPresent { targetCache[s.sessionId] = (s.pid, target) }
+                        result[sk] = target
+                        if pt.pidPresent { targetCache[sk] = (s.pid, target) }
                     } else {
                         let info = pt.appBundlePath.map(terminalAppInfo)
                         let target = SessionTarget(
@@ -1404,18 +1725,18 @@ final class SessionMonitor {
                             appPid: pt.appPid, multiplexed: pt.multiplexed,
                             cwd: s.cwd, surface: "codex"
                         )
-                        result[s.sessionId] = target
-                        if pt.pidPresent { targetCache[s.sessionId] = (s.pid, target) }
+                        result[sk] = target
+                        if pt.pidPresent { targetCache[sk] = (s.pid, target) }
                     }
                 }
-            } else if let hit = targetCache[s.sessionId], hit.pid == s.pid {
-                result[s.sessionId] = hit.target
+            } else if let hit = targetCache[sk], hit.pid == s.pid {
+                result[sk] = hit.target
             } else {
                 let pt = SessionLogic.resolveTarget(table: procTable, pid: s.pid), info = pt.appBundlePath.map(terminalAppInfo)
                 let resolvedSurface = (s.source == .claudeCode) ? "claude" : "antigravity-cli"
                 let target = SessionTarget(tty: pt.tty, terminal: pt.terminal, appName: info?.name, bundleId: info?.bundleId, appPid: pt.appPid, multiplexed: pt.multiplexed, cwd: s.cwd, surface: resolvedSurface)
-                result[s.sessionId] = target
-                if pt.pidPresent { targetCache[s.sessionId] = (s.pid, target) }
+                result[sk] = target
+                if pt.pidPresent { targetCache[sk] = (s.pid, target) }
             }
         }
         targetCache = targetCache.filter { live.contains($0.key) }

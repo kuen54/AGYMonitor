@@ -82,16 +82,24 @@ public enum KeychainCodec {
 // MARK: - Codex Read-Only Local Quota Models & Parser
 
 public struct CodexRateLimitWindow: Equatable, Sendable {
+    public static let maxValidEpochSeconds: Double = 253_402_300_799.0 // 9999-12-31T23:59:59Z
+    public static let maxWindowMinutes: Int = 525_600 * 10 // 10 years
+
     public let usedPercent: Double
     public let windowMinutes: Int
     public let resetsAtEpoch: Double?
 
     public var remainingPercent: Double { CoreKit.clamp(100.0 - usedPercent, 0.0, 100.0) }
 
+    public static func sanitizeEpochSeconds(_ raw: Double?) -> Double? {
+        guard let v = raw, v.isFinite, v > 0, v <= maxValidEpochSeconds else { return nil }
+        return v
+    }
+
     public init(usedPercent: Double, windowMinutes: Int, resetsAtEpoch: Double?) {
         self.usedPercent = CoreKit.clamp(usedPercent, 0.0, 100.0)
-        self.windowMinutes = max(0, windowMinutes)
-        self.resetsAtEpoch = resetsAtEpoch.flatMap { ($0.isFinite && $0 > 0) ? $0 : nil }
+        self.windowMinutes = min(max(0, windowMinutes), Self.maxWindowMinutes)
+        self.resetsAtEpoch = Self.sanitizeEpochSeconds(resetsAtEpoch)
     }
 }
 
@@ -103,92 +111,63 @@ public struct CodexRateLimitEntry: Equatable, Sendable {
     public let secondary: CodexRateLimitWindow?
     public let hasCredits: Bool
     public let unlimitedCredits: Bool
-    public let creditBalance: Double?
+    public let creditBalance: Decimal?
+    public let limitReasons: [CodexLimitReason]
     public let eventTimestamp: Double?
+    public let isFallbackTimestamp: Bool
+
+    public static let unnamedLimitIdPrefix = "__unnamed__"
+
+    public static func canonicalLimitId(_ rawId: String?, limitName: String? = nil) -> String {
+        if let explicit = CoreKit.nonEmpty(rawId)?.lowercased() {
+            return explicit
+        }
+        if let name = CoreKit.nonEmpty(limitName) {
+            let slug = name.lowercased()
+                .split { !$0.isLetter && !$0.isNumber }
+                .map(String.init)
+                .joined(separator: "_")
+            if !slug.isEmpty { return "\(unnamedLimitIdPrefix):\(slug)" }
+        }
+        return unnamedLimitIdPrefix
+    }
 
     public init(
-        limitId: String,
+        limitId: String?,
         limitName: String? = nil,
         planType: String? = nil,
         primary: CodexRateLimitWindow? = nil,
         secondary: CodexRateLimitWindow? = nil,
         hasCredits: Bool = false,
         unlimitedCredits: Bool = false,
-        creditBalance: Double? = nil,
-        eventTimestamp: Double? = nil
+        creditBalance: Decimal? = nil,
+        limitReasons: [CodexLimitReason] = [],
+        eventTimestamp: Double? = nil,
+        isFallbackTimestamp: Bool = false
     ) {
-        self.limitId = CoreKit.nonEmpty(limitId)?.lowercased() ?? "codex"
-        self.limitName = CoreKit.nonEmpty(limitName)
+        let cleanName = CoreKit.nonEmpty(limitName)
+        self.limitId = Self.canonicalLimitId(limitId, limitName: cleanName)
+        self.limitName = cleanName
         self.planType = CoreKit.nonEmpty(planType)
         self.primary = primary
         self.secondary = secondary
         self.hasCredits = hasCredits
         self.unlimitedCredits = unlimitedCredits
         self.creditBalance = creditBalance.flatMap { $0.isFinite ? $0 : nil }
-        self.eventTimestamp = eventTimestamp.flatMap { ($0.isFinite && $0 > 0) ? $0 : nil }
+        self.limitReasons = limitReasons
+        let cleanTs = CodexRateLimitWindow.sanitizeEpochSeconds(eventTimestamp)
+        self.eventTimestamp = cleanTs
+        self.isFallbackTimestamp = (cleanTs != nil) && isFallbackTimestamp
     }
 }
 
-public struct CodexQuotaUsage: Equatable, Sendable {
-    public struct Window: Equatable, Sendable {
-        public let utilization: Double
-        public let resetsAtEpoch: Double?
-        public let label: String?
-
-        public var remainingPercent: Double { CoreKit.clamp(100.0 - utilization, 0.0, 100.0) }
-
-        public init(utilization: Double, resetsAtEpoch: Double? = nil, label: String? = nil) {
-            self.utilization = CoreKit.clamp(utilization, 0.0, 100.0)
-            self.resetsAtEpoch = resetsAtEpoch.flatMap { ($0.isFinite && $0 > 0) ? $0 : nil }
-            self.label = CoreKit.nonEmpty(label)
-        }
-    }
-
-    public struct ScopedLimit: Equatable, Sendable {
-        public let id: String
-        public let displayName: String
-        public let usedPercent: Double
-        public let resetsAtEpoch: Double?
-        public let isWeekly: Bool
-
-        public var remainingPercent: Double { CoreKit.clamp(100.0 - usedPercent, 0.0, 100.0) }
-
-        public init(id: String, displayName: String, usedPercent: Double, resetsAtEpoch: Double? = nil, isWeekly: Bool) {
-            self.id = id
-            self.displayName = displayName
-            self.usedPercent = CoreKit.clamp(usedPercent, 0.0, 100.0)
-            self.resetsAtEpoch = resetsAtEpoch.flatMap { ($0.isFinite && $0 > 0) ? $0 : nil }
-            self.isWeekly = isWeekly
-        }
-    }
-
-    public let fiveHour: Window
-    public let hasFiveHour: Bool
-    public let scopedLimits: [ScopedLimit]
-    public let planTier: String?
-    public let accountEmail: String?
-    public let promptCredits: Int?
-
-    public init(
-        fiveHour: Window,
-        hasFiveHour: Bool,
-        scopedLimits: [ScopedLimit] = [],
-        planTier: String? = nil,
-        accountEmail: String? = nil,
-        promptCredits: Int? = nil
-    ) {
-        self.fiveHour = fiveHour
-        self.hasFiveHour = hasFiveHour
-        self.scopedLimits = scopedLimits
-        self.planTier = CoreKit.nonEmpty(planTier)
-        self.accountEmail = CoreKit.nonEmpty(accountEmail)
-        self.promptCredits = promptCredits.map { max(0, $0) }
-    }
+public enum CodexLimitReason: Equatable, Sendable {
+    case rateLimit(String)
+    case spendControl
+    case individual
 }
 
 public enum CodexQuotaParser {
-    private static let fiveHourMaxMinutes = 360
-    private static let weeklyMinMinutes = 1440
     private static let tokenCountNeedle = Array("\"token_count\"".utf8)
     private static let rateLimitsNeedle = Array("\"rate_limits\"".utf8)
 
@@ -284,7 +263,8 @@ public enum CodexQuotaParser {
                     limitId: raw.limitId, limitName: raw.limitName, planType: raw.planType,
                     primary: raw.primary, secondary: raw.secondary,
                     hasCredits: raw.hasCredits, unlimitedCredits: raw.unlimitedCredits,
-                    creditBalance: raw.creditBalance, eventTimestamp: incomingFallbackTimestamp
+                    creditBalance: raw.creditBalance, limitReasons: raw.limitReasons,
+                    eventTimestamp: incomingFallbackTimestamp, isFallbackTimestamp: true
                 )
             if let prev = out[k] {
                 if shouldReplace(existing: prev, with: entry) { out[k] = entry }
@@ -295,9 +275,8 @@ public enum CodexQuotaParser {
         return out
     }
 
-    /// Builds a normalized `CodexQuotaUsage` handling both dual-window (5h + 7d) and single-window
-    /// (7d-only or 5h-only) snapshots, additional scoped limits (e.g. `"premium"`), credits, and
-    /// expired-window reset guards (`resets_at <= now` -> `0%` used / `100%` remaining, `resets_at = nil`).
+    /// Keep each limit's event intact. Never splice an older 5h reading into a weekly-only event.
+    /// Only exact canonical `limit_id == "codex"` qualifies as `isMain`; prefixed scoped IDs (e.g. `codex_premium`) stay scoped.
     public static func buildCodexQuotaUsage(
         rateLimits: [String: CodexRateLimitEntry],
         authPlanTier: String? = nil,
@@ -306,116 +285,58 @@ public enum CodexQuotaParser {
         now: Date = Date()
     ) -> CodexQuotaUsage? {
         guard !rateLimits.isEmpty || hasAuth else { return nil }
-        let nowEpoch = now.timeIntervalSince1970
-
-        func applyResetGuard(_ w: CodexRateLimitWindow) -> (usedPercent: Double, resetsAtEpoch: Double?) {
-            if let r = w.resetsAtEpoch, r <= nowEpoch {
-                return (0.0, nil)
-            }
-            return (CoreKit.clamp(w.usedPercent, 0.0, 100.0), w.resetsAtEpoch)
+        let entries = rateLimits.values.sorted {
+            if $0.eventTimestamp != $1.eventTimestamp { return ($0.eventTimestamp ?? 0) > ($1.eventTimestamp ?? 0) }
+            return $0.limitId < $1.limitId
         }
-
-        let mainKey = rateLimits["codex"] != nil ? "codex" : rateLimits.keys.sorted().first(where: { $0.hasPrefix("codex") })
-        let mainEntry = mainKey.flatMap { rateLimits[$0] }
-
-        var fiveHour = CodexQuotaUsage.Window(utilization: 0, resetsAtEpoch: nil, label: nil)
-        var hasFiveHour = false
-        var scoped: [CodexQuotaUsage.ScopedLimit] = []
-
-        if let main = mainEntry {
-            let windows = [main.primary, main.secondary].compactMap { $0 }
-            var shortWin: CodexRateLimitWindow?
-            var longWin: CodexRateLimitWindow?
-            var midWins: [CodexRateLimitWindow] = []
-            for w in windows {
-                if w.windowMinutes <= fiveHourMaxMinutes {
-                    if shortWin == nil { shortWin = w }
-                } else if w.windowMinutes >= weeklyMinMinutes {
-                    if longWin == nil { longWin = w }
-                } else {
-                    midWins.append(w)
-                }
-            }
-            if shortWin == nil, longWin == nil, let mid = midWins.first {
-                shortWin = mid
-            }
-            if let sw = shortWin {
-                let g = applyResetGuard(sw)
-                fiveHour = CodexQuotaUsage.Window(utilization: g.usedPercent, resetsAtEpoch: g.resetsAtEpoch, label: "Codex · 5h")
-                hasFiveHour = true
-            }
-            if let lw = longWin {
-                let g = applyResetGuard(lw)
-                scoped.append(CodexQuotaUsage.ScopedLimit(
-                    id: "codex_weekly",
-                    displayName: "Codex",
-                    usedPercent: g.usedPercent,
-                    resetsAtEpoch: g.resetsAtEpoch,
-                    isWeekly: true
+        let main = rateLimits["codex"]
+        let ordered = [main].compactMap { $0 } + entries.filter { $0.limitId != main?.limitId }
+        var windows: [CodexQuotaUsage.Window] = []
+        var reasons: [CodexLimitReason] = []
+        for entry in ordered {
+            let isMain = (entry.limitId == "codex")
+            let name = isMain ? "Codex" : (entry.limitName ?? humanizeLimitId(entry.limitId))
+            let sample = entry.eventTimestamp.map(Date.init(timeIntervalSince1970:))
+            for (index, raw) in [entry.primary, entry.secondary].enumerated() {
+                guard let raw, raw.windowMinutes > 0 else { continue }
+                let reset = raw.resetsAtEpoch.map(Date.init(timeIntervalSince1970:))
+                windows.append(.init(
+                    limitId: entry.limitId, slot: index, displayName: name, isMain: isMain,
+                    usedPercent: raw.usedPercent, windowMinutes: raw.windowMinutes,
+                    resetAt: reset, sampledAt: sample, observation: .window(resetAt: reset, now: now),
+                    isFallbackTimestamp: entry.isFallbackTimestamp
                 ))
             }
-        } else if hasAuth {
-            fiveHour = CodexQuotaUsage.Window(utilization: 0, resetsAtEpoch: nil, label: "Codex · 5h")
-            hasFiveHour = true
+            for reason in entry.limitReasons where !reasons.contains(reason) { reasons.append(reason) }
         }
-
-        // Additional scoped limits (e.g. "premium")
-        for key in rateLimits.keys.sorted() where key != mainKey {
-            guard let entry = rateLimits[key] else { continue }
-            let disp = CoreKit.nonEmpty(entry.limitName) ?? humanizeLimitId(entry.limitId)
-            let windows = [entry.primary, entry.secondary].compactMap { $0 }
-            guard !windows.isEmpty else { continue }
-            if windows.count == 1 {
-                let w = windows[0]
-                let g = applyResetGuard(w)
-                scoped.append(CodexQuotaUsage.ScopedLimit(
-                    id: entry.limitId,
-                    displayName: disp,
-                    usedPercent: g.usedPercent,
-                    resetsAtEpoch: g.resetsAtEpoch,
-                    isWeekly: w.windowMinutes >= weeklyMinMinutes
-                ))
-            } else {
-                for (idx, w) in windows.enumerated() {
-                    let g = applyResetGuard(w)
-                    let isWeekly = w.windowMinutes >= weeklyMinMinutes
-                    let id = (idx == 0) ? entry.limitId : "\(entry.limitId)_\(isWeekly ? "weekly" : "5h")"
-                    let name = (idx == 0) ? disp : "\(disp) · \(isWeekly ? "7d" : "5h")"
-                    scoped.append(CodexQuotaUsage.ScopedLimit(
-                        id: id,
-                        displayName: name,
-                        usedPercent: g.usedPercent,
-                        resetsAtEpoch: g.resetsAtEpoch,
-                        isWeekly: isWeekly
-                    ))
-                }
-            }
-        }
-
-        let fallbackPlanRaw = mainEntry?.planType
-            ?? rateLimits.values.sorted(by: { ($0.eventTimestamp ?? 0) > ($1.eventTimestamp ?? 0) }).compactMap(\.planType).first
-        let planTier = CoreKit.nonEmpty(authPlanTier) ?? formatPlanTier(fallbackPlanRaw)
-
-        let creditsSource = (mainEntry?.hasCredits == true) ? mainEntry : rateLimits.values.first(where: \.hasCredits)
-        let promptCredits: Int? = {
-            guard let src = creditsSource, src.hasCredits else { return nil }
-            guard let bal = src.creditBalance, bal.isFinite else { return nil }
-            return max(0, Int(bal.rounded()))
+        let credits = ordered.first { $0.unlimitedCredits || $0.hasCredits }
+        let newestRealEntry = entries.first { $0.eventTimestamp != nil && !$0.isFallbackTimestamp }
+        let newestSampledEntry = newestRealEntry ?? entries.first { $0.eventTimestamp != nil }
+        let preferredSampleEntry: CodexRateLimitEntry? = {
+            if let m = main, m.eventTimestamp != nil, !m.isFallbackTimestamp { return m }
+            if let real = newestRealEntry { return real }
+            if let m = main, m.eventTimestamp != nil { return m }
+            return newestSampledEntry
         }()
-
         return CodexQuotaUsage(
-            fiveHour: fiveHour,
-            hasFiveHour: hasFiveHour,
-            scopedLimits: scoped,
-            planTier: planTier,
-            accountEmail: authEmail,
-            promptCredits: promptCredits
+            windows: windows,
+            sampledAt: preferredSampleEntry?.eventTimestamp.map(Date.init(timeIntervalSince1970:)),
+            planTier: formatPlanTier(main?.planType ?? entries.first?.planType),
+            authPlanTier: CoreKit.nonEmpty(authPlanTier), accountEmail: CoreKit.nonEmpty(authEmail),
+            credits: credits.map { $0.unlimitedCredits ? .unlimited : .metered($0.creditBalance) },
+            limitReasons: reasons,
+            isFallbackTimestamp: preferredSampleEntry?.isFallbackTimestamp ?? false
         )
     }
 
     // MARK: - Private Helpers
 
     private static func shouldReplace(existing: CodexRateLimitEntry, with incoming: CodexRateLimitEntry) -> Bool {
+        // Prefer real event timestamps over file-mtime fallbacks regardless of newer file mtime (R2 P1-2).
+        let existingIsReal = existing.eventTimestamp != nil && !existing.isFallbackTimestamp
+        let incomingIsReal = incoming.eventTimestamp != nil && !incoming.isFallbackTimestamp
+        if existingIsReal && !incomingIsReal { return false }
+        if incomingIsReal && !existingIsReal { return true }
         switch (existing.eventTimestamp, incoming.eventTimestamp) {
         case let (e?, i?): return i >= e
         case (nil, _?):    return true
@@ -436,16 +357,22 @@ public enum CodexQuotaParser {
         let credits = CoreKit.dict(rl, "credits")
         let hasCredits = CoreKit.flag(credits, "has_credits", "hasCredits") ?? false
         let unlimitedCredits = CoreKit.flag(credits, "unlimited") ?? false
-        let balance: Double? = CoreKit.number(credits, "balance")
-            ?? CoreKit.nonEmptyStr(credits, "balance").flatMap { Double($0) }
-
-        guard primary != nil || secondary != nil || hasCredits else { return nil }
+        let balance = (CoreKit.nonEmptyStr(credits, "balance")
+            ?? CoreKit.number(credits, "balance").map { String($0) }).flatMap { value -> Decimal? in
+                guard let number = Double(value), number.isFinite else { return nil }
+                return Decimal(string: value, locale: Locale(identifier: "en_US_POSIX"))
+            }
+        var reasons: [CodexLimitReason] = []
+        if let type = triggeredValue(rl["rate_limit_reached_type"]) { reasons.append(.rateLimit(type)) }
+        if triggeredValue(rl["spend_control_reached"]) != nil { reasons.append(.spendControl) }
+        if triggeredValue(rl["individual_limit"]) != nil { reasons.append(.individual) }
+        guard primary != nil || secondary != nil || hasCredits || unlimitedCredits || !reasons.isEmpty else { return nil }
 
         let eventTs: Double? = CoreKit.nonEmptyStr(root, "timestamp").flatMap { AppDate.parseISO8601($0)?.timeIntervalSince1970 }
-            ?? CoreKit.number(root, "timestamp").map { $0 > 10_000_000_000 ? $0 / 1000.0 : $0 }
+            ?? CoreKit.number(root, "timestamp").flatMap(Self.parseNumericEpochSeconds)
 
         return CodexRateLimitEntry(
-            limitId: CoreKit.nonEmptyStr(rl, "limit_id", "limitId") ?? "codex",
+            limitId: CoreKit.nonEmptyStr(rl, "limit_id", "limitId"),
             limitName: CoreKit.nonEmptyStr(rl, "limit_name", "limitName"),
             planType: CoreKit.nonEmptyStr(rl, "plan_type", "planType"),
             primary: primary,
@@ -453,22 +380,41 @@ public enum CodexQuotaParser {
             hasCredits: hasCredits,
             unlimitedCredits: unlimitedCredits,
             creditBalance: balance,
+            limitReasons: reasons,
             eventTimestamp: eventTs
         )
+    }
+
+    // A configured threshold or a nonempty dictionary is not evidence it was reached.
+    private static func triggeredValue(_ value: Any?) -> String? {
+        if let object = value as? [String: Any] {
+            return triggeredValue(object["reached"] ?? object["limit_reached"] ?? object["is_reached"])
+        }
+        if let flag = value as? NSNumber { return flag.boolValue ? "true" : nil }
+        guard let text = CoreKit.nonEmpty(value as? String) else { return nil }
+        switch text.lowercased() {
+        case "false", "off", "no", "none", "null", "nil", "not_reached", "[]", "{}": return nil
+        default: return Double(text) == 0 ? nil : text
+        }
+    }
+
+    private static func parseNumericEpochSeconds(_ num: Double) -> Double? {
+        guard num.isFinite, num > 0 else { return nil }
+        let seconds = num > 10_000_000_000 ? (num / 1000.0) : num
+        return CodexRateLimitWindow.sanitizeEpochSeconds(seconds)
     }
 
     private static func parseWindow(_ dict: [String: Any]?) -> CodexRateLimitWindow? {
         guard let d = dict,
               let used = CoreKit.number(d, "used_percent", "usedPercent"),
               let wmRaw = CoreKit.number(d, "window_minutes", "windowMinutes") else { return nil }
-        let wm = Int(wmRaw.rounded())
-        guard wm > 0 else { return nil }
+        guard let wm = Int(exactly: wmRaw), wm > 0, wm <= CodexRateLimitWindow.maxWindowMinutes else { return nil }
         let resetEpoch: Double? = {
-            if let num = CoreKit.number(d, "resets_at", "resetsAt"), num > 0 {
-                return num > 10_000_000_000 ? (num / 1000.0) : num
+            if let num = CoreKit.number(d, "resets_at", "resetsAt") {
+                return parseNumericEpochSeconds(num)
             }
             if let str = CoreKit.nonEmptyStr(d, "resets_at", "resetsAt") {
-                return AppDate.parseISO8601(str)?.timeIntervalSince1970
+                return CodexRateLimitWindow.sanitizeEpochSeconds(AppDate.parseISO8601(str)?.timeIntervalSince1970)
             }
             return nil
         }()
@@ -511,10 +457,18 @@ public enum CodexQuotaParser {
     }
 
     private static func humanizeLimitId(_ rawId: String) -> String {
-        let tokens = rawId.lowercased().split(whereSeparator: { $0 == "_" || $0 == "-" || $0 == " " }).map(String.init)
+        let stripped: String
+        if rawId == CodexRateLimitEntry.unnamedLimitIdPrefix {
+            return "Limit"
+        } else if rawId.hasPrefix("\(CodexRateLimitEntry.unnamedLimitIdPrefix):") {
+            stripped = String(rawId.dropFirst(CodexRateLimitEntry.unnamedLimitIdPrefix.count + 1))
+        } else {
+            stripped = rawId
+        }
+        let tokens = stripped.lowercased().split(whereSeparator: { $0 == "_" || $0 == "-" || $0 == " " }).map(String.init)
         let filtered = tokens.count > 1 && tokens.first == "codex" ? Array(tokens.dropFirst()) : tokens
         let words = filtered.map { $0.prefix(1).uppercased() + $0.dropFirst() }
-        return words.isEmpty ? "Codex" : words.joined(separator: " ")
+        return words.isEmpty ? "Limit" : words.joined(separator: " ")
     }
 
     private static func containsBytes(_ haystack: UnsafeBufferPointer<UInt8>, _ needle: [UInt8]) -> Bool {
@@ -536,6 +490,64 @@ public enum CodexQuotaParser {
 }
 
 // MARK: - Claude Code Read-Only Credential & Anthropic OAuth Usage Parser
+
+public struct ClaudeParsedExtraUsage: Equatable, Sendable {
+    public let enabled: Bool
+    public let usedCredits: Double?
+    public let monthlyLimit: Double?
+
+    public init(enabled: Bool, usedCredits: Double?, monthlyLimit: Double?) {
+        self.enabled = enabled
+        self.usedCredits = usedCredits
+        self.monthlyLimit = monthlyLimit
+    }
+}
+
+public struct ClaudeParsedScopedLimit: Equatable, Sendable {
+    public let id: String
+    public let name: String
+    public let percent: Double
+    public let resetsAt: String?
+    public let durationSeconds: TimeInterval?
+    public let durationTag: String?
+
+    public init(
+        id: String,
+        name: String,
+        percent: Double,
+        resetsAt: String?,
+        durationSeconds: TimeInterval? = nil,
+        durationTag: String? = nil
+    ) {
+        self.id = id
+        self.name = name
+        self.percent = CoreKit.clamp(percent, 0.0, 100.0)
+        self.resetsAt = CoreKit.nonEmpty(resetsAt)
+        self.durationSeconds = durationSeconds
+        self.durationTag = CoreKit.nonEmpty(durationTag)
+    }
+}
+
+public struct ClaudeParsedQuotaUsage: Equatable, Sendable {
+    public let fiveHour: (utilization: Double, resetsAt: String?)?
+    public let sevenDay: (utilization: Double, resetsAt: String?)?
+    public let sonnet7d: (utilization: Double, resetsAt: String?)?
+    public let scopedLimits: [ClaudeParsedScopedLimit]
+    public let extraUsage: ClaudeParsedExtraUsage?
+    public let planTier: String?
+
+    public static func == (lhs: ClaudeParsedQuotaUsage, rhs: ClaudeParsedQuotaUsage) -> Bool {
+        lhs.fiveHour?.utilization == rhs.fiveHour?.utilization
+            && lhs.fiveHour?.resetsAt == rhs.fiveHour?.resetsAt
+            && lhs.sevenDay?.utilization == rhs.sevenDay?.utilization
+            && lhs.sevenDay?.resetsAt == rhs.sevenDay?.resetsAt
+            && lhs.sonnet7d?.utilization == rhs.sonnet7d?.utilization
+            && lhs.sonnet7d?.resetsAt == rhs.sonnet7d?.resetsAt
+            && lhs.scopedLimits == rhs.scopedLimits
+            && lhs.extraUsage == rhs.extraUsage
+            && lhs.planTier == rhs.planTier
+    }
+}
 
 public enum ClaudeQuotaParser {
     public static func formatSubscriptionTier(_ raw: String?) -> String? {
@@ -563,10 +575,114 @@ public enum ClaudeQuotaParser {
         let rawExp = CoreKit.number(oauth, "expiresAt", "expires_at")
         let expiresAtMs: Double? = rawExp.flatMap { v -> Double? in
             guard v.isFinite, v > 0 else { return nil }
-            return v < 10_000_000_000 ? v * 1000.0 : v
+            let ms = v < 10_000_000_000 ? v * 1000.0 : v
+            guard ms <= CodexRateLimitWindow.maxValidEpochSeconds * 1000.0 else { return nil }
+            return ms
         }
         let subType = CoreKit.nonEmptyStr(oauth, "subscriptionType", "subscription_type")
         return (accessToken: token, expiresAtMs: expiresAtMs, subscriptionType: subType)
+    }
+
+    /// Strictly parses Anthropic `/api/oauth/usage` preserving explicit missing vs observed 0% semantics.
+    public static func parseAnthropicUsage(
+        _ data: Data,
+        planTier: String? = nil
+    ) -> ClaudeParsedQuotaUsage? {
+        guard let root = CoreKit.jsonDict(data) else { return nil }
+
+        func parseWindow(_ dict: [String: Any]?) -> (utilization: Double, resetsAt: String?)? {
+            guard let d = dict, let u = CoreKit.number(d, "utilization", "percent") else { return nil }
+            return (CoreKit.clamp(u, 0.0, 100.0), CoreKit.nonEmptyStr(d, "resets_at", "resetsAt"))
+        }
+
+        func scopedDuration(kind: String, group: String) -> (TimeInterval, String)? {
+            if group == "weekly" || kind == "weekly_scoped" || kind == "weekly" || kind == "weekly_all" {
+                return (QuotaPaceLogic.sevenDayWindowSeconds, "7D")
+            }
+            if group == "session" || kind == "session" || kind == "five_hour" {
+                return (QuotaPaceLogic.fiveHourWindowSeconds, "5H")
+            }
+            return nil
+        }
+
+        var fiveHour = parseWindow(CoreKit.dict(root, "five_hour"))
+        var sevenDay = parseWindow(CoreKit.dict(root, "seven_day"))
+        let sonnet7d = parseWindow(CoreKit.dict(root, "seven_day_sonnet"))
+
+        var scopedLimits: [ClaudeParsedScopedLimit] = []
+        var seenIds = Set<String>()
+
+        if let rawLimits = root["limits"] as? [Any] {
+            for elem in rawLimits {
+                guard let item = elem as? [String: Any] else { continue }
+                let kind = CoreKit.nonEmptyStr(item, "kind")?.lowercased() ?? ""
+                let group = CoreKit.nonEmptyStr(item, "group")?.lowercased() ?? ""
+                let pct = CoreKit.number(item, "percent", "utilization")
+                let resetsAt = CoreKit.nonEmptyStr(item, "resets_at", "resetsAt")
+
+                if fiveHour == nil && CoreKit.dict(item, "scope") == nil && (kind == "session" || group == "session"), let pct {
+                    fiveHour = (CoreKit.clamp(pct, 0.0, 100.0), resetsAt)
+                }
+                if sevenDay == nil && kind == "weekly_all" && CoreKit.dict(item, "scope") == nil, let pct {
+                    sevenDay = (CoreKit.clamp(pct, 0.0, 100.0), resetsAt)
+                }
+
+                guard let scope = CoreKit.dict(item, "scope"),
+                      let model = CoreKit.dict(scope, "model"),
+                      let dispName = CoreKit.nonEmptyStr(model, "display_name", "displayName"),
+                      let pct else { continue }
+                let rawId = CoreKit.nonEmptyStr(model, "id") ?? sanitizeScopedId(dispName)
+                guard !rawId.isEmpty, seenIds.insert(rawId).inserted else { continue }
+                let dur = scopedDuration(kind: kind, group: group)
+                scopedLimits.append(ClaudeParsedScopedLimit(
+                    id: rawId,
+                    name: dispName,
+                    percent: pct,
+                    resetsAt: resetsAt,
+                    durationSeconds: dur?.0,
+                    durationTag: dur?.1
+                ))
+            }
+        }
+
+        if let opus7d = parseWindow(CoreKit.dict(root, "seven_day_opus")),
+           !scopedLimits.contains(where: { $0.id == "claude_opus_weekly" || $0.name.caseInsensitiveCompare("Opus") == .orderedSame }) {
+            let id = "claude_opus_weekly"
+            if seenIds.insert(id).inserted {
+                scopedLimits.append(ClaudeParsedScopedLimit(
+                    id: id,
+                    name: "Opus",
+                    percent: opus7d.utilization,
+                    resetsAt: opus7d.resetsAt,
+                    durationSeconds: QuotaPaceLogic.sevenDayWindowSeconds,
+                    durationTag: "7D"
+                ))
+            }
+        }
+
+        let extraUsage: ClaudeParsedExtraUsage? = CoreKit.dict(root, "extra_usage").map { ex in
+            let enabled = CoreKit.flag(ex, "is_enabled", "enabled") ?? false
+            let used = CoreKit.number(ex, "used_credits", "usedCredits").map(CoreKit.nonNeg)
+            let limit = CoreKit.number(ex, "monthly_limit", "monthlyLimit").map(CoreKit.nonNeg)
+            return ClaudeParsedExtraUsage(enabled: enabled, usedCredits: used, monthlyLimit: limit)
+        }
+
+        guard fiveHour != nil || sevenDay != nil || sonnet7d != nil || !scopedLimits.isEmpty || extraUsage != nil else {
+            return nil
+        }
+
+        scopedLimits.sort { a, b in
+            a.name != b.name ? a.name < b.name : a.id < b.id
+        }
+
+        return ClaudeParsedQuotaUsage(
+            fiveHour: fiveHour,
+            sevenDay: sevenDay,
+            sonnet7d: sonnet7d,
+            scopedLimits: scopedLimits,
+            extraUsage: extraUsage,
+            planTier: CoreKit.nonEmpty(planTier)
+        )
     }
 
     public static func parseAnthropicUsageJSON(
@@ -579,69 +695,16 @@ public enum ClaudeQuotaParser {
         scopedLimits: [(id: String, name: String, percent: Double, resetsAt: String?)],
         extraUsage: (enabled: Bool, usedCredits: Double?, monthlyLimit: Double?)?
     )? {
-        _ = planTier
-        guard let root = CoreKit.jsonDict(data) else { return nil }
-
-        func parseWindow(_ dict: [String: Any]?) -> (utilization: Double, resetsAt: String?)? {
-            guard let d = dict, let u = CoreKit.number(d, "utilization", "percent") else { return nil }
-            return (CoreKit.clamp(u, 0.0, 100.0), CoreKit.nonEmptyStr(d, "resets_at", "resetsAt"))
-        }
-
-        var fiveHour = parseWindow(CoreKit.dict(root, "five_hour"))
-        var sevenDay = parseWindow(CoreKit.dict(root, "seven_day"))
-        let sonnet7d = parseWindow(CoreKit.dict(root, "seven_day_sonnet"))
-
-        var scopedLimits: [(id: String, name: String, percent: Double, resetsAt: String?)] = []
-        var seenIds = Set<String>()
-
-        if let rawLimits = root["limits"] as? [Any] {
-            for elem in rawLimits {
-                guard let item = elem as? [String: Any] else { continue }
-                let kind = CoreKit.nonEmptyStr(item, "kind")?.lowercased() ?? ""
-                let group = CoreKit.nonEmptyStr(item, "group")?.lowercased() ?? ""
-                let pct = CoreKit.number(item, "percent", "utilization")
-                let resetsAt = CoreKit.nonEmptyStr(item, "resets_at", "resetsAt")
-
-                if fiveHour == nil && (kind == "session" || (group == "session" && CoreKit.dict(item, "scope") == nil)), let pct {
-                    fiveHour = (CoreKit.clamp(pct, 0.0, 100.0), resetsAt)
-                }
-                if sevenDay == nil && kind == "weekly_all", let pct {
-                    sevenDay = (CoreKit.clamp(pct, 0.0, 100.0), resetsAt)
-                }
-
-                guard let scope = CoreKit.dict(item, "scope"),
-                      let model = CoreKit.dict(scope, "model"),
-                      let dispName = CoreKit.nonEmptyStr(model, "display_name", "displayName") else { continue }
-                let rawId = CoreKit.nonEmptyStr(model, "id") ?? sanitizeScopedId(dispName)
-                guard !rawId.isEmpty, seenIds.insert(rawId).inserted else { continue }
-                let clampedPct = CoreKit.clamp(pct ?? 0.0, 0.0, 100.0)
-                scopedLimits.append((id: rawId, name: dispName, percent: clampedPct, resetsAt: resetsAt))
-            }
-        }
-
-        if let opus7d = parseWindow(CoreKit.dict(root, "seven_day_opus")),
-           !scopedLimits.contains(where: { $0.name.lowercased().contains("opus") || $0.id.lowercased().contains("opus") }) {
-            let id = "claude_opus_weekly"
-            if seenIds.insert(id).inserted {
-                scopedLimits.append((id: id, name: "Opus", percent: opus7d.utilization, resetsAt: opus7d.resetsAt))
-            }
-        }
-
-        guard let fh = fiveHour ?? sevenDay.map({ _ in (0.0, String?.none) }) else { return nil }
-        let sd = sevenDay ?? (0.0, nil)
-
-        scopedLimits.sort { a, b in
-            a.name != b.name ? a.name < b.name : a.id < b.id
-        }
-
-        let extraUsage: (enabled: Bool, usedCredits: Double?, monthlyLimit: Double?)? = CoreKit.dict(root, "extra_usage").map { ex in
-            let enabled = CoreKit.flag(ex, "is_enabled", "enabled") ?? false
-            let used = CoreKit.number(ex, "used_credits", "usedCredits").map(CoreKit.nonNeg)
-            let limit = CoreKit.number(ex, "monthly_limit", "monthlyLimit").map(CoreKit.nonNeg)
-            return (enabled: enabled, usedCredits: used, monthlyLimit: limit)
-        }
-
-        return (fiveHour: fh, sevenDay: sd, sonnet7d: sonnet7d, scopedLimits: scopedLimits, extraUsage: extraUsage)
+        guard let parsed = parseAnthropicUsage(data, planTier: planTier),
+              let fh = parsed.fiveHour ?? parsed.sevenDay.map({ _ in (0.0, String?.none) }) else { return nil }
+        let sd = parsed.sevenDay ?? (0.0, nil)
+        return (
+            fiveHour: fh,
+            sevenDay: sd,
+            sonnet7d: parsed.sonnet7d,
+            scopedLimits: parsed.scopedLimits.map { ($0.id, $0.name, $0.percent, $0.resetsAt) },
+            extraUsage: parsed.extraUsage.map { ($0.enabled, $0.usedCredits, $0.monthlyLimit) }
+        )
     }
 
     private static func sanitizeScopedId(_ name: String) -> String {

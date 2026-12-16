@@ -2,6 +2,28 @@ import Darwin
 import Foundation
 import os
 
+/// Atomic authorization guard passed from `UsageStore` / `SessionReplayService` into `ExternalUsageScanner`.
+/// `runCritical` shares the caller's authorization lock with epoch/source mutation (`advance` / `update`),
+/// guaranteeing that fast syscalls (`Darwin.open`, `Darwin.rename`) execute ONLY while authorized and can never
+/// race past a completed source disable or epoch advance.
+struct ExternalAuthGuard: @unchecked Sendable {
+    let isCurrent: @Sendable () -> Bool
+    let runCritical: @Sendable (_ op: () -> Int32) -> Int32?
+
+    static let alwaysAuthorized = ExternalAuthGuard(
+        isCurrent: { true },
+        runCritical: { $0() }
+    )
+
+    static func checking(_ isCurrent: (@Sendable () -> Bool)?) -> ExternalAuthGuard {
+        guard let isCurrent else { return .alwaysAuthorized }
+        return ExternalAuthGuard(
+            isCurrent: isCurrent,
+            runCritical: { op in isCurrent() ? op() : nil }
+        )
+    }
+}
+
 // MARK: - High-Speed Read-Only External Harness Usage Scanner Shell (Codex & Claude Code)
 
 final class ExternalUsageScanner: @unchecked Sendable {
@@ -9,7 +31,7 @@ final class ExternalUsageScanner: @unchecked Sendable {
 
     private static let pricingCacheFileName = "litellm_pricing.json"
     private static let maxLiteLLMBytes = 16 * 1024 * 1024
-    private static let maxReplayFileBytes = 64 * 1024 * 1024
+    private static let maxClaudeReplayFileBytes = 64 * 1024 * 1024
     private static let maxRangeCacheEntries = 24
     private static let maxYearCacheEntries = 16
     private static let maxReplayCacheEntries = 8
@@ -125,6 +147,40 @@ final class ExternalUsageScanner: @unchecked Sendable {
         let timeline: ReplayTimeline
     }
 
+    struct DirEnumHooks: @unchecked Sendable {
+        var bulkRead: (_ dirPath: String, _ fd: Int32, _ attrList: UnsafeMutablePointer<attrlist>, _ buf: UnsafeMutableRawPointer, _ bufLen: Int, _ options: UInt64) -> Int32
+        var fallbackOpenDirFD: (_ dirPath: String) -> Int32
+        var fallbackReadDir: (_ dirPath: String, _ dir: UnsafeMutablePointer<DIR>) -> (entry: UnsafeMutablePointer<dirent>?, error: Int32)
+        var fallbackCloseDir: (_ dir: UnsafeMutablePointer<DIR>) -> Void
+        var statLinkTarget: ((_ fullPath: String, _ st: UnsafeMutablePointer<Darwin.stat>) -> Int32)?
+
+        static let live = DirEnumHooks(
+            bulkRead: { _, fd, al, buf, len, opts in
+                Darwin.getattrlistbulk(fd, al, buf, len, opts)
+            },
+            fallbackOpenDirFD: { Darwin.open($0, O_RDONLY | O_DIRECTORY | O_CLOEXEC) },
+            fallbackReadDir: { _, dir in
+                errno = 0
+                let ent = Darwin.readdir(dir)
+                return (ent, ent == nil ? errno : 0)
+            },
+            fallbackCloseDir: { _ = Darwin.closedir($0) },
+            statLinkTarget: nil
+        )
+    }
+
+    var dirEnumHooks: DirEnumHooks = .live
+    /// Optional diagnostic/test hooks invoked right when an authorized external dir/file/cache-commit I/O executes (nil in production).
+    var onExternalIOAttempt: (@Sendable (AgentSource, String, String) -> Void)?
+    var onCacheCommitAttempt: (@Sendable (AgentSource, String) -> Void)?
+    /// Test-only hooks fired right before atomic auth-locked fallback dir open, AGYX cold read open, temp file open, and final rename (`nil` in production).
+    var onBeforeFallbackDirOpen: (@Sendable (AgentSource, String) -> Void)?
+    var onBeforeCacheColdOpen: (@Sendable (AgentSource, String) -> Void)?
+    var onBeforeCacheTmpOpen: (@Sendable (AgentSource, String, String) -> Void)?
+    var onBeforeCacheRename: (@Sendable (AgentSource, String, String) -> Void)?
+    /// Test-only hook fired ONLY when an actual syscall (`"open"`, `"dir_fallback_open"`, `"cache_cold_open"`, `"cache_tmp_open"`, `"rename"`) executed inside `authGuard.runCritical` (`nil` in production).
+    var onActualSyscall: (@Sendable (AgentSource, String, String) -> Void)?
+
     private let stateLock = NSLock()
     private let pricingLock = NSLock()
 
@@ -155,21 +211,101 @@ final class ExternalUsageScanner: @unchecked Sendable {
         self.cacheDirOverride = cacheDir.map(Self.stripTrailingSlash)
     }
 
+    struct ExternalYearTimeScanOutcome: Equatable, Sendable {
+        let days: [String: DayTimeUsage]
+        let diagnostics: SourceScanDiagnostics
+    }
+
+    private struct DiscoveredFilesOutcome {
+        let files: [DiscoveredExternalFile]
+        let sig: SourceFSSig
+        let failedDirectoryCount: Int
+        let failedFileCount: Int
+    }
+
+    private enum ParsedFileOutcome {
+        case parsed(ExternalParsedFileEntry)
+        case vanished
+        case readFailed
+    }
+
+    private static func buildScanDiagnostics(
+        discoveredFiles: Int,
+        failedFiles: Int,
+        failedDirs: Int,
+        missingDateRanges: [String] = []
+    ) -> SourceScanDiagnostics {
+        let clampedFailedFiles = max(0, failedFiles)
+        let clampedFailedDirs = max(0, failedDirs)
+        let readable = max(0, discoveredFiles - clampedFailedFiles)
+        if clampedFailedFiles == 0 && clampedFailedDirs == 0 && missingDateRanges.isEmpty {
+            return SourceScanDiagnostics(
+                status: .complete,
+                discoveredFileCount: discoveredFiles,
+                readableFileCount: readable,
+                failedFileCount: 0,
+                failedDirectoryCount: 0,
+                missingDateRanges: []
+            )
+        }
+        if readable == 0 && (clampedFailedFiles > 0 || clampedFailedDirs > 0) {
+            return SourceScanDiagnostics(
+                status: .failed,
+                discoveredFileCount: discoveredFiles,
+                readableFileCount: 0,
+                failedFileCount: clampedFailedFiles,
+                failedDirectoryCount: clampedFailedDirs,
+                missingDateRanges: missingDateRanges
+            )
+        }
+        return SourceScanDiagnostics(
+            status: .partial,
+            discoveredFileCount: discoveredFiles,
+            readableFileCount: readable,
+            failedFileCount: clampedFailedFiles,
+            failedDirectoryCount: clampedFailedDirs,
+            missingDateRanges: missingDateRanges
+        )
+    }
+
     // MARK: - Public Contracts
 
-    func hasLocalData(for source: AgentSource) -> Bool {
-        guard source != .antigravity else { return false }
+    func hasLocalData(
+        for source: AgentSource,
+        isCurrent: (@Sendable () -> Bool)? = nil,
+        authGuard: ExternalAuthGuard? = nil
+    ) -> Bool {
+        let guardObj = authGuard ?? .checking(isCurrent)
+        let alive = guardObj.isCurrent
+        guard source != .antigravity, alive() else { return false }
         for root in rootDirectories(for: source) {
-            if directoryContainsJSONL(root) { return true }
+            guard alive() else { return false }
+            if directoryContainsJSONL(root, source: source, authGuard: guardObj) { return true }
         }
         return false
     }
 
-    func sourceFingerprint(_ source: AgentSource) -> String? {
-        guard source != .antigravity else { return nil }
-        let sig = computeFastSignature(for: source) ?? discoverFiles(for: source).1
-        guard sig.fileCount > 0 else { return nil }
-        return "\(source.rawValue):\(sig.hexString)"
+    func sourceFingerprint(
+        _ source: AgentSource,
+        isCurrent: (@Sendable () -> Bool)? = nil,
+        authGuard: ExternalAuthGuard? = nil
+    ) -> String? {
+        let guardObj = authGuard ?? .checking(isCurrent)
+        let alive = guardObj.isCurrent
+        guard source != .antigravity, alive() else { return nil }
+        if let fastSig = computeFastSignature(for: source, authGuard: guardObj) {
+            guard alive() else { return nil }
+            guard fastSig.fileCount > 0 else { return nil }
+            return "\(source.rawValue):\(fastSig.hexString)"
+        }
+        guard alive() else { return nil }
+        let disc = discoverFilesDetailed(for: source, authGuard: guardObj)
+        guard alive() else { return nil }
+        if disc.failedDirectoryCount > 0 || disc.failedFileCount > 0 {
+            return "\(source.rawValue):\(disc.sig.hexString):err=\(disc.failedDirectoryCount):\(disc.failedFileCount)"
+        }
+        guard disc.sig.fileCount > 0 else { return nil }
+        return "\(source.rawValue):\(disc.sig.hexString)"
     }
 
     func scanSource(
@@ -177,23 +313,49 @@ final class ExternalUsageScanner: @unchecked Sendable {
         rangeSpec: String,
         gapMinutes: Int = NativeScannerLogic.defaultGapMinutes,
         now: Date = Date(),
-        timeZone: TimeZone = .autoupdatingCurrent
+        timeZone: TimeZone = .autoupdatingCurrent,
+        isCurrent: (@Sendable () -> Bool)? = nil,
+        authGuard: ExternalAuthGuard? = nil
     ) -> ExternalSourceScanReport? {
-        guard source != .antigravity, gapMinutes >= 1 else { return nil }
-        guard let range = resolveExternalRange(rangeSpec, now: now, timeZone: timeZone) else { return nil }
+        let outcome = scanSourceOutcome(source, rangeSpec: rangeSpec, gapMinutes: gapMinutes, now: now, timeZone: timeZone, isCurrent: isCurrent, authGuard: authGuard)
+        return outcome.diagnostics.isFailed ? nil : outcome.report
+    }
+
+    func scanSourceOutcome(
+        _ source: AgentSource,
+        rangeSpec: String,
+        gapMinutes: Int = NativeScannerLogic.defaultGapMinutes,
+        now: Date = Date(),
+        timeZone: TimeZone = .autoupdatingCurrent,
+        isCurrent: (@Sendable () -> Bool)? = nil,
+        authGuard: ExternalAuthGuard? = nil
+    ) -> (report: ExternalSourceScanReport?, diagnostics: SourceScanDiagnostics) {
+        let guardObj = authGuard ?? .checking(isCurrent)
+        let alive = guardObj.isCurrent
+        guard source != .antigravity, gapMinutes >= 1, alive() else {
+            return (nil, .failedAll(missingDateRanges: [rangeSpec]))
+        }
+        guard let range = resolveExternalRange(rangeSpec, now: now, timeZone: timeZone) else {
+            return (nil, .failedAll(missingDateRanges: [rangeSpec]))
+        }
 
         let tzStamp = NativeScannerLogic.timeZoneStamp(for: timeZone)
         let pricingStamp = currentPricingStamp()
 
-        if let fastSig = computeFastSignature(for: source) {
+        if let fastSig = computeFastSignature(for: source, authGuard: guardObj) {
+            guard alive() else {
+                return (nil, .failedAll(missingDateRanges: [rangeSpec]))
+            }
             if fastSig.fileCount == 0 {
-                return ExternalSourceScanReport(
+                let emptyReport = ExternalSourceScanReport(
                     source: source,
                     period: PeriodUsage(cost: 0, models: [], totalMessages: 0, totalTokens: 0),
                     allDays: [],
                     time: TimeData(gapMinutes: gapMinutes, days: [:]),
-                    hasAnyLocalData: false
+                    hasAnyLocalData: false,
+                    diagnostics: .completeClean
                 )
+                return (emptyReport, .completeClean)
             }
             let fastKey = RangeCacheKey(
                 source: source,
@@ -204,20 +366,40 @@ final class ExternalUsageScanner: @unchecked Sendable {
                 pricingStamp: pricingStamp,
                 fsSig: fastSig
             )
-            if let hit = stateLock.withLock({ rangeCache[fastKey] }) {
-                return hit
+            if let hit = stateLock.withLock({ rangeCache[fastKey] }), hit.diagnostics.isComplete {
+                return alive() ? (hit, hit.diagnostics) : (nil, .failedAll(missingDateRanges: [rangeSpec]))
             }
         }
+        guard alive() else {
+            return (nil, .failedAll(missingDateRanges: [rangeSpec]))
+        }
 
-        let (files, fsSig) = discoverFiles(for: source)
+        let disc = discoverFilesDetailed(for: source, authGuard: guardObj)
+        // P0-A: An aborted discovery (!alive()) MUST NOT be classified as a clean empty .complete scan!
+        guard alive() else {
+            return (nil, .failedAll(missingDateRanges: [rangeSpec]))
+        }
+        let files = disc.files
+        let fsSig = disc.sig
         if files.isEmpty {
-            return ExternalSourceScanReport(
+            let diag = Self.buildScanDiagnostics(
+                discoveredFiles: 0,
+                failedFiles: disc.failedFileCount,
+                failedDirs: disc.failedDirectoryCount,
+                missingDateRanges: (disc.failedFileCount > 0 || disc.failedDirectoryCount > 0) ? [rangeSpec] : []
+            )
+            if diag.isFailed {
+                return (nil, diag)
+            }
+            let emptyReport = ExternalSourceScanReport(
                 source: source,
                 period: PeriodUsage(cost: 0, models: [], totalMessages: 0, totalTokens: 0),
                 allDays: [],
                 time: TimeData(gapMinutes: gapMinutes, days: [:]),
-                hasAnyLocalData: false
+                hasAnyLocalData: false,
+                diagnostics: diag
             )
+            return (emptyReport, diag)
         }
 
         let respKey = RangeCacheKey(
@@ -229,8 +411,13 @@ final class ExternalUsageScanner: @unchecked Sendable {
             pricingStamp: pricingStamp,
             fsSig: fsSig
         )
-        if let hit = stateLock.withLock({ rangeCache[respKey] }) {
-            return hit
+        if disc.failedDirectoryCount == 0 && disc.failedFileCount == 0,
+           let hit = stateLock.withLock({ rangeCache[respKey] }),
+           hit.diagnostics.isComplete {
+            return alive() ? (hit, hit.diagnostics) : (nil, .failedAll(missingDateRanges: [rangeSpec]))
+        }
+        guard alive() else {
+            return (nil, .failedAll(missingDateRanges: [rangeSpec]))
         }
 
         // Load pricing concurrently with parsing when cold so 4 MB LiteLLM decode hides behind mmap I/O.
@@ -261,23 +448,39 @@ final class ExternalUsageScanner: @unchecked Sendable {
             tzStamp: tzStamp,
             timeZone: timeZone,
             startEpoch: rangeSpec == "all" ? nil : (Int(floor(range.startEpoch)) - windowPad),
-            endEpoch: rangeSpec == "all" ? nil : (Int(ceil(range.endEpoch)) + windowPad)
+            endEpoch: rangeSpec == "all" ? nil : (Int(ceil(range.endEpoch)) + windowPad),
+            authGuard: guardObj
         )
 
         if needPricingLoad { pricingGroup.wait() }
+        guard alive() else {
+            return (nil, .failedAll(missingDateRanges: [rangeSpec]))
+        }
 
-        let report: ExternalSourceScanReport
+        let totalFailedFiles = disc.failedFileCount &+ resolvedSlots.failedFileCount
+        let diagnostics = Self.buildScanDiagnostics(
+            discoveredFiles: files.count &+ disc.failedFileCount,
+            failedFiles: totalFailedFiles,
+            failedDirs: disc.failedDirectoryCount,
+            missingDateRanges: (totalFailedFiles > 0 || disc.failedDirectoryCount > 0) ? [rangeSpec] : []
+        )
+        if diagnostics.isFailed {
+            return (nil, diagnostics)
+        }
+
+        let baseReport: ExternalSourceScanReport
         if let idx = resolvedSlots.index {
             if resolvedSlots.targetSlots.isEmpty && resolvedSlots.timeSlots.isEmpty {
-                report = ExternalSourceScanReport(
+                baseReport = ExternalSourceScanReport(
                     source: source,
                     period: PeriodUsage(cost: 0, models: [], totalMessages: 0, totalTokens: 0),
                     allDays: [],
                     time: TimeData(gapMinutes: gapMinutes, days: [:]),
-                    hasAnyLocalData: true
+                    hasAnyLocalData: true,
+                    diagnostics: diagnostics
                 )
             } else {
-                report = ExternalParsersLogic.aggregateFromMappedCache(
+                baseReport = ExternalParsersLogic.aggregateFromMappedCache(
                     source: source,
                     index: idx,
                     targetSlots: resolvedSlots.targetSlots,
@@ -288,18 +491,19 @@ final class ExternalUsageScanner: @unchecked Sendable {
                     homeDir: homeDir,
                     gapMinutes: gapMinutes,
                     timeZone: timeZone
-                )
+                ).withDiagnostics(diagnostics)
             }
         } else if resolvedSlots.fallbackEntries.isEmpty {
-            report = ExternalSourceScanReport(
+            baseReport = ExternalSourceScanReport(
                 source: source,
                 period: PeriodUsage(cost: 0, models: [], totalMessages: 0, totalTokens: 0),
                 allDays: [],
                 time: TimeData(gapMinutes: gapMinutes, days: [:]),
-                hasAnyLocalData: true
+                hasAnyLocalData: true,
+                diagnostics: diagnostics
             )
         } else {
-            report = ExternalParsersLogic.aggregate(
+            baseReport = ExternalParsersLogic.aggregate(
                 source: source,
                 entries: resolvedSlots.fallbackEntries,
                 startDayKey: range.startDayKey,
@@ -308,11 +512,115 @@ final class ExternalUsageScanner: @unchecked Sendable {
                 homeDir: homeDir,
                 gapMinutes: gapMinutes,
                 timeZone: timeZone
-            )
+            ).withDiagnostics(diagnostics)
         }
 
-        storeRangeCache(report, for: respKey)
-        return report
+        guard alive() else {
+            return (nil, .failedAll(missingDateRanges: [rangeSpec]))
+        }
+        if diagnostics.isComplete {
+            storeRangeCache(baseReport, for: respKey)
+        }
+        return (baseReport, diagnostics)
+    }
+
+    func scanYearTimeOutcome(
+        source: AgentSource,
+        year: Int,
+        gapMinutes: Int = NativeScannerLogic.defaultGapMinutes,
+        now: Date = Date(),
+        timeZone: TimeZone = .autoupdatingCurrent,
+        isCurrent: (@Sendable () -> Bool)? = nil,
+        authGuard: ExternalAuthGuard? = nil
+    ) -> ExternalYearTimeScanOutcome {
+        let guardObj = authGuard ?? .checking(isCurrent)
+        let alive = guardObj.isCurrent
+        guard source != .antigravity, gapMinutes >= 1, (1970...9998).contains(year), alive() else {
+            return ExternalYearTimeScanOutcome(days: [:], diagnostics: .failedAll(missingDateRanges: ["\(year)"]))
+        }
+        let tzStamp = NativeScannerLogic.timeZoneStamp(for: timeZone)
+        if let fastSig = computeFastSignature(for: source, authGuard: guardObj) {
+            guard alive() else {
+                return ExternalYearTimeScanOutcome(days: [:], diagnostics: .failedAll(missingDateRanges: ["\(year)"]))
+            }
+            if fastSig.fileCount == 0 {
+                return ExternalYearTimeScanOutcome(days: [:], diagnostics: .completeClean)
+            }
+            let fastKey = YearCacheKey(source: source, year: year, gapMinutes: gapMinutes, tzStamp: tzStamp, fsSig: fastSig)
+            if let hit = stateLock.withLock({ yearCache[fastKey] }) {
+                return alive()
+                    ? ExternalYearTimeScanOutcome(days: hit, diagnostics: .completeClean)
+                    : ExternalYearTimeScanOutcome(days: [:], diagnostics: .failedAll(missingDateRanges: ["\(year)"]))
+            }
+        }
+        guard alive() else {
+            return ExternalYearTimeScanOutcome(days: [:], diagnostics: .failedAll(missingDateRanges: ["\(year)"]))
+        }
+        let disc = discoverFilesDetailed(for: source, authGuard: guardObj)
+        guard alive() else {
+            return ExternalYearTimeScanOutcome(days: [:], diagnostics: .failedAll(missingDateRanges: ["\(year)"]))
+        }
+        let files = disc.files
+        let fsSig = disc.sig
+        if files.isEmpty {
+            let diag = Self.buildScanDiagnostics(
+                discoveredFiles: 0,
+                failedFiles: disc.failedFileCount,
+                failedDirs: disc.failedDirectoryCount,
+                missingDateRanges: (disc.failedFileCount > 0 || disc.failedDirectoryCount > 0) ? ["\(year)"] : []
+            )
+            return ExternalYearTimeScanOutcome(days: [:], diagnostics: diag)
+        }
+
+        let key = YearCacheKey(source: source, year: year, gapMinutes: gapMinutes, tzStamp: tzStamp, fsSig: fsSig)
+        if disc.failedDirectoryCount == 0 && disc.failedFileCount == 0,
+           let hit = stateLock.withLock({ yearCache[key] }) {
+            return alive()
+                ? ExternalYearTimeScanOutcome(days: hit, diagnostics: .completeClean)
+                : ExternalYearTimeScanOutcome(days: [:], diagnostics: .failedAll(missingDateRanges: ["\(year)"]))
+        }
+        guard alive() else {
+            return ExternalYearTimeScanOutcome(days: [:], diagnostics: .failedAll(missingDateRanges: ["\(year)"]))
+        }
+
+        let spec = String(format: "%04d-01-01:%04d-12-31", year, year)
+        let yrRange = resolveExternalRange(spec, now: now, timeZone: timeZone)
+        let resolvedTriples = resolveTimeTriplesDetailed(
+            source: source,
+            files: files,
+            gapMinutes: gapMinutes,
+            tzStamp: tzStamp,
+            timeZone: timeZone,
+            startEpoch: yrRange.map { Int(floor($0.startEpoch)) - 86_400 },
+            endEpoch: yrRange.map { Int(ceil($0.endEpoch)) + 86_400 },
+            authGuard: guardObj
+        )
+        guard alive() else {
+            return ExternalYearTimeScanOutcome(days: [:], diagnostics: .failedAll(missingDateRanges: ["\(year)"]))
+        }
+        let totalFailedFiles = disc.failedFileCount &+ resolvedTriples.failedFileCount
+        let diagnostics = Self.buildScanDiagnostics(
+            discoveredFiles: files.count &+ disc.failedFileCount,
+            failedFiles: totalFailedFiles,
+            failedDirs: disc.failedDirectoryCount,
+            missingDateRanges: (totalFailedFiles > 0 || disc.failedDirectoryCount > 0) ? ["\(year)"] : []
+        )
+        if diagnostics.isFailed {
+            return ExternalYearTimeScanOutcome(days: [:], diagnostics: diagnostics)
+        }
+        let days = ExternalParsersLogic.aggregateYearTimeIntervals(
+            triples: resolvedTriples.triples,
+            year: year,
+            gapMinutes: gapMinutes,
+            timeZone: timeZone
+        )
+        guard alive() else {
+            return ExternalYearTimeScanOutcome(days: [:], diagnostics: .failedAll(missingDateRanges: ["\(year)"]))
+        }
+        if diagnostics.isComplete {
+            storeYearCache(days, for: key)
+        }
+        return ExternalYearTimeScanOutcome(days: days, diagnostics: diagnostics)
     }
 
     func scanYearTimeIntervals(
@@ -320,45 +628,12 @@ final class ExternalUsageScanner: @unchecked Sendable {
         year: Int,
         gapMinutes: Int = NativeScannerLogic.defaultGapMinutes,
         now: Date = Date(),
-        timeZone: TimeZone = .autoupdatingCurrent
+        timeZone: TimeZone = .autoupdatingCurrent,
+        isCurrent: (@Sendable () -> Bool)? = nil,
+        authGuard: ExternalAuthGuard? = nil
     ) -> [String: DayTimeUsage]? {
-        _ = now
-        guard source != .antigravity, gapMinutes >= 1, (1970...9998).contains(year) else { return nil }
-        let tzStamp = NativeScannerLogic.timeZoneStamp(for: timeZone)
-        if let fastSig = computeFastSignature(for: source) {
-            if fastSig.fileCount == 0 { return [:] }
-            let fastKey = YearCacheKey(source: source, year: year, gapMinutes: gapMinutes, tzStamp: tzStamp, fsSig: fastSig)
-            if let hit = stateLock.withLock({ yearCache[fastKey] }) {
-                return hit
-            }
-        }
-        let (files, fsSig) = discoverFiles(for: source)
-        if files.isEmpty { return [:] }
-
-        let key = YearCacheKey(source: source, year: year, gapMinutes: gapMinutes, tzStamp: tzStamp, fsSig: fsSig)
-        if let hit = stateLock.withLock({ yearCache[key] }) {
-            return hit
-        }
-
-        let spec = String(format: "%04d-01-01:%04d-12-31", year, year)
-        let yrRange = resolveExternalRange(spec, now: now, timeZone: timeZone)
-        let triples = resolveTimeTriples(
-            source: source,
-            files: files,
-            gapMinutes: gapMinutes,
-            tzStamp: tzStamp,
-            timeZone: timeZone,
-            startEpoch: yrRange.map { Int(floor($0.startEpoch)) - 86_400 },
-            endEpoch: yrRange.map { Int(ceil($0.endEpoch)) + 86_400 }
-        )
-        let days = ExternalParsersLogic.aggregateYearTimeIntervals(
-            triples: triples,
-            year: year,
-            gapMinutes: gapMinutes,
-            timeZone: timeZone
-        )
-        storeYearCache(days, for: key)
-        return days
+        let outcome = scanYearTimeOutcome(source: source, year: year, gapMinutes: gapMinutes, now: now, timeZone: timeZone, isCurrent: isCurrent, authGuard: authGuard)
+        return outcome.diagnostics.isFailed ? nil : outcome.days
     }
 
     func scanYearTime(
@@ -366,9 +641,11 @@ final class ExternalUsageScanner: @unchecked Sendable {
         year: Int,
         gapMinutes: Int = NativeScannerLogic.defaultGapMinutes,
         now: Date = Date(),
-        timeZone: TimeZone = .autoupdatingCurrent
+        timeZone: TimeZone = .autoupdatingCurrent,
+        isCurrent: (@Sendable () -> Bool)? = nil,
+        authGuard: ExternalAuthGuard? = nil
     ) -> [String: Int]? {
-        scanYearTimeIntervals(source: source, year: year, gapMinutes: gapMinutes, now: now, timeZone: timeZone)?
+        scanYearTimeIntervals(source: source, year: year, gapMinutes: gapMinutes, now: now, timeZone: timeZone, isCurrent: isCurrent, authGuard: authGuard)?
             .mapValues(\.totalSeconds)
     }
 
@@ -377,8 +654,13 @@ final class ExternalUsageScanner: @unchecked Sendable {
         filter: SessionDrillDownFilter,
         liveSessionIds: Set<String> = [],
         limit: Int = 5,
-        timeZone: TimeZone = .autoupdatingCurrent
+        timeZone: TimeZone = .autoupdatingCurrent,
+        isCurrent: (@Sendable () -> Bool)? = nil,
+        authGuardForSource: (@Sendable (AgentSource) -> ExternalAuthGuard)? = nil
     ) -> [SessionSummaryDigest] {
+        let fallbackGuard = ExternalAuthGuard.checking(isCurrent)
+        let alive = fallbackGuard.isCurrent
+        guard alive() else { return [] }
         let extSources = AgentSource.allCases.filter { $0 != .antigravity && sources.contains($0) }
         guard !extSources.isEmpty else { return [] }
         let cap = max(1, limit)
@@ -399,8 +681,10 @@ final class ExternalUsageScanner: @unchecked Sendable {
 
         var combined: [SessionSummaryDigest] = []
         for src in extSources {
-            let (files, _) = discoverFiles(for: src)
-            guard !files.isEmpty else { continue }
+            let srcGuard = authGuardForSource?(src) ?? fallbackGuard
+            guard alive(), srcGuard.isCurrent() else { return [] }
+            let (files, _) = discoverFiles(for: src, authGuard: srcGuard)
+            guard alive(), srcGuard.isCurrent(), !files.isEmpty else { continue }
             let resolvedSlots = resolveTargetAndTimeSlots(
                 source: src,
                 files: files,
@@ -408,8 +692,10 @@ final class ExternalUsageScanner: @unchecked Sendable {
                 tzStamp: tzStamp,
                 timeZone: timeZone,
                 startEpoch: filterEpochs.start,
-                endEpoch: filterEpochs.end
+                endEpoch: filterEpochs.end,
+                authGuard: srcGuard
             )
+            guard alive(), srcGuard.isCurrent() else { return [] }
             let items: [SessionSummaryDigest]
             if let idx = resolvedSlots.index {
                 items = ExternalParsersLogic.queryTopSessionsFromMappedCache(
@@ -437,6 +723,7 @@ final class ExternalUsageScanner: @unchecked Sendable {
             }
             combined.append(contentsOf: items)
         }
+        guard alive() else { return [] }
         combined.sort {
             if $0.costUSD != $1.costUSD { return $0.costUSD > $1.costUSD }
             if $0.totalTokens != $1.totalTokens { return $0.totalTokens > $1.totalTokens }
@@ -449,8 +736,13 @@ final class ExternalUsageScanner: @unchecked Sendable {
     func listRecentMissions(
         sources: Set<AgentSource>,
         liveSessionIds: Set<String> = [],
-        limit: Int = 30
+        limit: Int = 30,
+        isCurrent: (@Sendable () -> Bool)? = nil,
+        authGuardForSource: (@Sendable (AgentSource) -> ExternalAuthGuard)? = nil
     ) -> [ReplayMissionSummary] {
+        let fallbackGuard = ExternalAuthGuard.checking(isCurrent)
+        let alive = fallbackGuard.isCurrent
+        guard alive() else { return [] }
         let extSources = AgentSource.allCases.filter { $0 != .antigravity && sources.contains($0) }
         guard !extSources.isEmpty else { return [] }
         let cap = max(1, limit)
@@ -459,15 +751,20 @@ final class ExternalUsageScanner: @unchecked Sendable {
 
         var combined: [ReplayMissionSummary] = []
         for src in extSources {
-            let (files, _) = discoverFiles(for: src)
-            guard !files.isEmpty else { continue }
+            let srcGuard = authGuardForSource?(src) ?? fallbackGuard
+            guard alive(), srcGuard.isCurrent() else { return [] }
+            let (files, _) = discoverFiles(for: src, authGuard: srcGuard)
+            guard alive(), srcGuard.isCurrent(), !files.isEmpty else { continue }
             let entries = resolveHeaderEntries(
                 source: src,
                 files: files,
                 gapMinutes: NativeScannerLogic.defaultGapMinutes,
                 tzStamp: tzStamp,
-                timeZone: tz
+                timeZone: tz,
+                countResponses: src == .codex,
+                authGuard: srcGuard
             )
+            guard alive(), srcGuard.isCurrent() else { return [] }
             combined.append(contentsOf: ExternalParsersLogic.listRecentMissions(
                 source: src,
                 entries: entries,
@@ -476,6 +773,7 @@ final class ExternalUsageScanner: @unchecked Sendable {
                 limit: cap
             ))
         }
+        guard alive() else { return [] }
         combined.sort {
             if $0.lastActiveAt != $1.lastActiveAt { return $0.lastActiveAt > $1.lastActiveAt }
             return $0.id < $1.id
@@ -483,75 +781,118 @@ final class ExternalUsageScanner: @unchecked Sendable {
         return Array(combined.prefix(cap))
     }
 
-    func loadTimeline(missionId: String) -> ReplayTimeline? {
-        guard let (source, rawSid) = ExternalParsersLogic.parseNamespacedMissionId(missionId) else { return nil }
+    /// Shared discovery includes active and archived sessions via rootDirectories.
+    func codexReplayFiles(
+        threadIds: Set<String>,
+        isCurrent: (@Sendable () -> Bool)? = nil,
+        authGuard: ExternalAuthGuard? = nil
+    ) -> [ExternalParsedFileEntry] {
+        let guardObj = authGuard ?? .checking(isCurrent)
+        let alive = guardObj.isCurrent
+        guard !threadIds.isEmpty, alive() else { return [] }
         let tz = TimeZone.autoupdatingCurrent
-        let tzStamp = NativeScannerLogic.timeZoneStamp(for: tz)
-        let (files, _) = discoverFiles(for: source)
-        guard !files.isEmpty else { return nil }
-
+        let files = discoverFiles(for: .codex, authGuard: guardObj).0
+        guard alive(), !files.isEmpty else { return [] }
         let entries = resolveHeaderEntries(
-            source: source,
+            source: .codex,
             files: files,
             gapMinutes: NativeScannerLogic.defaultGapMinutes,
-            tzStamp: tzStamp,
-            timeZone: tz
+            tzStamp: NativeScannerLogic.timeZoneStamp(for: tz),
+            timeZone: tz,
+            authGuard: guardObj
         )
-        let matching = entries.filter { $0.sessionId == rawSid && !$0.isSubagent }.sorted { $0.path < $1.path }
-        let targetEntries = matching.isEmpty ? entries.filter { $0.sessionId == rawSid }.sorted { $0.path < $1.path } : matching
-        guard !targetEntries.isEmpty else { return nil }
+        guard alive() else { return [] }
+        let tree = CodexThreadIndex(entries)
+        let ids = Set(threadIds.flatMap { tree.subtree($0).map(\.id) })
+        return entries.filter { ids.contains($0.sessionId) }.sorted { $0.path < $1.path }
+    }
 
-        let stamp = targetEntries.map { "\($0.path):\($0.mtimeNs):\($0.size)" }.joined(separator: "|")
+    func loadCodexSteps(
+        _ entries: [ExternalParsedFileEntry],
+        isCurrent: (@Sendable () -> Bool)? = nil,
+        authGuard: ExternalAuthGuard? = nil
+    ) -> [String: [ReplayRawStep]] {
+        let guardObj = authGuard ?? .checking(isCurrent)
+        guard guardObj.isCurrent() else { return [:] }
+        return ExternalParsersLogic.codexReplaySteps(entries: entries, homeDir: homeDir) { entry in
+            guard guardObj.isCurrent() else { return nil }
+            self.onExternalIOAttempt?(.codex, "file", entry.path)
+            guard guardObj.isCurrent() else { return nil }
+            return self.readFileMappedOrRead(at: entry.path, source: .codex, authGuard: guardObj)
+        }
+    }
+
+    func loadTimeline(
+        missionId: String,
+        isCurrent: (@Sendable () -> Bool)? = nil,
+        authGuard: ExternalAuthGuard? = nil
+    ) -> ReplayTimeline? {
+        let guardObj = authGuard ?? .checking(isCurrent)
+        let alive = guardObj.isCurrent
+        guard alive(), let (source, rawSid) = ExternalParsersLogic.parseNamespacedMissionId(missionId) else { return nil }
+        let targetEntries: [ExternalParsedFileEntry]
+        if source == .codex {
+            targetEntries = codexReplayFiles(threadIds: [rawSid], authGuard: guardObj)
+        } else {
+            let tz = TimeZone.autoupdatingCurrent
+            let files = discoverFiles(for: source, authGuard: guardObj).0
+            guard alive(), !files.isEmpty else { return nil }
+            let entries = resolveHeaderEntries(
+                source: source,
+                files: files,
+                gapMinutes: NativeScannerLogic.defaultGapMinutes,
+                tzStamp: NativeScannerLogic.timeZoneStamp(for: tz),
+                timeZone: tz,
+                authGuard: guardObj
+            )
+                .filter { $0.sessionId == rawSid }.sorted { $0.path < $1.path }
+            let main = entries.filter { !$0.isSubagent }
+            targetEntries = main.isEmpty ? entries : main
+        }
+        guard alive(), !targetEntries.isEmpty else { return nil }
+
+        let pricing = loadPricingCatalog()
+        guard alive() else { return nil }
+        let stamp = "\(pricing.replaySignature)|" + targetEntries.map { "\($0.inode):\($0.path):\($0.mtimeNs):\($0.size)" }.joined(separator: "|")
         if let cached = stateLock.withLock({ replayCache[missionId] }), cached.stamp == stamp {
-            return cached.timeline
+            return alive() ? cached.timeline : nil
         }
 
         var allSteps: [ReplayRawStep] = []
-        var bestCwd = targetEntries.first(where: { $0.cwd != "unknown" })?.cwd ?? "unknown"
-        var bestTitle = targetEntries.first(where: { !$0.firstMsg.isEmpty })?.firstMsg ?? ""
-
-        for entry in targetEntries {
-            guard let data = readFileCapped(at: entry.path, maxBytes: Self.maxReplayFileBytes), !data.isEmpty else { continue }
-            let parsed: (steps: [ReplayRawStep], cwd: String, title: String)
-            switch source {
-            case .codex:
-                parsed = ExternalParsersLogic.parseCodexReplaySteps(
-                    data: data, workspacePath: bestCwd == "unknown" ? nil : bestCwd, homeDir: homeDir
-                )
-            case .claudeCode:
-                parsed = ExternalParsersLogic.parseClaudeReplaySteps(
-                    data: data, workspacePath: bestCwd == "unknown" ? nil : bestCwd, homeDir: homeDir
-                )
-            case .antigravity:
-                continue
-            }
+        var children: [ReplayChildInput] = []
+        let direct = targetEntries.filter { $0.sessionId == rawSid }
+        var bestCwd = direct.first(where: { $0.cwd != "unknown" })?.cwd ?? "unknown"
+        var bestTitle = direct.first(where: { !$0.firstMsg.isEmpty })?.firstMsg ?? ""
+        if source == .codex {
+            guard alive() else { return nil }
+            let tracks = loadCodexSteps(targetEntries, authGuard: guardObj)
+            guard alive() else { return nil }
+            allSteps = tracks[rawSid] ?? []
+            children = CodexThreadIndex(targetEntries).replayChildren(of: rawSid, steps: tracks)
+        }
+        for entry in targetEntries where source == .claudeCode {
+            guard alive() else { return nil }
+            onExternalIOAttempt?(.claudeCode, "file", entry.path)
+            guard alive() else { return nil }
+            guard let data = readFileCapped(at: entry.path, maxBytes: Self.maxClaudeReplayFileBytes, source: .claudeCode, authGuard: guardObj), !data.isEmpty else { continue }
+            let parsed = ExternalParsersLogic.parseClaudeReplaySteps(
+                data: data, workspacePath: bestCwd == "unknown" ? nil : bestCwd, homeDir: homeDir
+            )
             if bestCwd == "unknown" && !parsed.cwd.isEmpty { bestCwd = parsed.cwd }
             if bestTitle.isEmpty && !parsed.title.isEmpty { bestTitle = parsed.title }
-            let baseOffset = allSteps.count
-            for s in parsed.steps {
-                allSteps.append(ReplayRawStep(
-                    stepIndex: baseOffset + s.stepIndex,
-                    timestamp: s.timestamp, type: s.type, status: s.status, model: s.model,
-                    inputTokens: s.inputTokens, cacheReadTokens: s.cacheReadTokens,
-                    cacheWriteTokens: s.cacheWriteTokens, outputTokens: s.outputTokens,
-                    toolNames: s.toolNames, workflowDescriptions: s.workflowDescriptions,
-                    subagentTargets: s.subagentTargets, thinkingTokens: s.thinkingTokens,
-                    responseTokens: s.responseTokens, ttftSec: s.ttftSec, decodeSec: s.decodeSec,
-                    toolSec: s.toolSec, gateWaitSec: s.gateWaitSec, hasErrorDetails: s.hasErrorDetails,
-                    editedFiles: s.editedFiles, readFiles: s.readFiles, commands: s.commands,
-                    errorCategory: s.errorCategory, gateToolName: s.gateToolName
-                ))
+            for var step in parsed.steps {
+                step.stepIndex = allSteps.count
+                allSteps.append(step)
             }
         }
 
-        let pricing = loadPricingCatalog()
-        guard let timeline = ExternalParsersLogic.buildExternalTimeline(
+        guard alive(), let timeline = ExternalParsersLogic.buildExternalTimeline(
             source: source,
             missionId: missionId,
             title: bestTitle,
             workspacePath: bestCwd,
             homeDir: homeDir,
-            steps: allSteps,
+            steps: allSteps, children: children,
             pricing: pricing
         ) else { return nil }
 
@@ -631,7 +972,7 @@ final class ExternalUsageScanner: @unchecked Sendable {
         return PricingStamp(path: path, mtimeNs: mtimeNs, size: Int64(st.st_size))
     }
 
-    private func loadPricingCatalog() -> NativePricingCatalog {
+    func loadPricingCatalog() -> NativePricingCatalog {
         if homeDir == Self.stripTrailingSlash(NSHomeDirectory()) {
             return NativeUsageScanner.shared.sharedReadOnlyPricingCatalog(cacheDir: cacheDirOverride)
         }
@@ -701,18 +1042,31 @@ final class ExternalUsageScanner: @unchecked Sendable {
             && name[len &- 3] == 0x6F && name[len &- 2] == 0x6E && name[len &- 1] == 0x6C
     }
 
-    private func directoryContainsJSONL(_ root: String) -> Bool {
+    private func directoryContainsJSONL(_ root: String, source: AgentSource, authGuard: ExternalAuthGuard) -> Bool {
+        let alive = authGuard.isCurrent
         var stack: [String] = [root]
         var visitedDirs = Set<UInt64>()
         while let dirPath = stack.popLast() {
+            guard alive() else { return false }
             var dirSt = Darwin.stat()
             guard stat(dirPath, &dirSt) == 0, (dirSt.st_mode & S_IFMT) == S_IFDIR else { continue }
             let dirKey = (UInt64(UInt32(bitPattern: dirSt.st_dev)) << 32) ^ UInt64(dirSt.st_ino)
             guard visitedDirs.insert(dirKey).inserted else { continue }
-            guard let dir = Darwin.opendir(dirPath) else { continue }
+            guard alive() else { return false }
+            onExternalIOAttempt?(source, "dir", dirPath)
+            guard alive() else { return false }
+            guard let dirFD = authGuard.runCritical({
+                Darwin.open(dirPath, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+            }) else { return false }
+            guard dirFD >= 0 else { continue }
+            guard let dir = Darwin.fdopendir(dirFD) else {
+                Darwin.close(dirFD)
+                continue
+            }
             defer { Darwin.closedir(dir) }
             let fd = Darwin.dirfd(dir)
             while let ent = Darwin.readdir(dir) {
+                guard alive() else { return false }
                 let nLen = Int(ent.pointee.d_namlen)
                 guard nLen > 0 else { continue }
                 let dType = ent.pointee.d_type
@@ -750,27 +1104,35 @@ final class ExternalUsageScanner: @unchecked Sendable {
         return false
     }
 
-    private func computeFastSignature(for source: AgentSource) -> SourceFSSig? {
-        guard let topo = stateLock.withLock({ cachedTopologies[source] }) else { return nil }
+    private func computeFastSignature(for source: AgentSource, authGuard: ExternalAuthGuard) -> SourceFSSig? {
+        let alive = authGuard.isCurrent
+        guard alive(), let topo = stateLock.withLock({ cachedTopologies[source] }) else { return nil }
         var st = Darwin.stat()
         for missing in topo.missingRoots {
-            if stat(missing, &st) == 0 { return nil }
+            guard alive() else { return nil }
+            if stat(missing, &st) == 0 || (errno != ENOENT && errno != ENOTDIR) { return nil }
         }
         let nonFileDirs = topo.nonFileDirs
         let fileDirs = topo.fileDirs
-        if fileDirs.isEmpty && nonFileDirs.isEmpty { return SourceFSSig() }
+        if fileDirs.isEmpty && nonFileDirs.isEmpty { return alive() ? SourceFSSig() : nil }
 
+        let ioHook = onExternalIOAttempt
         let totalWork = fileDirs.count + nonFileDirs.count
         let workerCount = min(4, max(1, totalWork >= 8 ? 4 : 1))
         if workerCount == 1 {
             for nf in nonFileDirs {
+                guard alive() else { return nil }
                 guard stat(nf.path, &st) == 0, (st.st_mode & S_IFMT) == S_IFDIR else { return nil }
                 let devIno = (UInt64(UInt32(bitPattern: st.st_dev)) << 32) ^ UInt64(st.st_ino)
                 let mNs = Int64(st.st_mtimespec.tv_sec) &* 1_000_000_000 &+ Int64(st.st_mtimespec.tv_nsec)
                 if devIno != nf.devIno || mNs != nf.mtimeNs { return nil }
             }
-            return fileDirs.isEmpty ? SourceFSSig() : Self.scanFileDirsSignatureSlice(fileDirs, start: 0, end: fileDirs.count)
+            return fileDirs.isEmpty
+                ? (alive() ? SourceFSSig() : nil)
+                : Self.scanFileDirsSignatureSlice(fileDirs, start: 0, end: fileDirs.count, source: source, hooks: dirEnumHooks, authGuard: authGuard, ioHook: ioHook)
         }
+
+        let hooks = dirEnumHooks
 
         var partialSigs = Array<SourceFSSig>(repeating: SourceFSSig(), count: workerCount)
         var failedFlag = false
@@ -782,13 +1144,19 @@ final class ExternalUsageScanner: @unchecked Sendable {
                 os_unfair_lock_lock(&failLock)
                 let alreadyFailed = failedFlag
                 os_unfair_lock_unlock(&failLock)
-                if alreadyFailed { return }
+                if alreadyFailed || !alive() { return }
 
                 let nfS = w * nfChunk
                 let nfE = min(nonFileDirs.count, nfS + nfChunk)
                 if nfS < nfE {
                     var localSt = Darwin.stat()
                     for i in nfS..<nfE {
+                        if !alive() {
+                            os_unfair_lock_lock(&failLock)
+                            failedFlag = true
+                            os_unfair_lock_unlock(&failLock)
+                            return
+                        }
                         let nf = nonFileDirs[i]
                         guard stat(nf.path, &localSt) == 0, (localSt.st_mode & S_IFMT) == S_IFDIR else {
                             os_unfair_lock_lock(&failLock)
@@ -810,7 +1178,7 @@ final class ExternalUsageScanner: @unchecked Sendable {
                 let s = w * fdChunk
                 let e = min(fileDirs.count, s + fdChunk)
                 guard s < e else { return }
-                if let sub = Self.scanFileDirsSignatureSlice(fileDirs, start: s, end: e) {
+                if let sub = Self.scanFileDirsSignatureSlice(fileDirs, start: s, end: e, source: source, hooks: hooks, authGuard: authGuard, ioHook: ioHook) {
                     sigBuf[w] = sub
                 } else {
                     os_unfair_lock_lock(&failLock)
@@ -819,13 +1187,22 @@ final class ExternalUsageScanner: @unchecked Sendable {
                 }
             }
         }
-        if failedFlag { return nil }
+        if failedFlag || !alive() { return nil }
         var total = SourceFSSig()
         for p in partialSigs { total.merge(p) }
         return total
     }
 
-    private static func scanFileDirsSignatureSlice(_ fileDirs: [CachedFileDir], start: Int, end: Int) -> SourceFSSig? {
+    private static func scanFileDirsSignatureSlice(
+        _ fileDirs: [CachedFileDir],
+        start: Int,
+        end: Int,
+        source: AgentSource,
+        hooks: DirEnumHooks,
+        authGuard: ExternalAuthGuard,
+        ioHook: (@Sendable (AgentSource, String, String) -> Void)? = nil
+    ) -> SourceFSSig? {
+        let alive = authGuard.isCurrent
         var al = attrlist()
         al.bitmapcount = UInt16(ATTR_BIT_MAP_COUNT)
         al.commonattr = attrgroup_t(ATTR_CMN_RETURNED_ATTRS)
@@ -843,8 +1220,13 @@ final class ExternalUsageScanner: @unchecked Sendable {
             let bulkLen = bulkBuf.count
 
             for idx in start..<end {
+                if !alive() { aborted = true; break }
                 let fdNode = fileDirs[idx]
-                let fd = Darwin.open(fdNode.path, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+                ioHook?(source, "dir", fdNode.path)
+                if !alive() { aborted = true; break }
+                guard let fd = authGuard.runCritical({
+                    Darwin.open(fdNode.path, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+                }) else { aborted = true; break }
                 guard fd >= 0 else { aborted = true; break }
                 var dirSt = Darwin.stat()
                 guard Darwin.fstat(fd, &dirSt) == 0, (dirSt.st_mode & S_IFMT) == S_IFDIR else {
@@ -861,7 +1243,9 @@ final class ExternalUsageScanner: @unchecked Sendable {
                 }
 
                 while true {
-                    let count = Darwin.getattrlistbulk(fd, &al, bulkBase, bulkLen, 0)
+                    if !alive() { aborted = true; break }
+                    let count = hooks.bulkRead(fdNode.path, fd, &al, bulkBase, bulkLen, 0)
+                    if !alive() { aborted = true; break }
                     if count < 0 { aborted = true; break }
                     if count == 0 { break }
                     var ptr = UnsafeRawPointer(bulkBase)
@@ -872,11 +1256,13 @@ final class ExternalUsageScanner: @unchecked Sendable {
                         var cur = ptr.advanced(by: 4 + MemoryLayout<attribute_set_t>.size)
 
                         var namePtr: UnsafePointer<UInt8>? = nil
+                        var nameCPtr: UnsafePointer<CChar>? = nil
                         var nameLen = 0
                         if (ret.commonattr & attrgroup_t(ATTR_CMN_NAME)) != 0 {
                             let ref = cur.loadUnaligned(as: attrreference_t.self)
                             let cPtr = cur.advanced(by: Int(ref.attr_dataoffset)).assumingMemoryBound(to: CChar.self)
                             nameLen = Int(strlen(cPtr))
+                            nameCPtr = cPtr
                             namePtr = UnsafeRawPointer(cPtr).assumingMemoryBound(to: UInt8.self)
                             cur = cur.advanced(by: MemoryLayout<attrreference_t>.size)
                         }
@@ -902,6 +1288,11 @@ final class ExternalUsageScanner: @unchecked Sendable {
                         }
 
                         if objType == fsobj_type_t(VREG.rawValue), fsize > 0, let nb = namePtr, Self.hasJSONLSuffix(nb, len: nameLen) {
+                            // M5: Verify actual R_OK permission so chmod 000 on a cached JSONL file invalidates fast signature!
+                            if let cp = nameCPtr, Darwin.faccessat(fd, cp, R_OK, 0) != 0 {
+                                aborted = true
+                                break
+                            }
                             let pHash = Self.fnv1a64Continue(fdNode.pathHashWithSlash, bytes: nb, count: nameLen)
                             sig.add(pathHash: pHash, inode: fileId, mtimeNs: mtimeNs, size: fsize)
                         } else if objType == fsobj_type_t(VLNK.rawValue) {
@@ -919,7 +1310,16 @@ final class ExternalUsageScanner: @unchecked Sendable {
         return aborted ? nil : sig
     }
 
-    private func discoverFiles(for source: AgentSource) -> ([DiscoveredExternalFile], SourceFSSig) {
+    private func discoverFiles(for source: AgentSource, authGuard: ExternalAuthGuard) -> ([DiscoveredExternalFile], SourceFSSig) {
+        let res = discoverFilesDetailed(for: source, authGuard: authGuard)
+        return (res.files, res.sig)
+    }
+
+    private func discoverFilesDetailed(for source: AgentSource, authGuard: ExternalAuthGuard) -> DiscoveredFilesOutcome {
+        let alive = authGuard.isCurrent
+        guard alive() else {
+            return DiscoveredFilesOutcome(files: [], sig: SourceFSSig(), failedDirectoryCount: 0, failedFileCount: 0)
+        }
         var files: [DiscoveredExternalFile] = []
         var sig = SourceFSSig()
         var visitedDirs = Set<UInt64>()
@@ -929,20 +1329,40 @@ final class ExternalUsageScanner: @unchecked Sendable {
         var nonFileDirs: [CachedNonFileDir] = []
         var fileDirs: [CachedFileDir] = []
         var canFastSign = true
+        var failedDirectoryCount = 0
+        var failedFileCount = 0
+        var aborted = false
 
         for root in rootDirectories(for: source) {
+            guard alive() else {
+                return DiscoveredFilesOutcome(files: [], sig: SourceFSSig(), failedDirectoryCount: 0, failedFileCount: 0)
+            }
             let clean = Self.stripTrailingSlash(root)
             var st = Darwin.stat()
-            if stat(clean, &st) == 0, (st.st_mode & S_IFMT) == S_IFDIR {
-                stack.append(clean)
+            if stat(clean, &st) == 0 {
+                if (st.st_mode & S_IFMT) == S_IFDIR {
+                    stack.append(clean)
+                } else {
+                    missingRoots.append(clean)
+                }
             } else {
-                missingRoots.append(clean)
+                let err = errno
+                if err == ENOENT || err == ENOTDIR {
+                    missingRoots.append(clean)
+                } else {
+                    failedDirectoryCount &+= 1
+                    canFastSign = false
+                }
             }
         }
         guard !stack.isEmpty else {
-            let emptyTopo = CachedDirTopology(missingRoots: missingRoots, nonFileDirs: [], fileDirs: [])
-            stateLock.withLock { cachedTopologies[source] = emptyTopo }
-            return ([], sig)
+            if canFastSign && failedDirectoryCount == 0 && failedFileCount == 0 && alive() {
+                let emptyTopo = CachedDirTopology(missingRoots: missingRoots, nonFileDirs: [], fileDirs: [])
+                stateLock.withLock { cachedTopologies[source] = emptyTopo }
+            } else if alive() {
+                stateLock.withLock { _ = cachedTopologies.removeValue(forKey: source) }
+            }
+            return DiscoveredFilesOutcome(files: [], sig: sig, failedDirectoryCount: failedDirectoryCount, failedFileCount: failedFileCount)
         }
 
         var al = attrlist()
@@ -959,10 +1379,25 @@ final class ExternalUsageScanner: @unchecked Sendable {
             let bulkLen = bulkBuf.count
 
             while let dirPath = stack.popLast() {
-                let fd = Darwin.open(dirPath, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+                if !alive() { aborted = true; break }
+                onExternalIOAttempt?(source, "dir", dirPath)
+                if !alive() { aborted = true; break }
+                var alreadyMarkedVisited = false
+                guard let fd = authGuard.runCritical({
+                    Darwin.open(dirPath, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+                }) else { aborted = true; break }
                 if fd >= 0 {
                     var dirSt = Darwin.stat()
-                    guard Darwin.fstat(fd, &dirSt) == 0, (dirSt.st_mode & S_IFMT) == S_IFDIR else {
+                    if Darwin.fstat(fd, &dirSt) != 0 {
+                        let fstatErr = errno
+                        Darwin.close(fd)
+                        canFastSign = false
+                        if fstatErr != ENOENT && fstatErr != ENOTDIR {
+                            failedDirectoryCount &+= 1
+                        }
+                        continue
+                    }
+                    guard (dirSt.st_mode & S_IFMT) == S_IFDIR else {
                         Darwin.close(fd)
                         continue
                     }
@@ -972,27 +1407,42 @@ final class ExternalUsageScanner: @unchecked Sendable {
                         Darwin.close(fd)
                         continue
                     }
+                    alreadyMarkedVisited = true
+
+                    // P0-04: Buffer per-directory bulk results before committing so mid-stream bulk failure
+                    // (e.g. batch 2 EIO) cleanly discards partial bulk state and re-reads the entire dir via fallback!
                     let dirMtimeNs = Int64(dirSt.st_mtimespec.tv_sec) &* 1_000_000_000 &+ Int64(dirSt.st_mtimespec.tv_nsec)
                     let dirSlashHash = Self.fnv1a64("\(dirPath)/")
                     var sawAnyJSONLInDir = false
                     var bulkOK = true
+                    var bulkCanFastSign = canFastSign
+                    var dirSubdirs: [String] = []
+                    var dirFiles: [(file: DiscoveredExternalFile, devIno: UInt64, pHash: UInt64)] = []
+                    var dirFailedFiles = 0
+                    var dirFailedDirs = 0
+
                     while true {
-                        let count = Darwin.getattrlistbulk(fd, &al, bulkBase, bulkLen, 0)
+                        if !alive() { aborted = true; break }
+                        let count = dirEnumHooks.bulkRead(dirPath, fd, &al, bulkBase, bulkLen, 0)
+                        if !alive() { aborted = true; break }
                         if count < 0 { bulkOK = false; break }
                         if count == 0 { break }
                         var ptr = UnsafeRawPointer(bulkBase)
                         for _ in 0..<count {
+                            if !alive() { aborted = true; break }
                             let recLen = Int(ptr.loadUnaligned(as: UInt32.self))
-                            guard recLen >= 4 + MemoryLayout<attribute_set_t>.size else { break }
+                            guard recLen >= 4 + MemoryLayout<attribute_set_t>.size else { bulkOK = false; break }
                             let ret = ptr.advanced(by: 4).loadUnaligned(as: attribute_set_t.self)
                             var cur = ptr.advanced(by: 4 + MemoryLayout<attribute_set_t>.size)
 
                             var namePtr: UnsafePointer<UInt8>? = nil
+                            var nameCPtr: UnsafePointer<CChar>? = nil
                             var nameLen = 0
                             if (ret.commonattr & attrgroup_t(ATTR_CMN_NAME)) != 0 {
                                 let ref = cur.loadUnaligned(as: attrreference_t.self)
                                 let cPtr = cur.advanced(by: Int(ref.attr_dataoffset)).assumingMemoryBound(to: CChar.self)
                                 nameLen = Int(strlen(cPtr))
+                                nameCPtr = cPtr
                                 namePtr = UnsafeRawPointer(cPtr).assumingMemoryBound(to: UInt8.self)
                                 cur = cur.advanced(by: MemoryLayout<attrreference_t>.size)
                             }
@@ -1021,39 +1471,53 @@ final class ExternalUsageScanner: @unchecked Sendable {
                                 if objType == fsobj_type_t(VDIR.rawValue) {
                                     if !(nameLen == 1 && nb[0] == 0x2E) && !(nameLen == 2 && nb[0] == 0x2E && nb[1] == 0x2E) {
                                         let name = String(decoding: UnsafeBufferPointer(start: nb, count: nameLen), as: UTF8.self)
-                                        stack.append("\(dirPath)/\(name)")
+                                        dirSubdirs.append("\(dirPath)/\(name)")
                                     }
                                 } else if objType == fsobj_type_t(VREG.rawValue) {
                                     if Self.hasJSONLSuffix(nb, len: nameLen) {
                                         sawAnyJSONLInDir = true
                                         if fsize > 0 {
-                                            let key = devPart ^ fileId
-                                            if seenFileDevIno.insert(key).inserted {
-                                                let name = String(decoding: UnsafeBufferPointer(start: nb, count: nameLen), as: UTF8.self)
-                                                let fullPath = "\(dirPath)/\(name)"
-                                                let pHash = Self.fnv1a64Continue(dirSlashHash, bytes: nb, count: nameLen)
-                                                files.append(DiscoveredExternalFile(path: fullPath, inode: fileId, mtimeNs: mtimeNs, size: fsize))
-                                                sig.add(pathHash: pHash, inode: fileId, mtimeNs: mtimeNs, size: fsize)
-                                            } else {
-                                                canFastSign = false
+                                            if let cp = nameCPtr, Darwin.faccessat(fd, cp, R_OK, 0) != 0 {
+                                                dirFailedFiles &+= 1
+                                                bulkCanFastSign = false
+                                                ptr = ptr.advanced(by: recLen)
+                                                continue
                                             }
+                                            let key = devPart ^ fileId
+                                            let name = String(decoding: UnsafeBufferPointer(start: nb, count: nameLen), as: UTF8.self)
+                                            let fullPath = "\(dirPath)/\(name)"
+                                            let pHash = Self.fnv1a64Continue(dirSlashHash, bytes: nb, count: nameLen)
+                                            dirFiles.append((DiscoveredExternalFile(path: fullPath, inode: fileId, mtimeNs: mtimeNs, size: fsize), key, pHash))
                                         }
                                     }
                                 } else if objType == fsobj_type_t(VLNK.rawValue) {
-                                    canFastSign = false
+                                    bulkCanFastSign = false
                                     let name = String(decoding: UnsafeBufferPointer(start: nb, count: nameLen), as: UTF8.self)
                                     let fullPath = "\(dirPath)/\(name)"
                                     var targetSt = Darwin.stat()
-                                    if stat(fullPath, &targetSt) == 0 {
+                                    let statRC: Int32 = dirEnumHooks.statLinkTarget?(fullPath, &targetSt) ?? stat(fullPath, &targetSt)
+                                    if statRC == 0 {
                                         let mode = targetSt.st_mode & S_IFMT
                                         if mode == S_IFDIR {
-                                            stack.append(fullPath)
+                                            dirSubdirs.append(fullPath)
                                         } else if mode == S_IFREG && targetSt.st_size > 0 && name.hasSuffix(".jsonl") {
-                                            let key = (UInt64(UInt32(bitPattern: targetSt.st_dev)) << 32) ^ UInt64(targetSt.st_ino)
-                                            if seenFileDevIno.insert(key).inserted {
+                                            if Darwin.access(fullPath, R_OK) != 0 {
+                                                dirFailedFiles &+= 1
+                                            } else {
+                                                let key = (UInt64(UInt32(bitPattern: targetSt.st_dev)) << 32) ^ UInt64(targetSt.st_ino)
                                                 let mNs = Int64(targetSt.st_mtimespec.tv_sec) &* 1_000_000_000 &+ Int64(targetSt.st_mtimespec.tv_nsec)
-                                                files.append(DiscoveredExternalFile(path: fullPath, inode: UInt64(targetSt.st_ino), mtimeNs: mNs, size: Int64(targetSt.st_size)))
-                                                sig.add(pathHash: Self.fnv1a64(fullPath), inode: UInt64(targetSt.st_ino), mtimeNs: mNs, size: Int64(targetSt.st_size))
+                                                dirFiles.append((DiscoveredExternalFile(path: fullPath, inode: UInt64(targetSt.st_ino), mtimeNs: mNs, size: Int64(targetSt.st_size)), key, Self.fnv1a64(fullPath)))
+                                            }
+                                        }
+                                    } else {
+                                        let err = errno
+                                        // R6 M6: Match fallback path — account ANY non-ENOENT/ENOTDIR/ELOOP symlink target stat error
+                                        // regardless of `.jsonl` suffix so unreadable symlinked subtrees never report complete!
+                                        if err != ENOENT && err != ENOTDIR && err != ELOOP {
+                                            if name.hasSuffix(".jsonl") {
+                                                dirFailedFiles &+= 1
+                                            } else {
+                                                dirFailedDirs &+= 1
                                             }
                                         }
                                     }
@@ -1061,9 +1525,23 @@ final class ExternalUsageScanner: @unchecked Sendable {
                             }
                             ptr = ptr.advanced(by: recLen)
                         }
+                        if !bulkOK { break }
                     }
                     Darwin.close(fd)
+                    if aborted { break }
                     if bulkOK {
+                        canFastSign = bulkCanFastSign
+                        failedFileCount &+= dirFailedFiles
+                        failedDirectoryCount &+= dirFailedDirs
+                        stack.append(contentsOf: dirSubdirs)
+                        for item in dirFiles {
+                            if seenFileDevIno.insert(item.devIno).inserted {
+                                files.append(item.file)
+                                sig.add(pathHash: item.pHash, inode: item.file.inode, mtimeNs: item.file.mtimeNs, size: item.file.size)
+                            } else {
+                                canFastSign = false
+                            }
+                        }
                         if sawAnyJSONLInDir {
                             fileDirs.append(CachedFileDir(path: dirPath, devIno: dirKey, mtimeNs: dirMtimeNs, pathHashWithSlash: dirSlashHash))
                         } else {
@@ -1073,20 +1551,60 @@ final class ExternalUsageScanner: @unchecked Sendable {
                     }
                     canFastSign = false
                 } else {
+                    let openErr = errno
                     canFastSign = false
+                    if openErr != ENOENT && openErr != ENOTDIR {
+                        // Fallback below will verify; if opendir also fails we count the directory failure once.
+                    }
                 }
 
-                var dirSt = Darwin.stat()
-                guard stat(dirPath, &dirSt) == 0, (dirSt.st_mode & S_IFMT) == S_IFDIR else { continue }
-                let devPart = UInt64(UInt32(bitPattern: dirSt.st_dev)) << 32
-                let dirKey = devPart ^ UInt64(dirSt.st_ino)
-                guard visitedDirs.insert(dirKey).inserted else { continue }
+                // P0-04: Fallback POSIX opendir/readdir + fstatat inherits `alreadyMarkedVisited` from failed bulk pass!
+                if !alreadyMarkedVisited {
+                    var dirSt = Darwin.stat()
+                    guard stat(dirPath, &dirSt) == 0 else {
+                        let err = errno
+                        if err != ENOENT && err != ENOTDIR { failedDirectoryCount &+= 1 }
+                        continue
+                    }
+                    guard (dirSt.st_mode & S_IFMT) == S_IFDIR else { continue }
+                    let devPart = UInt64(UInt32(bitPattern: dirSt.st_dev)) << 32
+                    let dirKey = devPart ^ UInt64(dirSt.st_ino)
+                    guard visitedDirs.insert(dirKey).inserted else { continue }
+                }
 
-                // Fallback POSIX opendir/readdir + fstatat
-                guard let dir = Darwin.opendir(dirPath) else { continue }
-                defer { Darwin.closedir(dir) }
+                if !alive() { aborted = true; break }
+                onBeforeFallbackDirOpen?(source, dirPath)
+                if !alive() { aborted = true; break }
+                let fbOpenFD = dirEnumHooks.fallbackOpenDirFD
+                guard let fbFD = authGuard.runCritical({
+                    fbOpenFD(dirPath)
+                }) else { aborted = true; break }
+                onActualSyscall?(source, "dir_fallback_open", dirPath)
+                if fbFD < 0 {
+                    let err = errno
+                    canFastSign = false
+                    if err != ENOENT && err != ENOTDIR { failedDirectoryCount &+= 1 }
+                    continue
+                }
+                guard let dir = Darwin.fdopendir(fbFD) else {
+                    let err = errno
+                    Darwin.close(fbFD)
+                    canFastSign = false
+                    if err != ENOENT && err != ENOTDIR { failedDirectoryCount &+= 1 }
+                    continue
+                }
+                defer { dirEnumHooks.fallbackCloseDir(dir) }
                 let dfd = Darwin.dirfd(dir)
-                while let ent = Darwin.readdir(dir) {
+                while true {
+                    if !alive() { aborted = true; break }
+                    let readRes = dirEnumHooks.fallbackReadDir(dirPath, dir)
+                    guard let ent = readRes.entry else {
+                        if readRes.error != 0 {
+                            failedDirectoryCount &+= 1
+                            canFastSign = false
+                        }
+                        break
+                    }
                     let nLen = Int(ent.pointee.d_namlen)
                     guard nLen > 0 else { continue }
                     let name: String = withUnsafePointer(to: &ent.pointee.d_name) { ptr in
@@ -1097,11 +1615,27 @@ final class ExternalUsageScanner: @unchecked Sendable {
                     if name == "." || name == ".." { continue }
                     let fullPath = "\(dirPath)/\(name)"
                     var st = Darwin.stat()
-                    guard dfd >= 0 && Darwin.fstatat(dfd, name, &st, 0) == 0 else { continue }
+                    guard dfd >= 0 && Darwin.fstatat(dfd, name, &st, 0) == 0 else {
+                        let err = errno
+                        if err != ENOENT && err != ENOTDIR && err != ELOOP {
+                            if name.hasSuffix(".jsonl") {
+                                failedFileCount &+= 1
+                            } else {
+                                failedDirectoryCount &+= 1
+                            }
+                            canFastSign = false
+                        }
+                        continue
+                    }
                     let mode = st.st_mode & S_IFMT
                     if mode == S_IFDIR {
                         stack.append(fullPath)
                     } else if mode == S_IFREG && st.st_size > 0 && name.hasSuffix(".jsonl") {
+                        if Darwin.faccessat(dfd, name, R_OK, 0) != 0 {
+                            failedFileCount &+= 1
+                            canFastSign = false
+                            continue
+                        }
                         let key = (UInt64(UInt32(bitPattern: st.st_dev)) << 32) ^ UInt64(st.st_ino)
                         if seenFileDevIno.insert(key).inserted {
                             let mNs = Int64(st.st_mtimespec.tv_sec) &* 1_000_000_000 &+ Int64(st.st_mtimespec.tv_nsec)
@@ -1110,22 +1644,130 @@ final class ExternalUsageScanner: @unchecked Sendable {
                         }
                     }
                 }
+                if aborted { break }
             }
         }
 
-        if canFastSign {
+        if aborted || !alive() {
+            return DiscoveredFilesOutcome(files: [], sig: SourceFSSig(), failedDirectoryCount: 0, failedFileCount: 0)
+        }
+
+        if canFastSign && failedDirectoryCount == 0 && failedFileCount == 0 {
             let topo = CachedDirTopology(missingRoots: missingRoots, nonFileDirs: nonFileDirs, fileDirs: fileDirs)
             stateLock.withLock { cachedTopologies[source] = topo }
         } else {
             stateLock.withLock { _ = cachedTopologies.removeValue(forKey: source) }
         }
 
-        return (files, sig)
+        return DiscoveredFilesOutcome(files: files, sig: sig, failedDirectoryCount: failedDirectoryCount, failedFileCount: failedFileCount)
     }
 
     // MARK: - Parallel mmap Parsing + Mapped Lazy Binary Cache ("AGYX" v2)
 
-    private func loadMappedCacheLocked(cachePath: String, gapMinutes: Int, tzStamp: String) -> ExternalMappedCacheIndex? {
+    private func openMappedCacheFromDisk(
+        cachePath: String,
+        gapMinutes: Int,
+        tzStamp: String,
+        source: AgentSource,
+        authGuard: ExternalAuthGuard
+    ) -> (stamp: CacheDiskStamp, index: ExternalMappedCacheIndex)? {
+        guard authGuard.isCurrent() else { return nil }
+        onBeforeCacheColdOpen?(source, cachePath)
+        guard authGuard.isCurrent() else { return nil }
+        guard let fd = authGuard.runCritical({
+            Darwin.open(cachePath, O_RDONLY | O_CLOEXEC)
+        }) else {
+            return nil
+        }
+        onActualSyscall?(source, "cache_cold_open", cachePath)
+        guard fd >= 0 else { return nil }
+        defer { Darwin.close(fd) }
+
+        var fdSt = Darwin.stat()
+        guard Darwin.fstat(fd, &fdSt) == 0, (fdSt.st_mode & S_IFMT) == S_IFREG, fdSt.st_size > 0 else {
+            return nil
+        }
+        let len = Int(fdSt.st_size)
+        let mtimeNs = Int64(fdSt.st_mtimespec.tv_sec) &* 1_000_000_000 &+ Int64(fdSt.st_mtimespec.tv_nsec)
+        let stamp = CacheDiskStamp(cachePath: cachePath, mtimeNs: mtimeNs, size: Int64(fdSt.st_size), gapMinutes: gapMinutes, tzStamp: tzStamp)
+        guard authGuard.isCurrent() else { return nil }
+
+        let data: Data
+        let mapped = Darwin.mmap(nil, len, PROT_READ, MAP_PRIVATE, fd, 0)
+        if mapped != MAP_FAILED, let ptr = mapped {
+            guard authGuard.isCurrent() else {
+                _ = Darwin.munmap(ptr, len)
+                return nil
+            }
+            data = Data(bytesNoCopy: ptr, count: len, deallocator: .custom { p, l in
+                _ = Darwin.munmap(p, l)
+            })
+        } else {
+            guard case .data(let d) = Self.readAllFromFD(fd, expectedSize: len, isCurrent: authGuard.isCurrent), !d.isEmpty else {
+                return nil
+            }
+            data = d
+        }
+        guard authGuard.isCurrent(),
+              let index = ExternalParsersLogic.openMappedCache(data, expectedTZStamp: tzStamp, expectedGapMinutes: gapMinutes) else {
+            return nil
+        }
+        return (stamp, index)
+    }
+
+    private func loadMappedCacheUnlocked(
+        cachePath: String,
+        gapMinutes: Int,
+        tzStamp: String,
+        source: AgentSource,
+        authGuard: ExternalAuthGuard
+    ) -> ExternalMappedCacheIndex? {
+        guard authGuard.isCurrent() else { return nil }
+        var st = Darwin.stat()
+        guard stat(cachePath, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG, st.st_size > 0 else {
+            stateLock.withLock {
+                memCacheStamp = nil
+                memMappedCache = nil
+            }
+            return nil
+        }
+        let mtimeNs = Int64(st.st_mtimespec.tv_sec) &* 1_000_000_000 &+ Int64(st.st_mtimespec.tv_nsec)
+        let stamp = CacheDiskStamp(cachePath: cachePath, mtimeNs: mtimeNs, size: Int64(st.st_size), gapMinutes: gapMinutes, tzStamp: tzStamp)
+        if let hit = stateLock.withLock({ memCacheStamp == stamp ? memMappedCache : nil }) {
+            return hit
+        }
+        guard let loaded = openMappedCacheFromDisk(
+            cachePath: cachePath,
+            gapMinutes: gapMinutes,
+            tzStamp: tzStamp,
+            source: source,
+            authGuard: authGuard
+        ) else {
+            if authGuard.isCurrent() {
+                stateLock.withLock {
+                    if memCacheStamp == stamp {
+                        memCacheStamp = nil
+                        memMappedCache = nil
+                    }
+                }
+            }
+            return nil
+        }
+        stateLock.withLock {
+            memCacheStamp = loaded.stamp
+            memMappedCache = loaded.index
+        }
+        return loaded.index
+    }
+
+    private func loadMappedCacheLocked(
+        cachePath: String,
+        gapMinutes: Int,
+        tzStamp: String,
+        source: AgentSource,
+        authGuard: ExternalAuthGuard
+    ) -> ExternalMappedCacheIndex? {
+        guard authGuard.isCurrent() else { return nil }
         var st = Darwin.stat()
         guard stat(cachePath, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG, st.st_size > 0 else {
             memCacheStamp = nil
@@ -1138,14 +1780,21 @@ final class ExternalUsageScanner: @unchecked Sendable {
             return existing
         }
 
-        if let data = try? Data(contentsOf: URL(fileURLWithPath: cachePath), options: .alwaysMapped),
-           let mapped = ExternalParsersLogic.openMappedCache(data, expectedTZStamp: tzStamp, expectedGapMinutes: gapMinutes) {
-            memCacheStamp = stamp
-            memMappedCache = mapped
-            return mapped
+        if let loaded = openMappedCacheFromDisk(
+            cachePath: cachePath,
+            gapMinutes: gapMinutes,
+            tzStamp: tzStamp,
+            source: source,
+            authGuard: authGuard
+        ) {
+            memCacheStamp = loaded.stamp
+            memMappedCache = loaded.index
+            return loaded.index
         }
-        memCacheStamp = nil
-        memMappedCache = nil
+        if authGuard.isCurrent() {
+            memCacheStamp = nil
+            memMappedCache = nil
+        }
         return nil
     }
 
@@ -1154,20 +1803,30 @@ final class ExternalUsageScanner: @unchecked Sendable {
         files: [DiscoveredExternalFile],
         gapMinutes: Int,
         tzStamp: String,
-        timeZone: TimeZone
-    ) -> (index: ExternalMappedCacheIndex?, fallbackEntries: [ExternalParsedFileEntry]) {
+        timeZone: TimeZone,
+        authGuard: ExternalAuthGuard
+    ) -> (index: ExternalMappedCacheIndex?, fallbackEntries: [ExternalParsedFileEntry], failedFileCount: Int) {
+        let alive = authGuard.isCurrent
+        guard alive() else { return (nil, [], 0) }
         let cachePath = cacheFilePath()
-        let currentIndex = stateLock.withLock {
-            loadMappedCacheLocked(cachePath: cachePath, gapMinutes: gapMinutes, tzStamp: tzStamp)
-        }
+        let currentIndex = loadMappedCacheUnlocked(
+            cachePath: cachePath,
+            gapMinutes: gapMinutes,
+            tzStamp: tzStamp,
+            source: source,
+            authGuard: authGuard
+        )
+        guard alive() else { return (nil, [], 0) }
 
         var hitIndices: [Int] = []
         hitIndices.reserveCapacity(files.count)
         var misses: [DiscoveredExternalFile] = []
         var activeKeys = Set<ExternalCacheKey>()
         activeKeys.reserveCapacity(files.count)
+        var unreadableHitCount = 0
 
         for f in files {
+            guard alive() else { return (nil, [], 0) }
             let key = ExternalCacheKey(source: source, path: f.path)
             activeKeys.insert(key)
             if let idx = currentIndex?.byKey[key],
@@ -1176,7 +1835,15 @@ final class ExternalUsageScanner: @unchecked Sendable {
                (hdr.inode == f.inode || hdr.inode == 0),
                hdr.mtimeNs == f.mtimeNs,
                hdr.size == f.size {
-                hitIndices.append(idx)
+                if Darwin.access(f.path, R_OK) == 0 {
+                    hitIndices.append(idx)
+                } else {
+                    let err = errno
+                    if err != ENOENT {
+                        unreadableHitCount &+= 1
+                        misses.append(f)
+                    }
+                }
             } else {
                 misses.append(f)
             }
@@ -1190,8 +1857,8 @@ final class ExternalUsageScanner: @unchecked Sendable {
             return false
         }()
 
-        if misses.isEmpty && !hasPruned, let idx = currentIndex {
-            return (idx, [])
+        if misses.isEmpty && !hasPruned && unreadableHitCount == 0, let idx = currentIndex {
+            return alive() ? (idx, [], 0) : (nil, [], 0)
         }
 
         // Rebuild compact AGYX v3 in bounded 16-file batches so peak MALLOC_SMALL occupancy stays < 512 KB even on 500+ cold files.
@@ -1202,9 +1869,19 @@ final class ExternalUsageScanner: @unchecked Sendable {
             let missFile: DiscoveredExternalFile?
         }
 
+        var failedParseCount = 0
+        var abortedRebuild = false
         let builtIndex: ExternalMappedCacheIndex? = stateLock.withLock {
             autoreleasepool {
-                let freshBase = loadMappedCacheLocked(cachePath: cachePath, gapMinutes: gapMinutes, tzStamp: tzStamp)
+                guard alive() else { abortedRebuild = true; return nil }
+                let freshBase = loadMappedCacheLocked(
+                    cachePath: cachePath,
+                    gapMinutes: gapMinutes,
+                    tzStamp: tzStamp,
+                    source: source,
+                    authGuard: authGuard
+                )
+                guard alive() else { abortedRebuild = true; return nil }
                 var plan: [RebuildPlanItem] = []
                 plan.reserveCapacity((freshBase?.headers.count ?? 0) + files.count)
 
@@ -1219,13 +1896,15 @@ final class ExternalUsageScanner: @unchecked Sendable {
                 }
 
                 for f in files {
+                    guard alive() else { abortedRebuild = true; return nil }
                     let key = ExternalCacheKey(source: source, path: f.path)
                     if let slot = freshBase?.byKey[key],
                        let hdr = freshBase?.headers[slot],
                        hdr.source == source,
                        (hdr.inode == f.inode || hdr.inode == 0),
                        hdr.mtimeNs == f.mtimeNs,
-                       hdr.size == f.size {
+                       hdr.size == f.size,
+                       Darwin.access(f.path, R_OK) == 0 {
                         plan.append(RebuildPlanItem(source: source, path: f.path, baseSlot: slot, missFile: nil))
                     } else {
                         remainingMissCount &+= 1
@@ -1234,7 +1913,7 @@ final class ExternalUsageScanner: @unchecked Sendable {
                 }
 
                 if remainingMissCount == 0, let base = freshBase, plan.count == base.headers.count {
-                    return base
+                    return alive() ? base : nil
                 }
 
                 plan.sort { a, b in
@@ -1246,6 +1925,7 @@ final class ExternalUsageScanner: @unchecked Sendable {
                 let batchSize = 16
                 var chunkStart = 0
                 while chunkStart < plan.count {
+                    guard alive() else { abortedRebuild = true; return nil }
                     let chunkEnd = min(plan.count, chunkStart &+ batchSize)
                     autoreleasepool {
                         var chunkMissOffsets: [Int] = []
@@ -1253,10 +1933,10 @@ final class ExternalUsageScanner: @unchecked Sendable {
                             chunkMissOffsets.append(pos)
                         }
 
-                        var parsedBatch = Array<ExternalParsedFileEntry?>(repeating: nil, count: chunkMissOffsets.count)
+                        var parsedBatch = Array<ParsedFileOutcome>(repeating: .vanished, count: chunkMissOffsets.count)
                         if chunkMissOffsets.count == 1 {
-                            if let mf = plan[chunkMissOffsets[0]].missFile {
-                                parsedBatch[0] = self.parseSingleFile(mf, source: source, gapMinutes: gapMinutes, timeZone: timeZone)
+                            if alive(), let mf = plan[chunkMissOffsets[0]].missFile {
+                                parsedBatch[0] = self.parseSingleFile(mf, source: source, gapMinutes: gapMinutes, timeZone: timeZone, authGuard: authGuard)
                             }
                         } else if chunkMissOffsets.count > 1 {
                             let workerCount = min(4, max(2, ProcessInfo.processInfo.activeProcessorCount), chunkMissOffsets.count)
@@ -1265,14 +1945,16 @@ final class ExternalUsageScanner: @unchecked Sendable {
                             parsedBatch.withUnsafeMutableBufferPointer { outBuf in
                                 DispatchQueue.concurrentPerform(iterations: workerCount) { _ in
                                     while true {
+                                        if !alive() { break }
                                         os_unfair_lock_lock(&idxLock)
                                         let mIdx = nextIdx
                                         nextIdx &+= 1
                                         os_unfair_lock_unlock(&idxLock)
                                         if mIdx >= chunkMissOffsets.count { break }
+                                        if !alive() { break }
                                         if let mf = plan[chunkMissOffsets[mIdx]].missFile {
                                             autoreleasepool {
-                                                outBuf[mIdx] = self.parseSingleFile(mf, source: source, gapMinutes: gapMinutes, timeZone: timeZone)
+                                                outBuf[mIdx] = self.parseSingleFile(mf, source: source, gapMinutes: gapMinutes, timeZone: timeZone, authGuard: authGuard)
                                             }
                                         }
                                     }
@@ -1280,6 +1962,7 @@ final class ExternalUsageScanner: @unchecked Sendable {
                             }
                         }
 
+                        guard alive() else { return }
                         var missCursor = 0
                         for pos in chunkStart..<chunkEnd {
                             let item = plan[pos]
@@ -1290,8 +1973,13 @@ final class ExternalUsageScanner: @unchecked Sendable {
                                     }
                                 }
                             } else {
-                                if let parsed = parsedBatch[missCursor] {
+                                switch parsedBatch[missCursor] {
+                                case .parsed(let parsed):
                                     builder.appendEntry(parsed)
+                                case .readFailed:
+                                    failedParseCount &+= 1
+                                case .vanished:
+                                    break
                                 }
                                 missCursor &+= 1
                             }
@@ -1300,9 +1988,34 @@ final class ExternalUsageScanner: @unchecked Sendable {
                     chunkStart = chunkEnd
                 }
 
-                if Self.writeCacheChunksAtomically(builder: builder, toPath: cachePath, tzStamp: tzStamp, gapMinutes: gapMinutes) {
-                    return loadMappedCacheLocked(cachePath: cachePath, gapMinutes: gapMinutes, tzStamp: tzStamp)
+                guard alive() else { abortedRebuild = true; return nil }
+                if failedParseCount > 0 {
+                    // Never persist a partial cache over good disk cache or treat failed files as clean fast-sign topology.
+                    cachedTopologies.removeValue(forKey: source)
+                    let encoded = builder.finalize(tzStamp: tzStamp, gapMinutes: gapMinutes)
+                    let inMem = ExternalParsersLogic.openMappedCache(encoded, expectedTZStamp: tzStamp, expectedGapMinutes: gapMinutes)
+                    return inMem
                 }
+
+                guard alive() else { abortedRebuild = true; return nil }
+                onCacheCommitAttempt?(source, cachePath)
+                guard alive() else { abortedRebuild = true; return nil }
+                if Self.writeCacheChunksAtomically(
+                    builder: builder,
+                    toPath: cachePath,
+                    tzStamp: tzStamp,
+                    gapMinutes: gapMinutes,
+                    source: source,
+                    authGuard: authGuard,
+                    onBeforeTmpOpen: onBeforeCacheTmpOpen,
+                    onBeforeRename: onBeforeCacheRename,
+                    onActualSyscall: onActualSyscall
+                ) {
+                    return alive()
+                        ? loadMappedCacheLocked(cachePath: cachePath, gapMinutes: gapMinutes, tzStamp: tzStamp, source: source, authGuard: authGuard)
+                        : nil
+                }
+                guard alive() else { abortedRebuild = true; return nil }
                 let encoded = builder.finalize(tzStamp: tzStamp, gapMinutes: gapMinutes)
                 let inMem = ExternalParsersLogic.openMappedCache(encoded, expectedTZStamp: tzStamp, expectedGapMinutes: gapMinutes)
                 memCacheStamp = nil
@@ -1310,23 +2023,42 @@ final class ExternalUsageScanner: @unchecked Sendable {
                 return inMem
             }
         }
+        if abortedRebuild || !alive() {
+            return (nil, [], 0)
+        }
         malloc_zone_pressure_relief(nil, 0)
-        return (builtIndex, [])
+        return (builtIndex, [], failedParseCount)
     }
 
     private static func writeCacheChunksAtomically(
         builder: ExternalCacheBuilder,
         toPath path: String,
         tzStamp: String,
-        gapMinutes: Int
+        gapMinutes: Int,
+        source: AgentSource,
+        authGuard: ExternalAuthGuard,
+        onBeforeTmpOpen: (@Sendable (AgentSource, String, String) -> Void)? = nil,
+        onBeforeRename: (@Sendable (AgentSource, String, String) -> Void)? = nil,
+        onActualSyscall: (@Sendable (AgentSource, String, String) -> Void)? = nil
     ) -> Bool {
+        let alive = authGuard.isCurrent
+        guard alive() else { return false }
         let dir = (path as NSString).deletingLastPathComponent
         try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+        guard alive() else { return false }
         let tmpPath = "\(path).tmp-\(ProcessInfo.processInfo.processIdentifier)-\(UInt32.random(in: 0...UInt32.max))"
-        let fd = Darwin.open(tmpPath, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0o600)
+        onBeforeTmpOpen?(source, tmpPath, path)
+        guard alive() else { return false }
+        guard let fd = authGuard.runCritical({
+            Darwin.open(tmpPath, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0o600)
+        }) else {
+            return false
+        }
+        onActualSyscall?(source, "cache_tmp_open", tmpPath)
         guard fd >= 0 else { return false }
 
         let wroteOK = builder.emitChunks(tzStamp: tzStamp, gapMinutes: gapMinutes) { buf in
+            guard alive() else { return false }
             guard buf.count > 0, let base = buf.baseAddress else { return true }
             var written = 0
             while written < buf.count {
@@ -1340,7 +2072,19 @@ final class ExternalUsageScanner: @unchecked Sendable {
             return true
         }
         _ = Darwin.close(fd)
-        guard wroteOK, Darwin.rename(tmpPath, path) == 0 else {
+        guard wroteOK, alive() else {
+            _ = Darwin.unlink(tmpPath)
+            return false
+        }
+        onBeforeRename?(source, tmpPath, path)
+        guard let renameRC = authGuard.runCritical({
+            Darwin.rename(tmpPath, path)
+        }) else {
+            _ = Darwin.unlink(tmpPath)
+            return false
+        }
+        onActualSyscall?(source, "rename", path)
+        guard renameRC == 0 else {
             _ = Darwin.unlink(tmpPath)
             return false
         }
@@ -1363,10 +2107,14 @@ final class ExternalUsageScanner: @unchecked Sendable {
         tzStamp: String,
         timeZone: TimeZone,
         startEpoch: Int? = nil,
-        endEpoch: Int? = nil
-    ) -> (index: ExternalMappedCacheIndex?, targetSlots: [Int], timeSlots: [Int], fallbackEntries: [ExternalParsedFileEntry]) {
-        let synced = ensureSyncedMappedCache(source: source, files: files, gapMinutes: gapMinutes, tzStamp: tzStamp, timeZone: timeZone)
-        guard let idx = synced.index else { return (nil, [], [], synced.fallbackEntries) }
+        endEpoch: Int? = nil,
+        authGuard: ExternalAuthGuard
+    ) -> (index: ExternalMappedCacheIndex?, targetSlots: [Int], timeSlots: [Int], fallbackEntries: [ExternalParsedFileEntry], failedFileCount: Int) {
+        let alive = authGuard.isCurrent
+        guard alive() else { return (nil, [], [], [], 0) }
+        let synced = ensureSyncedMappedCache(source: source, files: files, gapMinutes: gapMinutes, tzStamp: tzStamp, timeZone: timeZone, authGuard: authGuard)
+        guard alive() else { return (nil, [], [], [], 0) }
+        guard let idx = synced.index else { return (nil, [], [], synced.fallbackEntries, synced.failedFileCount) }
 
         let hasWindow = (startEpoch != nil || endEpoch != nil)
         var matchedIndices: [Int] = []
@@ -1394,39 +2142,47 @@ final class ExternalUsageScanner: @unchecked Sendable {
                 hasWindowFilter: hasWindow
             )
         } else if hasWindow {
-            if matchedIndices.isEmpty { return (idx, [], [], []) }
+            if matchedIndices.isEmpty { return (idx, [], [], [], synced.failedFileCount) }
             targetIndices = allSourceIndices.filter { matchedSids.contains(idx.headers[$0].sessionId) }
         } else {
             targetIndices = allSourceIndices
         }
 
         let timeIndices = hasWindow ? matchedIndices : allSourceIndices
-        return (idx, targetIndices, timeIndices, [])
+        return (idx, targetIndices, timeIndices, [], synced.failedFileCount)
     }
 
-    private func resolveTimeTriples(
+    private func resolveTimeTriplesDetailed(
         source: AgentSource,
         files: [DiscoveredExternalFile],
         gapMinutes: Int,
         tzStamp: String,
         timeZone: TimeZone,
         startEpoch: Int? = nil,
-        endEpoch: Int? = nil
-    ) -> [NativeTimeIntervalTriple] {
-        let synced = ensureSyncedMappedCache(source: source, files: files, gapMinutes: gapMinutes, tzStamp: tzStamp, timeZone: timeZone)
-        guard let idx = synced.index else { return synced.fallbackEntries.flatMap(\.time) }
+        endEpoch: Int? = nil,
+        authGuard: ExternalAuthGuard
+    ) -> (triples: [NativeTimeIntervalTriple], failedFileCount: Int) {
+        let alive = authGuard.isCurrent
+        guard alive() else { return ([], 0) }
+        let synced = ensureSyncedMappedCache(source: source, files: files, gapMinutes: gapMinutes, tzStamp: tzStamp, timeZone: timeZone, authGuard: authGuard)
+        guard alive() else { return ([], 0) }
+        guard let idx = synced.index else { return (synced.fallbackEntries.flatMap(\.time), synced.failedFileCount) }
 
         var out: [NativeTimeIntervalTriple] = []
+        var decodeFailed = 0
         for f in files {
+            guard alive() else { return ([], 0) }
             let key = ExternalCacheKey(source: source, path: f.path)
             guard let slot = idx.byKey[key] else { continue }
             let hdr = idx.headers[slot]
             guard Self.headerOverlapsWindow(hdr, startEpoch: startEpoch, endEpoch: endEpoch) else { continue }
-            if let ivs = idx.decodeTimeOnly(at: slot), !ivs.isEmpty {
-                out.append(contentsOf: ivs)
+            if let ivs = idx.decodeTimeOnly(at: slot) {
+                if !ivs.isEmpty { out.append(contentsOf: ivs) }
+            } else {
+                decodeFailed &+= 1
             }
         }
-        return out
+        return (out, synced.failedFileCount &+ decodeFailed)
     }
 
     private func resolveHeaderEntries(
@@ -1434,102 +2190,207 @@ final class ExternalUsageScanner: @unchecked Sendable {
         files: [DiscoveredExternalFile],
         gapMinutes: Int,
         tzStamp: String,
-        timeZone: TimeZone
+        timeZone: TimeZone,
+        countResponses: Bool = false,
+        authGuard: ExternalAuthGuard
     ) -> [ExternalParsedFileEntry] {
-        let synced = ensureSyncedMappedCache(source: source, files: files, gapMinutes: gapMinutes, tzStamp: tzStamp, timeZone: timeZone)
+        let alive = authGuard.isCurrent
+        guard alive() else { return [] }
+        let synced = ensureSyncedMappedCache(source: source, files: files, gapMinutes: gapMinutes, tzStamp: tzStamp, timeZone: timeZone, authGuard: authGuard)
+        guard alive() else { return [] }
         guard let idx = synced.index else { return synced.fallbackEntries }
 
+        var counts: [String: Int] = [:]
+        if countResponses {
+            guard alive() else { return [] }
+            let slots = files.compactMap { idx.byKey[ExternalCacheKey(source: source, path: $0.path)] }
+            ExternalParsersLogic.streamCodexLedgerFromMapped(index: idx, slots: slots, timeZone: timeZone) {
+                counts[$0.sessionId, default: 0] += 1
+            }
+        }
         var out: [ExternalParsedFileEntry] = []
         out.reserveCapacity(files.count)
         for f in files {
+            guard alive() else { return [] }
             let key = ExternalCacheKey(source: source, path: f.path)
             if let slot = idx.byKey[key] {
-                out.append(idx.decodeHeaderOnly(at: slot))
+                var header = idx.decodeHeaderOnly(at: slot)
+                if countResponses { header.stepCount = counts.removeValue(forKey: header.sessionId) ?? 0 }
+                out.append(header)
             }
         }
         return out
+    }
+
+    private enum FDReadOutcome {
+        case data(Data)
+        case aborted
+        case failed
+    }
+
+    private static func readAllFromFD(
+        _ fd: Int32,
+        expectedSize: Int,
+        maxBytes: Int? = nil,
+        isCurrent: () -> Bool
+    ) -> FDReadOutcome {
+        let cap = maxBytes.map { min(expectedSize, $0) } ?? expectedSize
+        guard cap > 0 else { return .data(Data()) }
+        var out = Data()
+        out.reserveCapacity(cap)
+        let chunkSize = 65_536
+        var buf = [UInt8](repeating: 0, count: min(chunkSize, cap))
+        var total = 0
+        while total < cap {
+            guard isCurrent() else { return .aborted }
+            let want = min(buf.count, cap &- total)
+            let n: Int = buf.withUnsafeMutableBytes { raw in
+                guard let base = raw.baseAddress else { return -1 }
+                return Darwin.read(fd, base, want)
+            }
+            if n < 0 {
+                if errno == EINTR { continue }
+                return .failed
+            }
+            if n == 0 { break }
+            out.append(contentsOf: buf[0..<n])
+            total &+= n
+        }
+        guard isCurrent() else { return .aborted }
+        return .data(out)
     }
 
     private func parseSingleFile(
         _ file: DiscoveredExternalFile,
         source: AgentSource,
         gapMinutes: Int,
-        timeZone: TimeZone
-    ) -> ExternalParsedFileEntry? {
-        let fd = Darwin.open(file.path, O_RDONLY | O_CLOEXEC)
-        guard fd >= 0 else { return nil }
+        timeZone: TimeZone,
+        authGuard: ExternalAuthGuard
+    ) -> ParsedFileOutcome {
+        guard authGuard.isCurrent() else { return .vanished }
+        onExternalIOAttempt?(source, "file", file.path)
+        guard authGuard.isCurrent() else { return .vanished }
+        guard let fd = authGuard.runCritical({
+            Darwin.open(file.path, O_RDONLY | O_CLOEXEC)
+        }) else {
+            return .vanished
+        }
+        onActualSyscall?(source, "open", file.path)
+        if fd < 0 {
+            return errno == ENOENT ? .vanished : .readFailed
+        }
         defer { Darwin.close(fd) }
 
         var st = Darwin.stat()
-        guard Darwin.fstat(fd, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else { return nil }
+        guard Darwin.fstat(fd, &st) == 0 else { return .readFailed }
+        guard (st.st_mode & S_IFMT) == S_IFREG else { return .vanished }
         let len = Int(st.st_size)
-        guard len > 0 else { return nil }
+        guard len > 0 else { return .vanished }
         let inode = UInt64(st.st_ino)
         let mtimeNs = Int64(st.st_mtimespec.tv_sec) &* 1_000_000_000 &+ Int64(st.st_mtimespec.tv_nsec)
+        guard authGuard.isCurrent() else { return .vanished }
 
         let mapped = Darwin.mmap(nil, len, PROT_READ, MAP_PRIVATE, fd, 0)
         if mapped != MAP_FAILED, let ptr = mapped {
             _ = Darwin.posix_madvise(ptr, len, POSIX_MADV_SEQUENTIAL)
             defer { _ = Darwin.munmap(ptr, len) }
+            guard authGuard.isCurrent() else { return .vanished }
             let buf = UnsafeBufferPointer(start: ptr.assumingMemoryBound(to: UInt8.self), count: len)
             switch source {
             case .codex:
-                return ExternalParsersLogic.parseCodexBytes(
+                return .parsed(ExternalParsersLogic.parseCodexBytes(
                     buf, path: file.path, inode: inode, mtimeNs: mtimeNs, size: Int64(len),
                     gapMinutes: gapMinutes, homeDir: homeDir
-                )
+                ))
             case .claudeCode:
-                return ExternalParsersLogic.parseClaudeBytes(
+                return .parsed(ExternalParsersLogic.parseClaudeBytes(
                     buf, path: file.path, inode: inode, mtimeNs: mtimeNs, size: Int64(len),
                     gapMinutes: gapMinutes, timeZone: timeZone, homeDir: homeDir
-                )
+                ))
             case .antigravity:
-                return nil
+                return .vanished
             }
         }
 
-        // Fallback if mmap fails on a non-standard filesystem
-        guard let data = try? Data(contentsOf: URL(fileURLWithPath: file.path)) else { return nil }
+        // Fallback if mmap fails on a non-standard filesystem: read directly from already-opened `fd` (NEVER re-open by path!).
+        let readRes = Self.readAllFromFD(fd, expectedSize: len, isCurrent: authGuard.isCurrent)
+        let data: Data
+        switch readRes {
+        case .data(let d):
+            data = d
+        case .aborted:
+            return .vanished
+        case .failed:
+            return .readFailed
+        }
+        guard authGuard.isCurrent() else { return .vanished }
         switch source {
         case .codex:
-            return ExternalParsersLogic.parseCodexData(
+            return .parsed(ExternalParsersLogic.parseCodexData(
                 data, path: file.path, inode: inode, mtimeNs: mtimeNs, size: Int64(data.count),
                 gapMinutes: gapMinutes, homeDir: homeDir
-            )
+            ))
         case .claudeCode:
-            return ExternalParsersLogic.parseClaudeData(
+            return .parsed(ExternalParsersLogic.parseClaudeData(
                 data, path: file.path, inode: inode, mtimeNs: mtimeNs, size: Int64(data.count),
                 gapMinutes: gapMinutes, timeZone: timeZone, homeDir: homeDir
-            )
+            ))
         case .antigravity:
-            return nil
+            return .vanished
         }
     }
 
-    private func readFileCapped(at path: String, maxBytes: Int) -> Data? {
-        let fd = Darwin.open(path, O_RDONLY | O_CLOEXEC)
+    private func readFileMappedOrRead(
+        at path: String,
+        source: AgentSource,
+        authGuard: ExternalAuthGuard
+    ) -> Data? {
+        guard authGuard.isCurrent() else { return nil }
+        guard let fd = authGuard.runCritical({
+            Darwin.open(path, O_RDONLY | O_CLOEXEC)
+        }) else { return nil }
+        onActualSyscall?(source, "open", path)
         guard fd >= 0 else { return nil }
         defer { Darwin.close(fd) }
         var st = Darwin.stat()
         guard Darwin.fstat(fd, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG, st.st_size > 0 else { return nil }
-        let readLen = min(Int(st.st_size), maxBytes)
-        var data = Data(count: readLen)
-        let got: Int = data.withUnsafeMutableBytes { raw in
-            guard let base = raw.baseAddress else { return -1 }
-            var total = 0
-            while total < readLen {
-                let n = Darwin.read(fd, base.advanced(by: total), readLen - total)
-                if n < 0 {
-                    if errno == EINTR { continue }
-                    return -1
-                }
-                if n == 0 { break }
-                total += n
+        let len = Int(st.st_size)
+        guard authGuard.isCurrent() else { return nil }
+        let mapped = Darwin.mmap(nil, len, PROT_READ, MAP_PRIVATE, fd, 0)
+        if mapped != MAP_FAILED, let ptr = mapped {
+            _ = Darwin.posix_madvise(ptr, len, POSIX_MADV_SEQUENTIAL)
+            guard authGuard.isCurrent() else {
+                _ = Darwin.munmap(ptr, len)
+                return nil
             }
-            return total
+            return Data(bytesNoCopy: ptr, count: len, deallocator: .custom { p, l in
+                _ = Darwin.munmap(p, l)
+            })
         }
-        guard got > 0 else { return nil }
-        if got < readLen { data.removeSubrange(got..<readLen) }
+        guard case .data(let data) = Self.readAllFromFD(fd, expectedSize: len, isCurrent: authGuard.isCurrent), !data.isEmpty else {
+            return nil
+        }
+        return data
+    }
+
+    private func readFileCapped(
+        at path: String,
+        maxBytes: Int,
+        source: AgentSource? = nil,
+        authGuard: ExternalAuthGuard = .alwaysAuthorized
+    ) -> Data? {
+        guard authGuard.isCurrent() else { return nil }
+        guard let fd = authGuard.runCritical({
+            Darwin.open(path, O_RDONLY | O_CLOEXEC)
+        }) else { return nil }
+        if let source { onActualSyscall?(source, "open", path) }
+        guard fd >= 0 else { return nil }
+        defer { Darwin.close(fd) }
+        var st = Darwin.stat()
+        guard Darwin.fstat(fd, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG, st.st_size > 0 else { return nil }
+        guard case .data(let data) = Self.readAllFromFD(fd, expectedSize: Int(st.st_size), maxBytes: maxBytes, isCurrent: authGuard.isCurrent), !data.isEmpty else {
+            return nil
+        }
         return data
     }
 

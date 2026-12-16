@@ -83,6 +83,7 @@ final class NotchViewModel: ObservableObject {
     @Published var closedNotchSize: CGSize = .zero
     @Published var isSynthetic = false
     @Published var activeWing: NotchWingKind? = nil
+    @Published var activePresentation: NotchWingPresentation? = nil
     @Published var waitingToolName: String? = nil
     @Published var screenVisibleHeight: CGFloat? = nil
 
@@ -90,6 +91,7 @@ final class NotchViewModel: ObservableObject {
     var onGeometryChanged: (() -> Void)?
     var onAcquireModalLock: ((NotchModalLock) -> Void)?
     var onReleaseModalLock: ((NotchModalLock) -> Void)?
+    var onTapWingPresentation: ((NotchWingPresentation) -> Void)?
     var onTapWing: ((String) -> Void)?
     var onRequestClose: (() -> Void)?
 
@@ -111,19 +113,20 @@ struct CompactNotchView: View {
     var notchWidth: CGFloat
     var notchHeight: CGFloat
 
+    @Environment(\.telemetryStaticRender) private var isStaticRender
+
     private var loc: Localizer { Localizer(language: store.language) }
     private var darkTheme: AGYTheme { AGYTheme(preset: store.themePreset, colorScheme: .dark, isNotch: true) }
 
-    private var rightMode: NotchCompactRightMode {
-        NotchLiveTelemetryWingResolver.resolve(
-            activeWing: vm.activeWing,
-            waitingToolName: vm.waitingToolName,
+    private var rightPresentation: NotchCompactWingPresentation {
+        NotchLiveTelemetryWingResolver.resolvePresentation(
+            activePresentation: vm.activePresentation,
             liveTPS: sessionStore.liveTPS
         )
     }
 
     var body: some View {
-        let mode = rightMode
+        let mode = rightPresentation
         HStack(spacing: 0) {
             HStack(spacing: 6) {
                 SessionAwareLogo(sessionStore: sessionStore, size: 14.5, color: darkTheme.accent, dotSize: 5,
@@ -146,27 +149,61 @@ struct CompactNotchView: View {
     }
 
     @ViewBuilder
-    private func rightBlock(mode: NotchCompactRightMode) -> some View {
+    private func rightBlock(mode: NotchCompactWingPresentation) -> some View {
         switch mode {
-        case .waiting(let sessionId, _, let surface, let needsConfirm, let toolTag):
-            let srcPrefix = externalSourcePrefix(for: sessionId)
-            let prefix = toolTag.map { "▲ \(srcPrefix)WAIT · \($0)" } ?? "▲ \(srcPrefix)\(needsConfirm ? loc("badgeConfirm") : loc("badgeInput"))"
-            let surf = surface.map { " · \($0.uppercased())" } ?? ""
-            monoText(prefix + surf + " ↗", 9, weight: .bold, color: .black)
-                .lineLimit(1).padding(.horizontal, 6).padding(.vertical, 2)
-                .background(darkTheme.signalAmber)
-                .fixedSize().contentShape(Rectangle())
-                .onTapGesture { vm.onTapWing?(sessionId) }
+        case .alert(let p, let abbrTool):
+            let isError = p.reason.isError
+            let bgColor = isError ? darkTheme.signalRed : darkTheme.signalAmber
+            let fgColor: Color = isError ? .white : .black
+            let showSourceIcon = p.triggerSource != .antigravity || p.reason.isDelegated || store.dataSources.hasMultipleSources
+            let label = alertBadgeText(presentation: p, abbreviatedTool: abbrTool)
+
+            let alertPill = HStack(spacing: 4) {
+                if showSourceIcon {
+                    AgentSourceIcon(source: p.triggerSource, size: 12, color: fgColor)
+                        .equatable()
+                        .frame(width: 12, height: 12)
+                } else {
+                    monoText("▲", 8.5, weight: .bold, color: fgColor)
+                }
+                monoText(label + " ↗", 9, weight: .bold, color: fgColor)
+                    .lineLimit(1)
+            }
+            .padding(.horizontal, 6).padding(.vertical, 2)
+            .background(bgColor)
+            .fixedSize()
+
+            if isStaticRender {
+                alertPill
+            } else {
+                alertPill
+                    .contentShape(Rectangle())
+                    .help(p.isDelegatedReveal ? loc("notchDelegatedRevealHelp") : "")
+                    .onTapGesture {
+                        if let handler = vm.onTapWingPresentation {
+                            handler(p)
+                        } else {
+                            vm.onTapWing?(p.ownerSessionKey.rawId)
+                        }
+                    }
+                    .accessibilityElement(children: .ignore)
+                    .accessibilityLabel("\(p.triggerSource.displayName) \(label)")
+                    .accessibilityAddTraits(.isButton)
+            }
+
         case .streaming(let currentTPS):
+            // Aggregate TPS pill NEVER attaches an arbitrary single brand icon.
             let tps = sessionStore.liveTPS
+            let tpsLabel = monoText(LiveTPSTracker.formatCompactTPS(currentTPS), 10.5, weight: .semibold,
+                                    color: sessionStore.anyWaiting ? darkTheme.signalAmber : darkTheme.inkPrimary, tabular: true)
+                .lineLimit(1).frame(minWidth: 44, alignment: .trailing).fixedSize()
             HStack(spacing: 5) {
                 TPSSparklineCanvas(samples: tps.sparkline, peak: tps.peakTPS, accent: darkTheme.accent, lineWidth: 1.25)
                     .equatable().frame(width: 24, height: 11)
-                monoText(LiveTPSTracker.formatCompactTPS(currentTPS), 10.5, weight: .semibold,
-                         color: sessionStore.anyWaiting ? darkTheme.signalAmber : darkTheme.inkPrimary, tabular: true)
-                    .lineLimit(1).frame(minWidth: 44, alignment: .trailing).fixedSize()
+                if isStaticRender { tpsLabel } else { tpsLabel.help(loc("liveTpsHelp")) }
             }
             .fixedSize()
+
         case .thinking(let count):
             HStack(spacing: 4) {
                 Circle().fill(darkTheme.accent).frame(width: 4.5, height: 4.5)
@@ -175,14 +212,42 @@ struct CompactNotchView: View {
                     .lineLimit(1).fixedSize()
             }
             .fixedSize()
-        case .done(let sessionId, _, let surface):
-            let srcPrefix = externalSourcePrefix(for: sessionId)
-            let surf = surface.map { " · \($0.uppercased())" } ?? ""
-            monoText("● \(srcPrefix)\(loc("badgeDone"))" + surf + " ↗", 9, weight: .bold, color: .black)
-                .lineLimit(1).padding(.horizontal, 6).padding(.vertical, 2)
-                .background(darkTheme.signalGreen)
-                .fixedSize().contentShape(Rectangle())
-                .onTapGesture { vm.onTapWing?(sessionId) }
+
+        case .done(let p):
+            let showSourceIcon = p.triggerSource != .antigravity || store.dataSources.hasMultipleSources
+            let surf = p.surface.map { " · \($0.uppercased())" } ?? ""
+            let donePill = HStack(spacing: 4) {
+                if showSourceIcon {
+                    AgentSourceIcon(source: p.triggerSource, size: 12, color: .black)
+                        .equatable()
+                        .frame(width: 12, height: 12)
+                } else {
+                    monoText("●", 8.5, weight: .bold, color: .black)
+                }
+                monoText(loc("badgeDone") + surf + " ↗", 9, weight: .bold, color: .black)
+                    .lineLimit(1)
+            }
+            .padding(.horizontal, 6).padding(.vertical, 2)
+            .background(darkTheme.signalGreen)
+            .fixedSize()
+
+            if isStaticRender {
+                donePill
+            } else {
+                donePill
+                    .contentShape(Rectangle())
+                    .onTapGesture {
+                        if let handler = vm.onTapWingPresentation {
+                            handler(p)
+                        } else {
+                            vm.onTapWing?(p.ownerSessionKey.rawId)
+                        }
+                    }
+                    .accessibilityElement(children: .ignore)
+                    .accessibilityLabel("\(p.triggerSource.displayName) \(loc("badgeDone"))")
+                    .accessibilityAddTraits(.isButton)
+            }
+
         case .fallbackValue:
             monoText(store.menuBarValue, 11.5, weight: .semibold,
                      color: sessionStore.anyWaiting ? darkTheme.signalAmber : darkTheme.inkPrimary, tabular: true)
@@ -190,11 +255,36 @@ struct CompactNotchView: View {
         }
     }
 
-    private func externalSourcePrefix(for sessionId: String) -> String {
-        guard store.dataSources.hasMultipleSources,
-              let src = sessionStore.sessions.first(where: { $0.sessionId == sessionId })?.source,
-              src != .antigravity else { return "" }
-        return "\(src.badgeCode) · "
+    /// Formats concise alert badge text: omits secondary surface before truncating any tool name or delegated reason.
+    private func alertBadgeText(presentation p: NotchWingPresentation, abbreviatedTool: String?) -> String {
+        let roundPrefix = p.delegationKey.map { "R\($0.round) · " } ?? ""
+        switch p.reason {
+        case .childError:
+            return "\(roundPrefix)ERR"
+        case .parentError:
+            return "ERR"
+        case .childStalled:
+            return "\(roundPrefix)STALLED"
+        case .parentStalled:
+            return "STALLED"
+        case .childInput:
+            return "\(roundPrefix)\(loc("badgeInput"))"
+        case .parentConfirm:
+            if let tool = abbreviatedTool, !tool.isEmpty {
+                return "WAIT · \(tool)"
+            }
+            let surf = p.surface.map { " · \($0.uppercased())" } ?? ""
+            return loc("badgeConfirm") + surf
+        case .parentInput:
+            if let tool = abbreviatedTool, !tool.isEmpty {
+                return "WAIT · \(tool)"
+            }
+            let surf = p.surface.map { " · \($0.uppercased())" } ?? ""
+            return loc("badgeInput") + surf
+        case .done:
+            let surf = p.surface.map { " · \($0.uppercased())" } ?? ""
+            return loc("badgeDone") + surf
+        }
     }
 }
 
@@ -236,11 +326,11 @@ struct NotchRootView: View {
             )
             .allowsHitTesting(false)
         })
-        .overlay(currentShape.stroke(Color.white.opacity(vm.isOpen ? 0.14 : (vm.activeWing != nil ? 0.18 : 0.10)), lineWidth: 1).allowsHitTesting(false))
+        .overlay(currentShape.stroke(Color.white.opacity(vm.isOpen ? 0.14 : ((vm.activePresentation != nil || vm.activeWing != nil) ? 0.18 : 0.10)), lineWidth: 1).allowsHitTesting(false))
         .offset(x: vm.isOpen ? 0 : (rightWidth - leftWidth) / 2)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .animation(reduceMotion ? NotchAnimations.reduced : (vm.isOpen ? NotchAnimations.open : NotchAnimations.close), value: vm.isOpen)
-        .animation(reduceMotion ? NotchAnimations.reduced : NotchAnimations.open, value: vm.activeWing)
+        .animation(reduceMotion ? NotchAnimations.reduced : NotchAnimations.open, value: vm.activePresentation)
         .preferredColorScheme(.dark)
         .onPreferenceChange(NotchContentSizeKey.self) { size in
             guard size != .zero else { return }

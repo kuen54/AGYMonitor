@@ -234,7 +234,9 @@ protocol SyncTransport: AnyObject {
     func push(
         identity: SyncIdentityRecord,
         meta: SyncDeviceMeta,
-        monthShards: [String: UsageArchiveData]
+        monthShards: [String: UsageArchiveData],
+        policy: SyncExportPolicy,
+        isCurrent: @escaping () -> Bool
     ) throws
     func pull(
         ownDeviceId: String,
@@ -258,16 +260,50 @@ final class FolderSyncTransport: SyncTransport {
         let schemaVersion: Int
     }
 
+    struct IOHooks {
+        /// High-level override returning `nil` ONLY when the shard genuinely does not exist (`ENOENT`); throws on any real read error.
+        let readExistingShard: ((URL) throws -> Data?)?
+        /// Low-level `lstat` override returning `0` if path exists, or positive POSIX `errno` on failure.
+        let lstatErrno: ((String) -> Int32)?
+        /// Low-level `NSFileCoordinator.coordinate(readingItemAt:)` override returning optional `coordErr`.
+        let coordinateRead: ((URL, (URL) -> Void) -> NSError?)?
+        /// Low-level `Data(contentsOf:)` override inside the coordinator read accessor.
+        let readFileContents: ((URL) throws -> Data)?
+        let writeFile: ((Data, URL, @escaping () -> Bool) throws -> Void)?
+
+        init(
+            readExistingShard: ((URL) throws -> Data?)? = nil,
+            lstatErrno: ((String) -> Int32)? = nil,
+            coordinateRead: ((URL, (URL) -> Void) -> NSError?)? = nil,
+            readFileContents: ((URL) throws -> Data)? = nil,
+            writeFile: ((Data, URL, @escaping () -> Bool) throws -> Void)? = nil
+        ) {
+            self.readExistingShard = readExistingShard
+            self.lstatErrno = lstatErrno
+            self.coordinateRead = coordinateRead
+            self.readFileContents = readFileContents
+            self.writeFile = writeFile
+        }
+
+        static let live = IOHooks()
+    }
+
     let destination: CloudSyncDestination
     private let homeDir: String
     private let watchQueue = DispatchQueue(label: "com.kuen54.AGYMonitor.cloudsync.watch", qos: .utility)
     private let watcher = SyncDirectoryWatcher()
     private let stateLock = NSLock()
     private var lastPeerFingerprint: String?
+    var ioHooks: IOHooks
 
-    init(destination: CloudSyncDestination, homeDir: String = NSHomeDirectory()) {
+    init(
+        destination: CloudSyncDestination,
+        homeDir: String = NSHomeDirectory(),
+        ioHooks: IOHooks = .live
+    ) {
         self.destination = destination
         self.homeDir = homeDir
+        self.ioHooks = ioHooks
     }
 
     deinit {
@@ -307,7 +343,9 @@ final class FolderSyncTransport: SyncTransport {
     func push(
         identity: SyncIdentityRecord,
         meta: SyncDeviceMeta,
-        monthShards: [String: UsageArchiveData]
+        monthShards: [String: UsageArchiveData],
+        policy: SyncExportPolicy,
+        isCurrent: @escaping () -> Bool
     ) throws {
         guard AGYLocator.isSafeDeviceId(identity.deviceId) else {
             throw CloudSyncTransportError(kind: .ioFailure, message: "Unsafe local device identifier")
@@ -324,58 +362,132 @@ final class FolderSyncTransport: SyncTransport {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]
 
+        // P0-03 + R6 M4/M5: Inspect incoming months AND ±1 adjacent months, distinguishing genuine `ENOENT`
+        // from ANY read/decode error. NEVER overwrite unread or read-failed shards, and NEVER trim a source shard
+        // before its receiving destination shard is durably written!
+        var normalizedIncoming: [String: UsageArchiveData] = [:]
+        var monthsToInspect = Set<String>()
         for monthKey in monthShards.keys.sorted() {
-            guard AppDate.isValidMonthKey(monthKey),
-                  let rawShard = monthShards[monthKey],
-                  let shardPath = AGYLocator.syncDeviceShardPath(root: rootPath, deviceId: identity.deviceId, yearMonth: monthKey) else {
-                continue
-            }
-            let incomingShard = Self.filteredShard(rawShard, forMonth: monthKey)
-            guard !incomingShard.isEmpty else { continue }
-
-            let shardURL = URL(fileURLWithPath: shardPath, isDirectory: false)
-            var shardToWrite = incomingShard
-            if FileManager.default.fileExists(atPath: shardPath) {
-                do {
-                    let existingRaw = try coordinatedRead(from: shardURL)
-                    if let peek = try? JSONDecoder().decode(SchemaVersionPeek.self, from: existingRaw),
-                       peek.schemaVersion >= 2,
-                       peek.schemaVersion <= UsageArchiveData.currentSchema,
-                       let existingDecoded = try? JSONDecoder().decode(UsageArchiveData.self, from: existingRaw) {
-                        let existingNormalized = Self.filteredShard(existingDecoded, forMonth: monthKey)
-                        let merged = Self.mergeSameDeviceMonthShard(
-                            existing: existingNormalized,
-                            incoming: incomingShard,
-                            monthKey: monthKey
-                        )
-                        if peek.schemaVersion == UsageArchiveData.currentSchema && merged == existingNormalized {
-                            continue
-                        }
-                        shardToWrite = merged
-                    }
-                } catch let err as CloudSyncTransportError where err.kind == .permissionDenied {
-                    throw err
-                } catch {
-                    // Unreadable/corrupt existing own-device shard falls back to writing incoming local shard.
-                }
-            }
-
-            let encoded: Data
-            do {
-                encoded = try encoder.encode(shardToWrite)
-            } catch {
-                throw CloudSyncTransportError(kind: .ioFailure, message: "Failed to encode shard \(monthKey): \(error.localizedDescription)")
-            }
-            try coordinatedWrite(data: encoded, to: shardURL)
+            guard isCurrent() else { return }
+            guard AppDate.isValidMonthKey(monthKey), let rawShard = monthShards[monthKey] else { continue }
+            let sh = policy.shard(rawShard, month: monthKey)
+            guard !sh.isEmpty else { continue }
+            normalizedIncoming[monthKey] = sh
+            monthsToInspect.insert(monthKey)
+            if let prevM = SyncExportPolicy.offsetMonthKey(monthKey, by: -1) { monthsToInspect.insert(prevM) }
+            if let nextM = SyncExportPolicy.offsetMonthKey(monthKey, by: 1) { monthsToInspect.insert(nextM) }
         }
 
+        var existingByMonth: [String: UsageArchiveData] = [:]
+        var existingSchemaByMonth: [String: Int] = [:]
+        var verifiedMonths = Set<String>()
+        for monthKey in monthsToInspect.sorted() {
+            guard isCurrent() else { return }
+            guard let shardPath = AGYLocator.syncDeviceShardPath(root: rootPath, deviceId: identity.deviceId, yearMonth: monthKey) else { continue }
+            let shardURL = URL(fileURLWithPath: shardPath, isDirectory: false)
+            let maybeRaw: Data?
+            do {
+                if let customRead = ioHooks.readExistingShard {
+                    maybeRaw = try customRead(shardURL)
+                } else {
+                    maybeRaw = try coordinatedReadIfExists(from: shardURL)
+                }
+            } catch {
+                throw classifyError(error)
+            }
+            guard let existingRaw = maybeRaw else {
+                // Confirmed genuinely absent (`ENOENT`): safe to emit if incoming/migration targets this month.
+                verifiedMonths.insert(monthKey)
+                continue
+            }
+            let peek: SchemaVersionPeek
+            do {
+                peek = try JSONDecoder().decode(SchemaVersionPeek.self, from: existingRaw)
+            } catch {
+                throw CloudSyncTransportError(kind: .ioFailure, message: "Corrupt existing cloud shard \(monthKey): \(error.localizedDescription)")
+            }
+            if peek.schemaVersion < 2 {
+                // Obsolete legacy v1 shard is safe to replace cleanly.
+                verifiedMonths.insert(monthKey)
+                continue
+            }
+            guard peek.schemaVersion <= UsageArchiveData.currentSchema else {
+                throw CloudSyncTransportError(kind: .ioFailure, message: "Unsupported newer schema v\(peek.schemaVersion) in cloud shard \(monthKey)")
+            }
+            let existingDecoded: UsageArchiveData
+            do {
+                existingDecoded = try JSONDecoder().decode(UsageArchiveData.self, from: existingRaw)
+            } catch {
+                throw CloudSyncTransportError(kind: .ioFailure, message: "Failed to decode existing cloud shard \(monthKey): \(error.localizedDescription)")
+            }
+            existingByMonth[monthKey] = existingDecoded
+            existingSchemaByMonth[monthKey] = peek.schemaVersion
+            verifiedMonths.insert(monthKey)
+        }
+
+        let mergedByMonth = policy.mergeSameDeviceMonths(
+            existingByMonth: existingByMonth,
+            incomingByMonth: normalizedIncoming,
+            allowedTargetMonths: verifiedMonths
+        )
+        let writePlan = policy.planTwoPhaseWrites(
+            existingByMonth: existingByMonth,
+            existingSchemaByMonth: existingSchemaByMonth,
+            mergedByMonth: mergedByMonth
+        )
+
+        func writePhase(_ shards: [String: UsageArchiveData]) throws -> Bool {
+            for monthKey in shards.keys.sorted() {
+                guard isCurrent() else { return false }
+                guard verifiedMonths.contains(monthKey),
+                      AppDate.isValidMonthKey(monthKey),
+                      let shardToWrite = shards[monthKey],
+                      let shardPath = AGYLocator.syncDeviceShardPath(root: rootPath, deviceId: identity.deviceId, yearMonth: monthKey) else {
+                    throw CloudSyncTransportError(kind: .ioFailure, message: "Refusing to write unverified cloud shard \(monthKey)")
+                }
+                let shardURL = URL(fileURLWithPath: shardPath, isDirectory: false)
+                let encoded: Data
+                do {
+                    encoded = try encoder.encode(shardToWrite)
+                } catch {
+                    throw CloudSyncTransportError(kind: .ioFailure, message: "Failed to encode shard \(monthKey): \(error.localizedDescription)")
+                }
+                if let customWrite = ioHooks.writeFile {
+                    do {
+                        try customWrite(encoded, shardURL, isCurrent)
+                    } catch {
+                        throw classifyError(error)
+                    }
+                } else {
+                    try coordinatedWrite(data: encoded, to: shardURL, isCurrent: isCurrent)
+                }
+                guard isCurrent() else { return false }
+            }
+            return true
+        }
+
+        // Phase 1: Write ALL additive/destination shards first (plus non-destructive staging shards for bidirectional transfers).
+        guard try writePhase(writePlan.phase1Shards) else { return }
+        // Phase 2: ONLY after 100% of Phase 1 writes succeeded and generation is still current, finalize trimmed source shards!
+        guard try writePhase(writePlan.phase2Shards) else { return }
+
+        guard isCurrent() else { return }
         let metaData: Data
         do {
             metaData = try encoder.encode(meta)
         } catch {
             throw CloudSyncTransportError(kind: .ioFailure, message: "Failed to encode device metadata: \(error.localizedDescription)")
         }
-        try coordinatedWrite(data: metaData, to: URL(fileURLWithPath: metaPath, isDirectory: false))
+        let metaURL = URL(fileURLWithPath: metaPath, isDirectory: false)
+        if let customWrite = ioHooks.writeFile {
+            do {
+                try customWrite(metaData, metaURL, isCurrent)
+            } catch {
+                throw classifyError(error)
+            }
+        } else {
+            try coordinatedWrite(data: metaData, to: metaURL, isCurrent: isCurrent)
+        }
     }
 
     func pull(
@@ -621,6 +733,73 @@ final class FolderSyncTransport: SyncTransport {
         return items
     }
 
+    /// Strict missing-shard predicate for `FolderSyncTransport.push` reads (R7 P0-2):
+    /// Returns `true` ONLY for genuine `ENOENT` (POSIX `ENOENT`, or Cocoa `NSFileReadNoSuchFileError`/`NSFileNoSuchFileError`
+    /// whose underlying POSIX error, if present, is ALSO `ENOENT`). NEVER classifies `ENXIO`, `ENOTDIR`, `EIO`, or `EPERM` as absent!
+    static func isStrictPushReadENOENT(_ error: Error) -> Bool {
+        let ns = error as NSError
+        if ns.domain == NSPOSIXErrorDomain {
+            return ns.code == Int(ENOENT)
+        }
+        if ns.domain == NSCocoaErrorDomain && (ns.code == NSFileReadNoSuchFileError || ns.code == NSFileNoSuchFileError) {
+            if let underlying = ns.userInfo[NSUnderlyingErrorKey] as? NSError {
+                return isStrictPushReadENOENT(underlying)
+            }
+            return true
+        }
+        return false
+    }
+
+    private func probeLstatErrno(atPath path: String) -> Int32 {
+        if let hook = ioHooks.lstatErrno {
+            return hook(path)
+        }
+        var st = Darwin.stat()
+        return Darwin.lstat(path, &st) == 0 ? 0 : errno
+    }
+
+    /// Reads an existing shard via `NSFileCoordinator`, returning `nil` ONLY when confirmed absent (`ENOENT`),
+    /// and throwing `CloudSyncTransportError` on ANY real I/O, permission, `ENXIO`/`ENOTDIR`, or coordinator error (R6 M5 + R7 P0-2).
+    private func coordinatedReadIfExists(from url: URL) throws -> Data? {
+        let initialErr = probeLstatErrno(atPath: url.path)
+        if initialErr != 0 {
+            if initialErr == ENOENT { return nil }
+            throw classifyError(NSError(domain: NSPOSIXErrorDomain, code: Int(initialErr)))
+        }
+        var coordErr: NSError?
+        var readErr: Error?
+        var data: Data?
+        let readAccessor: (URL) -> Void = { targetURL in
+            do {
+                if let customReadContents = self.ioHooks.readFileContents {
+                    data = try customReadContents(targetURL)
+                } else {
+                    data = try Data(contentsOf: targetURL)
+                }
+            } catch {
+                readErr = error
+            }
+        }
+        if let customCoord = ioHooks.coordinateRead {
+            coordErr = customCoord(url, readAccessor)
+        } else {
+            let coordinator = NSFileCoordinator(filePresenter: nil)
+            coordinator.coordinate(readingItemAt: url, options: .withoutChanges, error: &coordErr, byAccessor: readAccessor)
+        }
+        if let err = readErr ?? coordErr {
+            // R7 P0-2: After `lstat` confirmed the shard existed, treat read failure as absent ONLY if the error
+            // is strictly `ENOENT` AND a follow-up `lstat` confirms the file genuinely disappeared (`ENOENT`).
+            if Self.isStrictPushReadENOENT(err) && probeLstatErrno(atPath: url.path) == ENOENT {
+                return nil
+            }
+            throw classifyError(err)
+        }
+        guard let result = data else {
+            throw CloudSyncTransportError(kind: .ioFailure, message: "Failed to read \(url.lastPathComponent)")
+        }
+        return result
+    }
+
     private func coordinatedRead(from url: URL) throws -> Data {
         let coordinator = NSFileCoordinator(filePresenter: nil)
         var coordErr: NSError?
@@ -642,12 +821,14 @@ final class FolderSyncTransport: SyncTransport {
         return result
     }
 
-    private func coordinatedWrite(data: Data, to url: URL) throws {
+    private func coordinatedWrite(data: Data, to url: URL, isCurrent: @escaping () -> Bool) throws {
         let coordinator = NSFileCoordinator(filePresenter: nil)
         var coordErr: NSError?
         var writeErr: Error?
         coordinator.coordinate(writingItemAt: url, options: .forReplacing, error: &coordErr) { targetURL in
             do {
+                // Coordination can block while a source is being disabled.
+                guard isCurrent() else { return }
                 try data.write(to: targetURL, options: .atomic)
             } catch {
                 writeErr = error
@@ -698,41 +879,6 @@ final class FolderSyncTransport: SyncTransport {
             if !resolved.isEmpty { return resolved }
         }
         return (path as NSString).standardizingPath
-    }
-
-    private static func filteredShard(_ shard: UsageArchiveData, forMonth monthKey: String) -> UsageArchiveData {
-        let prefix = monthKey + "-"
-        var sources: [AgentSource: [String: ArchivedDay]] = [:]
-        for (src, srcDays) in shard.sources {
-            let filtered = srcDays.filter { AppDate.isValidDayKey($0.key) && $0.key.hasPrefix(prefix) }
-            if !filtered.isEmpty { sources[src] = filtered }
-        }
-        return UsageArchiveData(schemaVersion: UsageArchiveData.currentSchema, sources: sources)
-    }
-
-    private static func mergeSameDeviceMonthShard(
-        existing: UsageArchiveData,
-        incoming: UsageArchiveData,
-        monthKey: String
-    ) -> UsageArchiveData {
-        var merged = filteredShard(existing, forMonth: monthKey)
-        let normalizedIncoming = filteredShard(incoming, forMonth: monthKey)
-        for src in AgentSource.allCases {
-            guard let incDays = normalizedIncoming.sources[src], !incDays.isEmpty else { continue }
-            let daily = UsageArchiveLogic.dailyBreakdown(normalizedIncoming, yearMonth: monthKey, sources: [src])
-            if !daily.isEmpty {
-                _ = UsageArchiveLogic.mergeDaily(daily, into: &merged, for: src)
-            }
-            let timeDays = UsageArchiveLogic.timeDays(normalizedIncoming, yearMonth: monthKey, sources: [src])
-            if !timeDays.isEmpty {
-                _ = UsageArchiveLogic.mergeTime(
-                    TimeData(gapMinutes: NativeScannerLogic.defaultGapMinutes, days: timeDays),
-                    into: &merged,
-                    for: src
-                )
-            }
-        }
-        return merged
     }
 
     private static func peerDirectoryFingerprint(devicesDir: String, ownDeviceId: String) -> String {
@@ -1012,6 +1158,8 @@ final class CloudSyncService {
         identity: SyncIdentityRecord,
         shouldPush: Bool,
         monthShardsToPush: [String: UsageArchiveData],
+        policy: SyncExportPolicy,
+        isCurrent: @escaping () -> Bool,
         pullRemote: Bool,
         excludingDeviceIds: Set<String>,
         completion: @escaping (Result<SyncPullPayload?, CloudSyncTransportError>) -> Void
@@ -1022,7 +1170,7 @@ final class CloudSyncService {
             guard let self = self else { return }
             let transport = self.transport(for: destination)
             do {
-                if shouldPush {
+                if shouldPush && isCurrent() {
                     let meta = SyncDeviceMeta(
                         deviceId: identity.deviceId,
                         deviceName: identity.deviceName,
@@ -1031,7 +1179,8 @@ final class CloudSyncService {
                         lastSyncedAt: Date().timeIntervalSince1970,
                         schemaVersion: UsageArchiveData.currentSchema
                     )
-                    try transport.push(identity: identity, meta: meta, monthShards: monthShardsToPush)
+                    try transport.push(identity: identity, meta: meta, monthShards: monthShardsToPush,
+                                       policy: policy, isCurrent: isCurrent)
                 }
                 let pulled: SyncPullPayload? = pullRemote
                     ? try transport.pull(ownDeviceId: identity.deviceId, excludingDeviceIds: excludingDeviceIds)

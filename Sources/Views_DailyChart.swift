@@ -18,6 +18,9 @@ struct DailyChart: View, Equatable {
     let data: [DailyUsage], mode: DisplayTab, year: Int, month: Int
     var focusedModelId: String? = nil
     var selectedDay: Int? = nil
+    var sourceScopeKey: String = ""
+    var modelSourcesById: [String: Set<AgentSource>] = [:]
+    var dailyModelSources: [String: [String: Set<AgentSource>]] = [:]
     var onSelectDay: ((Int, DailyUsage?) -> Void)? = nil
     var focusObservable: ModelFocusObservable? = nil
 
@@ -31,6 +34,8 @@ struct DailyChart: View, Equatable {
     private let isCost: Bool
     private let inspectionScope: String, cursorToken: String, titleSuffix: String
     private let daysInMonth: Int, dayLookup: [Int: DailyUsage]
+    private let normalizedModelSources: [String: Set<AgentSource>]
+    private let normalizedDailyModelSources: [String: [String: Set<AgentSource>]]
     private let maxValue: Double, avgValue: Double
     private let todayDay: Int?, labelDays: [Int]
     private let dailyDigest: UInt64, dayPeakNormY: [Double?]
@@ -39,16 +44,36 @@ struct DailyChart: View, Equatable {
     init(
         data: [DailyUsage], mode: DisplayTab, year: Int, month: Int,
         focusedModelId: String? = nil, selectedDay: Int? = nil,
+        sourceScopeKey: String = "",
+        modelSourcesById: [String: Set<AgentSource>] = [:],
+        dailyModelSources: [String: [String: Set<AgentSource>]] = [:],
         onSelectDay: ((Int, DailyUsage?) -> Void)? = nil,
         focusObservable: ModelFocusObservable? = nil
     ) {
         self.data = data; self.mode = mode; self.year = year; self.month = month
         self.focusedModelId = focusedModelId; self.selectedDay = selectedDay
+        self.sourceScopeKey = sourceScopeKey; self.modelSourcesById = modelSourcesById
+        self.dailyModelSources = dailyModelSources
         self.onSelectDay = onSelectDay; self.focusObservable = focusObservable
+
+        var normSources: [String: Set<AgentSource>] = [:]
+        normSources.reserveCapacity(modelSourcesById.count)
+        for (k, v) in modelSourcesById { normSources[k.lowercased(), default: []].formUnion(v) }
+        self.normalizedModelSources = normSources
+
+        var normDaily: [String: [String: Set<AgentSource>]] = [:]
+        normDaily.reserveCapacity(dailyModelSources.count)
+        for (dayKey, dayMap) in dailyModelSources {
+            var inner: [String: Set<AgentSource>] = [:]
+            inner.reserveCapacity(dayMap.count)
+            for (mid, srcs) in dayMap { inner[mid.lowercased(), default: []].formUnion(srcs) }
+            normDaily[dayKey] = inner
+        }
+        self.normalizedDailyModelSources = normDaily
 
         let costMode = (mode == .cost)
         self.isCost = costMode
-        self.inspectionScope = "\(year)-\(month)-\(mode.rawValue)"
+        self.inspectionScope = "\(year)-\(month)-\(mode.rawValue)-\(sourceScopeKey)"
         self.cursorToken = "dailyChart-\(mode.rawValue)"
         self.titleSuffix = String(format: "%04d.%02d", year, month)
 
@@ -69,12 +94,14 @@ struct DailyChart: View, Equatable {
         if totalDays >= 8 { for d in stride(from: 5, through: totalDays - 3, by: 5) { labels.insert(d) } }
         self.labelDays = labels.sorted()
 
-        let scale: Double = costMode ? 1000.0 : 1.0
+        // Collision-free digest using canonical finite Double.bitPattern + per-day source masks (P1-06 / P1-07).
         var digest: UInt64 = 14695981039346656037
+        fnvMix(&digest, AGYTheme.bucketStyleRevision)
         fnvMix(&digest, costMode ? 1 : 0)
         fnvMix(&digest, totalDays)
-        fnvMix(&digest, safeRoundedInt(computedMax * scale, min: 0))
-        fnvMix(&digest, safeRoundedInt(computedAvg * scale, min: 0))
+        fnvMix(&digest, sourceScopeKey)
+        fnvMix(&digest, InstrumentMath.canonicalPositiveDoubleBits(computedMax))
+        fnvMix(&digest, InstrumentMath.canonicalPositiveDoubleBits(computedAvg))
 
         let refH = Double(Self.chartHeight)
         var peakNorms = [Double?](repeating: nil, count: totalDays)
@@ -82,11 +109,13 @@ struct DailyChart: View, Equatable {
             fnvMix(&digest, day)
             guard let u = lookup[day] else { continue }
             let total = costMode ? u.cost : Double(u.totalTokens)
-            fnvMix(&digest, safeRoundedInt(total * scale, min: 0))
+            fnvMix(&digest, InstrumentMath.canonicalPositiveDoubleBits(total))
             fnvMix(&digest, u.models.count)
             for m in u.models {
+                let daySources = Self.resolveSources(dayKey: u.dateString, modelId: m.id, daily: normDaily, fallback: normSources)
                 fnvMix(&digest, m.id)
-                fnvMix(&digest, safeRoundedInt((costMode ? m.cost : Double(m.totalTokens)) * scale, min: 0))
+                fnvMix(&digest, AGYTheme.sourceMask(daySources))
+                fnvMix(&digest, InstrumentMath.canonicalPositiveDoubleBits(costMode ? m.cost : Double(m.totalTokens)))
             }
             if total > 0 && computedMax > 0 {
                 let totalH = max(2.5, (total / computedMax) * (refH - 4.0))
@@ -104,12 +133,28 @@ struct DailyChart: View, Equatable {
         self.dayPeakNormY = peakNorms
     }
 
+    fileprivate static func resolveSources(
+        dayKey: String,
+        modelId: String,
+        daily: [String: [String: Set<AgentSource>]],
+        fallback: [String: Set<AgentSource>]
+    ) -> Set<AgentSource> {
+        let lower = modelId.lowercased()
+        if let dayMap = daily[dayKey], let set = dayMap[lower], !set.isEmpty {
+            return set
+        }
+        return fallback[lower] ?? []
+    }
+
     static func == (lhs: DailyChart, rhs: DailyChart) -> Bool {
         lhs.mode == rhs.mode
             && lhs.year == rhs.year
             && lhs.month == rhs.month
             && lhs.todayDay == rhs.todayDay
             && lhs.selectedDay == rhs.selectedDay
+            && lhs.sourceScopeKey == rhs.sourceScopeKey
+            && lhs.normalizedModelSources == rhs.normalizedModelSources
+            && lhs.normalizedDailyModelSources == rhs.normalizedDailyModelSources
             && lhs.focusObservable === rhs.focusObservable
             && (lhs.focusObservable != nil || lhs.focusedModelId == rhs.focusedModelId)
             && (lhs.onSelectDay != nil) == (rhs.onSelectDay != nil)
@@ -140,6 +185,8 @@ struct DailyChart: View, Equatable {
                 ZStack {
                     DailyChartBarsArtwork(
                         isCost: isCost, daysInMonth: daysInMonth, dayLookup: dayLookup,
+                        modelSourcesById: normalizedModelSources,
+                        dailyModelSources: normalizedDailyModelSources,
                         maxValue: maxValue, avgValue: avgValue, dailyDigest: dailyDigest,
                         width: geo.size.width, height: geo.size.height,
                         staticFocusedModelId: focusedModelId,
@@ -158,7 +205,9 @@ struct DailyChart: View, Equatable {
                         DailyChartCAOverlayView(
                             inputs: DailyOverlayInputs(
                                 isCost: isCost, month: month, daysInMonth: daysInMonth,
-                                dayLookup: dayLookup, dayPeakNormY: dayPeakNormY, dailyDigest: dailyDigest,
+                                dayLookup: dayLookup, modelSourcesById: normalizedModelSources,
+                                dailyModelSources: normalizedDailyModelSources,
+                                dayPeakNormY: dayPeakNormY, dailyDigest: dailyDigest,
                                 selectedDay: selectedDay, inspectionScope: inspectionScope, cursorToken: cursorToken,
                                 noDataText: loc("noData").uppercased(),
                                 pinnedHeader: pinnedHeader, avgHeader: avgHeader, maxHeader: maxHeader
@@ -203,8 +252,10 @@ struct DailyChart: View, Equatable {
 
     fileprivate static func drawStaticBars(
         in ctx: CGContext, size: CGSize, isCost: Bool, daysInMonth: Int,
-        dayLookup: [Int: DailyUsage], maxValue: Double, avgValue: Double,
-        focusedModelId: String?, theme: AGYTheme
+        dayLookup: [Int: DailyUsage], modelSourcesById: [String: Set<AgentSource>],
+        dailyModelSources: [String: [String: Set<AgentSource>]],
+        maxValue: Double, avgValue: Double,
+        focusedTarget: ModelFocusTarget?, theme: AGYTheme
     ) {
         let isDark = theme.isDark
 
@@ -255,8 +306,10 @@ struct DailyChart: View, Equatable {
                     let mv = isCost ? m.cost : Double(m.totalTokens)
                     guard mv > 0 else { continue }
                     let segH = max(0.8, CGFloat(mv / total) * totalH), segY = cursorY - segH
-                    let col = theme.modelColor(m.modelClass, focused: focusedModelId == m.id, anyFocused: focusedModelId != nil)
-                    drawCGStrataRect(in: ctx, rect: CGRect(x: x, y: segY, width: barW, height: segH), color: col, pattern: theme.modelPattern(m.modelClass), isDark: isDark)
+                    let isMatched = focusedTarget.map { ModelFocusMatcher.matches(m, target: $0) } ?? false
+                    let sources = Self.resolveSources(dayKey: usage.dateString, modelId: m.id, daily: dailyModelSources, fallback: modelSourcesById)
+                    let col = theme.bucketColor(id: m.id, sources: sources, focused: isMatched, anyFocused: focusedTarget != nil)
+                    drawCGStrataRect(in: ctx, rect: CGRect(x: x, y: segY, width: barW, height: segH), color: col, pattern: theme.bucketPattern(id: m.id, sources: sources), isDark: isDark)
                     cursorY = segY - 0.5
                 }
                 capRects.append(CGRect(x: x, y: max(0, cursorY), width: barW, height: 1.2))
@@ -275,6 +328,8 @@ struct DailyChart: View, Equatable {
 
 private struct DailyChartBarsArtwork: View {
     let isCost: Bool, daysInMonth: Int, dayLookup: [Int: DailyUsage]
+    let modelSourcesById: [String: Set<AgentSource>]
+    let dailyModelSources: [String: [String: Set<AgentSource>]]
     let maxValue: Double, avgValue: Double, dailyDigest: UInt64
     let width: CGFloat, height: CGFloat
     let staticFocusedModelId: String?, usesObservable: Bool
@@ -284,17 +339,18 @@ private struct DailyChartBarsArtwork: View {
     @Environment(\.telemetryStaticRender) private var isStaticRender
 
     var body: some View {
-        let effectiveFocusedId: String? = usesObservable
-            ? (isStaticRender ? staticFocusedModelId : focusObservable.focusedModelId)
-            : staticFocusedModelId
+        let effectiveFocusedTarget: ModelFocusTarget? = usesObservable
+            ? (isStaticRender ? staticFocusedModelId.map(ModelFocusTarget.single) : focusObservable.focusedTarget)
+            : staticFocusedModelId.map(ModelFocusTarget.single)
         let artKey = TelemetryArtKey(
             "dailyChart",
             ints: [
+                AGYTheme.bucketStyleRevision,
                 isCost ? 0 : 1, daysInMonth,
                 Int(truncatingIfNeeded: dailyDigest & 0xFFFF_FFFF),
                 Int(truncatingIfNeeded: (dailyDigest >> 32) & 0xFFFF_FFFF),
             ],
-            strings: effectiveFocusedId.map { [$0] } ?? [],
+            strings: effectiveFocusedTarget.map { [$0.cacheKeyString] } ?? [],
             theme: theme.cacheKey
         )
         let currentTheme = theme
@@ -302,8 +358,10 @@ private struct DailyChartBarsArtwork: View {
         CachedCGTelemetryArtwork(key: artKey, width: width, height: height) { ctx, size in
             DailyChart.drawStaticBars(
                 in: ctx, size: size, isCost: isCost, daysInMonth: daysInMonth,
-                dayLookup: dayLookup, maxValue: maxValue, avgValue: avgValue,
-                focusedModelId: effectiveFocusedId, theme: currentTheme
+                dayLookup: dayLookup, modelSourcesById: modelSourcesById,
+                dailyModelSources: dailyModelSources,
+                maxValue: maxValue, avgValue: avgValue,
+                focusedTarget: effectiveFocusedTarget, theme: currentTheme
             )
         }
         .allowsHitTesting(false)
@@ -464,7 +522,9 @@ private struct DailyOverlayLayout {
 
 private struct DailyOverlayInputs {
     let isCost: Bool, month: Int, daysInMonth: Int
-    let dayLookup: [Int: DailyUsage], dayPeakNormY: [Double?], dailyDigest: UInt64
+    let dayLookup: [Int: DailyUsage], modelSourcesById: [String: Set<AgentSource>]
+    let dailyModelSources: [String: [String: Set<AgentSource>]]
+    let dayPeakNormY: [Double?], dailyDigest: UInt64
     let selectedDay: Int?, inspectionScope: String, cursorToken: String, noDataText: String
     let pinnedHeader: String?, avgHeader: String, maxHeader: String
 }
@@ -758,8 +818,10 @@ private final class DailyChartCAOverlayNSView: ChartTrackingOverlayNSView {
 
         let isDark = self.isDark
         let bg = cgColorWithAlphaScale(invertedBgCG, 0.96), ink = invertedInkCG
+        let dayKey = usage?.dateString ?? ""
         let rows: [(code: String, value: String, swatch: CGColor)] = nonZero.map { m in
-            (m.shortCode, isCost ? formatCostTabular(m.cost) : formatTokensShort(m.totalTokens).uppercased(), resolveCGColor(theme.modelColor(m.modelClass), isDark: isDark))
+            let sources = DailyChart.resolveSources(dayKey: dayKey, modelId: m.id, daily: inputs.dailyModelSources, fallback: inputs.modelSourcesById)
+            return (m.shortCode, isCost ? formatCostTabular(m.cost) : formatTokensShort(m.totalTokens).uppercased(), resolveCGColor(theme.bucketColor(id: m.id, sources: sources), isDark: isDark))
         }
         let noData = inputs.noDataText
         guard let placed = renderCGPlacedImage(rect: CGRect(origin: .zero, size: size), scale: currentBackingScale, draw: { ctx in

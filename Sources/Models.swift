@@ -71,6 +71,8 @@ extension OAuthLimitList: Codable {
 }
 
 struct OAuthUsage: Equatable {
+    // Local Codex snapshots stay in memory and never use the legacy OAuth wire windows.
+    var codex: CodexQuotaUsage? = nil
     var five_hour: OAuthUsageWindow
     var seven_day: OAuthUsageWindow = OAuthUsageWindow(utilization: 0)
     var extra_usage: OAuthExtraUsage? = nil
@@ -82,6 +84,8 @@ struct OAuthUsage: Equatable {
     var flowCredits: Int? = nil
     var flexCredits: Int? = nil
     var isOfflineCached: Bool = false
+    /// Typed Core plan snapshot preserving explicit missing vs observed 0% windows and in-memory account fingerprint.
+    var planSnapshot: PlanQuotaSnapshot? = nil
 
     var fiveHourResetDate: Date? { Self.parseISO(five_hour.resets_at) }
     var sevenDayResetDate: Date? { Self.parseISO(seven_day.resets_at) }

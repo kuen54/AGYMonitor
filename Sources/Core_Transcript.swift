@@ -47,6 +47,7 @@ public struct TranscriptSummary: Equatable, Sendable {
     public let lastStepAt: Date?, lastModel: String?, pendingToolNames: [String], isWaitingForQuestion: Bool
     public var latestModel: String?, latestContextUsedTokens: Int?, latestCacheHitRatio: Double?, recentOutputSamples: [OutputTokenSample]
     public let lastStepIndex: Int?, lastPlannerTimestamp: Date?, checkpointCount: Int
+    public let liveActivity: String?
     public var lastStepHadError: Bool {
         lastStepType == .errorMessage || lastStepStatus == .error || lastStepStatus == .invalid
     }
@@ -56,7 +57,7 @@ public struct TranscriptSummary: Equatable, Sendable {
         title: String?, instruction: String?, lastStepType: TranscriptStepType? = nil, lastStepStatus: TranscriptStepStatus? = nil,
         lastStepAt: Date? = nil, lastModel: String? = nil, pendingToolNames: [String] = [], isWaitingForQuestion: Bool = false,
         latestModel: String? = nil, latestContextUsedTokens: Int? = nil, latestCacheHitRatio: Double? = nil, recentOutputSamples: [OutputTokenSample] = [],
-        lastStepIndex: Int? = nil, lastPlannerTimestamp: Date? = nil, checkpointCount: Int = 0
+        lastStepIndex: Int? = nil, lastPlannerTimestamp: Date? = nil, checkpointCount: Int = 0, liveActivity: String? = nil
     ) {
         self.title = title; self.instruction = instruction; self.lastStepType = lastStepType; self.lastStepStatus = lastStepStatus
         self.lastStepAt = lastStepAt; self.lastModel = lastModel ?? latestModel; self.pendingToolNames = pendingToolNames
@@ -64,6 +65,7 @@ public struct TranscriptSummary: Equatable, Sendable {
         self.latestContextUsedTokens = latestContextUsedTokens; self.latestCacheHitRatio = latestCacheHitRatio
         self.recentOutputSamples = recentOutputSamples
         self.lastStepIndex = lastStepIndex; self.lastPlannerTimestamp = lastPlannerTimestamp; self.checkpointCount = max(0, checkpointCount)
+        self.liveActivity = liveActivity.flatMap(CoreKit.nonEmpty)
     }
 
     public func inferredStatus(notFullyIdle: Bool? = nil, now: Date? = nil, busyRecencySeconds: TimeInterval = 180) -> (status: SessionStatus, waitingFor: String?) {
@@ -145,6 +147,7 @@ public enum TranscriptParse {
         var latestCtx: Int? = nil, latestCacheRatio: Double? = nil
         var samples: [Int: OutputTokenSample] = [:]
         var activeToolCount = 0, activeToolRange: (start: Int, end: Int)? = nil, completedTools = 0
+        var latestToolRange: (start: Int, end: Int)? = nil
         var pIdx: Int? = nil, pStart = 0.0, pTok = 0, pExpTools = 0, pSeenGen = 0, pEndTs: Double? = nil
 
         @inline(__always) func recordPending(_ idx: Int, endTs: Double) {
@@ -210,6 +213,7 @@ public enum TranscriptParse {
                     }
                     activeToolCount = (rec.status == .error || rec.status == .invalid) ? 0 : rec.toolCount
                     activeToolRange = (rec.status == .error || rec.status == .invalid) ? nil : rec.toolCallsRange
+                    if rec.toolCount > 0, let tr = rec.toolCallsRange { latestToolRange = tr }
                     completedTools = 0
                 case .generic:
                     if rec.status == .done || rec.status == .error || rec.status == .invalid { completedTools &+= 1 }
@@ -235,6 +239,20 @@ public enum TranscriptParse {
             pendingTools = completedTools >= decoded.count ? [] : Array(decoded.dropFirst(completedTools))
         } else { pendingTools = [] }
 
+        let liveActivity: String? = {
+            let activityRange = activeToolRange ?? latestToolRange
+            if let rng = activityRange, let extracted = extractLiveActivityFromToolCalls(buf, start: rng.start, end: rng.end, dropCompleted: activeToolRange != nil ? completedTools : 0) {
+                return extracted
+            }
+            if let firstPending = pendingTools.first(where: { $0 != "swarm_wait" && $0 != "update_steps" }) {
+                return SessionLogic.formatLiveActivity(toolName: firstPending, arguments: nil, rawInput: nil)
+            }
+            if hasLast && lastType == .plannerResponse && lastStatus == .running {
+                return "Thinking…"
+            }
+            return nil
+        }()
+
         let lastModel = (lastStepModel ?? lastSeenModel).flatMap { decodeTrimmedString(buf, $0) }
         let sorted = samples.values.sorted { $0.stepIndex != $1.stepIndex ? $0.stepIndex < $1.stepIndex : $0.timestamp < $1.timestamp }
         return TranscriptSummary(
@@ -246,8 +264,40 @@ public enum TranscriptParse {
             latestContextUsedTokens: latestCtx, latestCacheHitRatio: latestCacheRatio, recentOutputSamples: Array(sorted.suffix(12)),
             lastStepIndex: hasLast ? lastIdx : nil,
             lastPlannerTimestamp: lastPlannerEpoch.map(Date.init(timeIntervalSince1970:)),
-            checkpointCount: checkpointCount
+            checkpointCount: checkpointCount,
+            liveActivity: liveActivity
         )
+    }
+
+    private static func extractLiveActivityFromToolCalls(
+        _ buf: UnsafeBufferPointer<UInt8>,
+        start: Int,
+        end: Int,
+        dropCompleted: Int
+    ) -> String? {
+        guard start >= 0, end > start, end <= buf.count, (end - start) <= 65_536 else { return nil }
+        guard let base = buf.baseAddress else { return nil }
+        let data = Data(bytes: base.advanced(by: start), count: end - start)
+        guard let arr = (try? JSONSerialization.jsonObject(with: data)) as? [[String: Any]], !arr.isEmpty else { return nil }
+        let slice = dropCompleted > 0 && dropCompleted < arr.count ? Array(arr.dropFirst(dropCompleted)) : arr
+        let candidates = slice.isEmpty ? arr : slice
+        for tc in candidates.reversed() {
+            guard let rawName = CoreKit.nonEmptyStr(tc, "name", "tool_name") else { continue }
+            let norm = rawName.hasPrefix("default_api:") ? String(rawName.dropFirst(12)) : rawName
+            if norm == "swarm_wait" || norm == "update_steps" { continue }
+            let args: [String: Any]? = {
+                if let d = tc["arguments"] as? [String: Any] { return d }
+                if let d = tc["args"] as? [String: Any] { return d }
+                if let s = tc["arguments"] as? String { return CoreKit.jsonDict(s) }
+                if let s = tc["args"] as? String { return CoreKit.jsonDict(s) }
+                return nil
+            }()
+            let rawInput = (tc["arguments"] as? String) ?? (tc["args"] as? String)
+            if let formatted = SessionLogic.formatLiveActivity(toolName: norm, arguments: args, rawInput: rawInput) {
+                return formatted
+            }
+        }
+        return nil
     }
 
     // MARK: - Single-Pass UTF-8 JSON Line Parser
